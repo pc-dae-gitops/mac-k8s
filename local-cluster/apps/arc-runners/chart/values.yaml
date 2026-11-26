@@ -12,8 +12,16 @@ githubConfigSecret: ""
 runnerGroup: Default
 # Region label and ACTIONS_RUNNER_REGION value.
 region: ""
-# Runner image used by the upstream chart.
-runnerImage: ghcr.io/actions/actions-runner:latest
+# Runner image used by the upstream chart. This kind-local reference can be overridden per deployment.
+runnerImage: localhost:5001/arc-runner:0.1.0
+# Corporate/zscaler CA trust, injected at runtime from a cluster ConfigMap (not baked into the image).
+# On OpenShift use the inject-trusted-cabundle ConfigMap (e.g. corp-ca) which is a COMPLETE bundle.
+# On Kind use custom-ca (corporate-only) with completeBundle: false.
+customCA:
+  enabled: false
+  configMapName: ""        # e.g. corp-ca (OSC) or custom-ca (Kind)
+  key: ca-bundle.crt       # ConfigMap data key
+  completeBundle: true     # true = overlay the system trust store (bundle includes public CAs); false = additive
 # StorageClass for the generic ephemeral work volume.
 storageClass: ""
 # Namespace for owned resources and the child release, defaults to the release namespace.
@@ -44,9 +52,9 @@ controllerServiceAccount:
   name: arc-controller-sa
   namespace: arc-system
 
-# Kubernetes container mode passed to the upstream chart.
+# Container mode passed to the upstream chart.
 containerMode:
-  type: kubernetes
+  type: none
 
 # Baked listener pod defaults. These remain overridable for exceptional deployments.
 listener:
@@ -102,26 +110,6 @@ runner:
     runnerNamePrefix: ocp-runner
     printLogToStdout: "1"
 
-# Generic ephemeral work PVC defaults.
+# Work volume defaults. The size is also used as the none-mode emptyDir sizeLimit.
 workVolume:
   size: 10Gi
-
-# Corporate proxy defaults passed to runner and listener pods by the upstream chart.
-proxy:
-  http:
-    url: http://uk5.proxy.corp.org:80
-  https:
-    url: http://uk5.proxy.corp.org:80
-  noProxy:
-    - .corp.org
-    - dev.global.corp.org
-    - github.com
-    - localhost
-    - 127.0.0.1
-    - 10.116.32.1
-    - 10.116.128.1
-    - 10.116.0.0/12
-    - 172.16.0.0/12
-    - 192.168.0.0/16
-    - .cluster.local
-    - kubernetes.default.svc

@@ -8,9 +8,12 @@
 {{- if eq $upstreamReleaseName .Release.Name -}}
 {{- fail "upstream.releaseName must differ from the wrapper's release name" -}}
 {{- end -}}
-{{- $workVolumeClaim := dict "accessModes" (list "ReadWriteOnce") "resources" (dict "requests" (dict "storage" (toString .Values.workVolume.size))) -}}
+{{- $workVolumeClaim := dict -}}
+{{- if eq .Values.containerMode.type "kubernetes" -}}
+{{- $workVolumeClaim = dict "accessModes" (list "ReadWriteOnce") "resources" (dict "requests" (dict "storage" (toString .Values.workVolume.size))) -}}
 {{- with .Values.storageClass -}}
 {{- $_ := set $workVolumeClaim "storageClassName" . -}}
+{{- end -}}
 {{- end -}}
 apiVersion: source.toolkit.fluxcd.io/v1
 kind: OCIRepository
@@ -58,10 +61,12 @@ spec:
     runnerGroup: {{ .Values.runnerGroup | quote }}
     controllerServiceAccount:
 {{ toYaml .Values.controllerServiceAccount | indent 6 }}
-    {{- /* The same claim as the work volume below, as in the upstream chart's kubernetes mode examples, the chart
-    uses it for the work volume when the template has none */}}
     containerMode:
+{{- if eq .Values.containerMode.type "kubernetes" }}
 {{ toYaml (merge (dict "kubernetesModeWorkVolumeClaim" $workVolumeClaim) .Values.containerMode) | indent 6 }}
+{{- else }}
+{{ toYaml .Values.containerMode | indent 6 }}
+{{- end }}
     listenerTemplate:
       metadata:
         annotations:
@@ -89,6 +94,7 @@ spec:
             env:
               - name: RUNNER_WORKDIR
                 value: {{ .Values.runner.env.workdir | quote }}
+{{- if eq .Values.containerMode.type "kubernetes" }}
               - name: ACTIONS_RUNNER_CONTAINER_HOOKS
                 value: {{ .Values.runner.env.actionsRunnerContainerHooks | quote }}
               - name: ACTIONS_RUNNER_CONTAINER_HOOK_TEMPLATE
@@ -97,6 +103,7 @@ spec:
                 valueFrom:
                   fieldRef:
                     fieldPath: metadata.name
+{{- end }}
               - name: ACTIONS_RUNNER_REQUIRE_JOB_CONTAINER
                 value: {{ .Values.runner.env.requireJobContainer | quote }}
               - name: DISABLE_RUNNER_UPDATE
@@ -107,6 +114,14 @@ spec:
                 value: {{ .Values.runner.env.printLogToStdout | quote }}
               - name: ACTIONS_RUNNER_REGION
                 value: {{ .Values.region | quote }}
+{{- if .Values.customCA.enabled }}
+              - name: NODE_EXTRA_CA_CERTS
+{{- if .Values.customCA.completeBundle }}
+                value: /etc/ssl/certs/ca-bundle.crt
+{{- else }}
+                value: /etc/ssl/certs/custom-ca.crt
+{{- end }}
+{{- end }}
             resources:
 {{ toYaml .Values.runner.resources | indent 14 }}
             startupProbe:
@@ -126,12 +141,31 @@ spec:
               timeoutSeconds: {{ .Values.runner.probe.timeoutSeconds }}
               failureThreshold: {{ .Values.runner.probe.failureThreshold }}
             volumeMounts:
+{{- if eq .Values.containerMode.type "kubernetes" }}
               - name: hook-templates
                 mountPath: /etc/arc-templates
                 readOnly: true
+{{- end }}
               - name: work
                 mountPath: /home/runner/_work
+{{- if .Values.customCA.enabled }}
+              # In kubernetes mode, the hook job-pod template would also need this mount; none mode only runs this runner pod.
+              - name: custom-ca
+{{- if .Values.customCA.completeBundle }}
+                mountPath: /etc/ssl/certs/ca-certificates.crt
+{{- else }}
+                mountPath: /etc/ssl/certs/custom-ca.crt
+{{- end }}
+                subPath: {{ .Values.customCA.key | quote }}
+                readOnly: true
+{{- end }}
         volumes:
+{{- if .Values.customCA.enabled }}
+          - name: custom-ca
+            configMap:
+              name: {{ .Values.customCA.configMapName | quote }}
+{{- end }}
+{{- if eq .Values.containerMode.type "kubernetes" }}
           - name: hook-templates
             configMap:
               name: arc-container-hook-template
@@ -140,5 +174,10 @@ spec:
               volumeClaimTemplate:
                 spec:
 {{ toYaml $workVolumeClaim | indent 18 }}
+{{- else }}
+          - name: work
+            emptyDir:
+              sizeLimit: {{ .Values.workVolume.size }}
+{{- end }}
     proxy:
 {{ toYaml .Values.proxy | indent 6 }}
