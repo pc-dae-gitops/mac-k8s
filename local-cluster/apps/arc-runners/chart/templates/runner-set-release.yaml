@@ -179,5 +179,7 @@ spec:
             emptyDir:
               sizeLimit: {{ .Values.workVolume.size }}
 {{- end }}
+{{- with .Values.proxy }}
     proxy:
-{{ toYaml .Values.proxy | indent 6 }}
+{{ toYaml . | indent 6 }}
+{{- end }}

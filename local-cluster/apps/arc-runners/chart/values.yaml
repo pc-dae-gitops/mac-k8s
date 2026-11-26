@@ -113,3 +113,14 @@ runner:
 # Work volume defaults. The size is also used as the none-mode emptyDir sizeLimit.
 workVolume:
   size: 10Gi
+
+# Proxy settings passed to runner and listener pods by the upstream chart, omitted when empty.
+# For example:
+#   proxy:
+#     http:
+#       url: http://proxy.example.com:80
+#     https:
+#       url: http://proxy.example.com:80
+#     noProxy:
+#       - .cluster.local
+proxy: {}
