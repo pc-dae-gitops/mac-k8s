@@ -23,6 +23,29 @@ Apps are described in `local-cluster/apps/inputs/apps.yaml` in the cluster repos
 
 Add them to `local-cluster/apps/inputs/apps.yaml` in the cluster repository, then run `deploy-apps.sh`, which writes each app's `secrets` to Vault. The examples' `sourceSecret` is `observability-git-token`, so each app needs its own copy of the observability repository token template at `resources/secrets/apps/<app>/observability-git-token.json`; `secrets.sh` loads it into Vault.
 
+### App infrastructure
+
+An app's `infra` deploys its infrastructure, e.g. `Terraform` objects applied by tofu-controller on an EKS cluster, from the app's source repository and branch, so the infrastructure and the app use the same branch:
+
+```yaml
+      - name: voters
+        namespace: voters
+        source:
+          sourceGitHubOrg: pc-dae-voters
+          sourceGitHubRepo: voters
+          sourceBranch: main
+          sourcePath: deploy/eks
+        infra:
+          path: infra/aws/flux
+          dependsOn:
+            - core-eks
+        secrets:
+          tf-vars:
+            db_password: ${VOTERS_PGPASSWORD}
+```
+
+The ResourceSet creates the `<app>` GitRepository in `flux-system`, which the `Terraform` objects' `sourceRef` uses, and the `<app>-infra` Kustomization, which applies the manifests at `infra.path`, with `postBuild` substitution of `appName`, `nameSpace`, `sourceBranch`, and the `cluster-config` and `tf-config` ConfigMaps' settings. The repository must be public. The app's `tf-vars` secret is readable by the `flux-system` SecretStore, at `apps/<app>/tf-vars`, so the manifests can have an ExternalSecret for the `Terraform` objects' `varsFrom`. Removing the app or its `infra` doesn't delete the `<app>-infra` Kustomization, as pruning its `Terraform` objects destroys the infrastructure, suspend it and delete the `Terraform` objects, then delete it.
+
 ### Corporate environments
 
 The app releases get the same corporate environment settings as the core addons, see `local-cluster/core/charts/lib/addon-lib`. The `local-cluster/templates/helm-release` HelmRelease passes `cluster-config`'s `mirrorRegistry`, `imagePullSecretName`, `proxy` and `certs` to every release as `global.corp` values. `deploy-apps.sh` creates the image pull secret and the `proxy-config` and `custom-ca` ConfigMaps in each app namespace, as `setup.sh` does for the core addon namespaces. Run it again after changing `proxy.yaml` or `root-ca.crt`. The observability charts use the settings as described in the observability repository's [obs-lib](https://github.com/pc-dae/observability/tree/develop/lib/obs-lib/README.md). Charts that don't use them ignore them.
@@ -279,7 +302,7 @@ The address is looked up, using https://checkip.amazonaws.com, each time `setup.
 
 The EKS cluster's pods can use its ingress domain, e.g. `https://vault.<ingress domain>`, rather than in-cluster addresses, so they use HTTPS and only need network access to Traefik. `terraform/aws/eks` creates a Route 53 private hosted zone for the ingress domain, `<Elastic IP address>.nip.io`, no public domain is needed. `setup.sh` sets its records, the domain and `*.<domain>`, to the load balancer's private IP addresses, so in the EKS VPC the ingress host names resolve to them, and connections come from the VPC's CIDR block, which is allowed. Elsewhere, e.g. on this machine, nip.io resolves them to the public IP addresses.
 
-An application VPC, e.g. one with VMs, can do the same: peer it with the EKS VPC, with routes in both, and associate it with the zone using `aws_route53_zone_association`, its ID is `ingress_private_zone_id` in the `tf-config` ConfigMap. The `tf-runner` role can associate VPCs with the zone. Run `setup.sh` in the `target-cluster` folder once the peering exists, so the peered VPC's CIDR block is allowed. If the load balancer is replaced, e.g. Traefik's Service is deleted, run `setup.sh` again to update the zone's records.
+An application VPC, e.g. one with VMs, can do the same: peer it with the EKS VPC, with routes in both, and associate it with the zone using `aws_route53_zone_association`, its ID is `ingress_private_zone_id` in the `tf-config` ConfigMap. The `tf-runner` role can associate VPCs with the zone and add records to it, e.g. a CNAME for an application's database, so its pods use a known name, use names other than the ingress host names. Run `setup.sh` in the `target-cluster` folder once the peering exists, so the peered VPC's CIDR block is allowed. If the load balancer is replaced, e.g. Traefik's Service is deleted, run `setup.sh` again to update the zone's records.
 
 ### AWS credentials
 

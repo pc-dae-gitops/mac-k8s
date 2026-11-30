@@ -212,6 +212,11 @@ path "${secrets}receiver-token" {
 path "${secrets}aws-credentials" {
   capabilities = ["read"]
 }
+# The Terraform variables of an app's infrastructure, its tf-vars secret in apps.yaml, see
+# local-cluster/resourcesets/apps.yaml
+path "${secrets}apps/+/tf-vars" {
+  capabilities = ["read"]
+}
 EOF
 }
 
