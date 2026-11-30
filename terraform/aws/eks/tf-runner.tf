@@ -50,6 +50,21 @@ resource "aws_iam_role_policy" "tf_runner" {
         Action   = ["eks:DescribeCluster"]
         Resource = "*"
       },
+      {
+        # Associate an application's VPC with the ingress domain's private hosted zone, see main.tf
+        Effect = "Allow"
+        Action = [
+          "route53:AssociateVPCWithHostedZone",
+          "route53:DisassociateVPCFromHostedZone",
+          "route53:GetHostedZone",
+        ]
+        Resource = aws_route53_zone.ingress.arn
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["route53:GetChange", "route53:ListHostedZones", "route53:ListHostedZonesByName", "route53:ListHostedZonesByVPC"]
+        Resource = "*"
+      },
     ]
   })
 }

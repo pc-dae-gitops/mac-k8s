@@ -1,6 +1,6 @@
 vault
 flux-system
-ingress-nginx
+traefik
 cert-manager
 kyverno
 external-secrets

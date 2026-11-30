@@ -57,6 +57,7 @@ spec:
       - cluster_endpoint
       - cluster_certificate_authority_data
       - vpc_id
+      - ingress_public_ips
   runnerPodTemplate:
     spec:
       envFrom:

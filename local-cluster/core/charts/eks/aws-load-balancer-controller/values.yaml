@@ -1,0 +1,12 @@
+# Cluster settings, set from the cluster-config ConfigMap by the HelmRelease, see lib/addon-lib
+clusterType: eks
+mirrorRegistry: ""
+imagePullSecretName: ""
+proxy: false
+certs: false
+dnsSuffix: ""
+clusterName: ""
+# The nodes' instance metadata isn't reachable from pods, so the region and VPC are set, see eks_ingress_env in
+# bin/lib.sh
+awsRegion: ""
+awsVpcId: ""

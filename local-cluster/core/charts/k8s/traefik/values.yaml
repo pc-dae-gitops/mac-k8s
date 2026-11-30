@@ -1,0 +1,15 @@
+# Cluster settings, set from the cluster-config ConfigMap by the HelmRelease, see lib/addon-lib
+clusterType: k8s
+mirrorRegistry: ""
+imagePullSecretName: ""
+proxy: false
+certs: false
+dnsSuffix: ""
+# kind cluster, Traefik binds the host ports kind maps to the host
+kindCluster: false
+# EKS clusters, comma separated CIDR blocks that can reach the ingress load balancer, all if empty
+ingressSourceRanges: ""
+# EKS clusters, comma separated CIDR blocks of the VPC and peered VPCs, also allowed when ingressSourceRanges is set
+ingressVpcSourceRanges: ""
+# EKS clusters, comma separated allocation IDs of the load balancer's Elastic IP addresses, one per public subnet
+ingressEipAllocations: ""

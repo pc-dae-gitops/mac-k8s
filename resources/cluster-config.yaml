@@ -43,8 +43,18 @@ data:
   vaultIngress: "${vaultIngress:=}"
   # Cluster repository folder with the cluster's apps, see local-cluster/release.yaml and local-cluster/resourcesets
   targetPath: "${target_path}"
-  # Comma separated CIDR blocks that can reach the ingress load balancer on cloud clusters, e.g. eks
+  # Comma separated CIDR blocks that can reach the ingress load balancer on cloud clusters, e.g. eks, by default this
+  # machine's public IP address when setup.sh was last run
   ingressSourceRanges: "${INGRESS_SOURCE_RANGES:-}"
+  # EKS clusters, the CIDR blocks of the VPC and VPCs peered with it, also allowed when ingressSourceRanges is set. In
+  # them the ingress domain resolves to the load balancer's private IP addresses, see eks_ingress_private_dns in
+  # bin/lib.sh. Not allowed to SSH to VMs, ssh_cidrs is ingressSourceRanges
+  ingressVpcSourceRanges: "${INGRESS_VPC_SOURCE_RANGES:-}"
+  # EKS clusters, the ingress load balancer's Elastic IP addresses and the AWS Load Balancer Controller's settings, see
+  # eks_ingress_env in bin/lib.sh
+  ingressEipAllocations: "${INGRESS_EIP_ALLOCATIONS:-}"
+  awsRegion: "${AWS_REGION:-}"
+  awsVpcId: "${AWS_VPC_ID:-}"
   # Ingress domain of the target cluster created by setup.sh --target, e.g. eks, see target_dns_suffix in bin/lib.sh.
   # Used by the cluster's apps, e.g. otel sends the kind cluster's telemetry to the EKS cluster's VictoriaMetrics and
   # Loki. Empty until the target cluster's ingress domain is set

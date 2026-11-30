@@ -18,6 +18,7 @@ data:
   # The latest when the cluster was created, kept when setup.sh --target eks is run again. Change it and commit and
   # push this file to replace the nodes with a newer AMI, see eks-ami.sh
   node_ami_release_version: "${EKS_NODE_AMI_RELEASE}"
+  # By default this machine's public IP address when setup.sh --target eks was last run, see eks_target_env
   endpoint_public_access_cidrs: "${EKS_PUBLIC_ACCESS_CIDRS}"
   owner_email: "${USER_EMAIL}"
   tf_state_bucket: "${TF_STATE_BUCKET}"

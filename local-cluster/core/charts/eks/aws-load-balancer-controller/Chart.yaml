@@ -1,0 +1,9 @@
+apiVersion: v2
+name: aws-load-balancer-controller
+description: AWS Load Balancer Controller, creates the ingress controller's network load balancer on EKS clusters
+version: 0.1.0
+appVersion: "0.1.0"
+dependencies:
+  - name: addon-lib
+    version: 0.1.0
+    repository: file://../../lib/addon-lib

@@ -680,7 +680,62 @@ function eks_target_env() {
   export EKS_NODE_MIN="${EKS_NODE_MIN:-2}"
   export EKS_NODE_MAX="${EKS_NODE_MAX:-4}"
   export EKS_NODE_DESIRED="${EKS_NODE_DESIRED:-3}"
-  export EKS_PUBLIC_ACCESS_CIDRS="${EKS_PUBLIC_ACCESS_CIDRS:-0.0.0.0/0}"
+  # The EKS API endpoint is only reachable from this machine by default
+  if [ -z "${EKS_PUBLIC_ACCESS_CIDRS:-}" ]; then
+    set_public_ip_cidr
+    export EKS_PUBLIC_ACCESS_CIDRS="${PUBLIC_IP_CIDR}"
+  fi
+}
+
+# Set PUBLIC_IP_CIDR to this machine's public IP address as a CIDR block, e.g. 81.2.3.4/32, the only address that can
+# reach the EKS API endpoint, ingress load balancer and VMs by default. It is looked up each time setup.sh is run, so a
+# changed address, e.g. ISPs change home broadband addresses, is put in the cluster repository's config
+function set_public_ip_cidr() {
+  if [ -n "${PUBLIC_IP_CIDR:-}" ]; then
+    return
+  fi
+  local ip
+  ip="$(curl -sf --max-time 10 https://checkip.amazonaws.com || true)"
+  if [[ ! "${ip}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "Can't find this machine's public IP address, https://checkip.amazonaws.com returned '${ip}'" >&2
+    exit 1
+  fi
+  export PUBLIC_IP_CIDR="${ip}/32"
+  echo "Public IP address: ${PUBLIC_IP_CIDR}" >&2
+}
+
+# Succeeds if the EKS cluster's public API endpoint allows this machine, PUBLIC_IP_CIDR, and the cluster isn't being
+# updated, e.g. its endpoint access being changed. Needs valid AWS credentials
+function eks_endpoint_allows_this_machine() {
+  local status cidrs
+  set_public_ip_cidr
+  read -r status cidrs < <(aws eks describe-cluster --region "${AWS_REGION}" --name "${EKS_CLUSTER_NAME}" \
+    --query 'cluster.[status,join(`,`,resourcesVpcConfig.publicAccessCidrs)]' --output text 2>/dev/null || true)
+  [[ "${status:-}" == "ACTIVE" && ",${cidrs:-}," == *",${PUBLIC_IP_CIDR},"* ]]
+}
+
+# Wait for the EKS cluster's API endpoint to allow this machine. When this machine's public IP address has changed
+# setup.sh --target eks updates the target-config ConfigMap, the eks Terraform object is run now, rather than at its
+# next interval, to apply it. The current context is the local cluster running tofu-controller
+# Usage: eks_wait_endpoint_access [timeout seconds]
+function eks_wait_endpoint_access() {
+  local timeout_secs="${1:-1800}" end
+  if eks_endpoint_allows_this_machine; then
+    return
+  fi
+  echo "Updating the EKS API endpoint's allowed CIDR blocks to ${EKS_PUBLIC_ACCESS_CIDRS}"
+  flux reconcile kustomization flux-system -n flux-system --with-source
+  kubectl annotate terraforms.infra.contrib.fluxcd.io eks -n flux-system --overwrite \
+    reconcile.fluxcd.io/requestedAt="$(date +%s)" >/dev/null
+  end=$((SECONDS + timeout_secs))
+  until eks_endpoint_allows_this_machine; do
+    if (( SECONDS >= end )); then
+      echo "Timed out waiting for the EKS API endpoint to allow ${PUBLIC_IP_CIDR}, see kubectl describe terraform eks -n flux-system" >&2
+      return 1
+    fi
+    echo "Waiting for the EKS API endpoint to allow ${PUBLIC_IP_CIDR}"
+    sleep 20
+  done
 }
 
 # Latest EKS optimized Amazon Linux 2023 node AMI release version for EKS_K8S_VERSION, the node group's ami_type, see
@@ -742,41 +797,90 @@ function commit_and_push() {
   fi
 }
 
-# Ingress domain of an EKS cluster, <ingress load balancer IP>.nip.io, waits for the ingress-nginx load balancer to be
-# active. The NLB has a public IP address in each availability zone, read from its network interfaces rather than DNS,
-# which only returns the zones with healthy targets. The current local_dns is kept if its IP address is still one of
-# them, so the domain doesn't change when setup.sh is rerun
-# Usage: eks_ingress_dns [timeout seconds]
-function eks_ingress_dns() {
-  local timeout_secs="${1:-900}" lb_host="" lb_arn="" lb_state="" lb_ips="" current_ip end
+# Settings for an EKS cluster's ingress load balancer, from the AWS resources created by terraform/aws/eks:
+#   INGRESS_EIP_ALLOCATIONS: the Elastic IP addresses the AWS Load Balancer Controller gives the load balancer
+#   local_dns:               the ingress domain, <first Elastic IP address>.nip.io, it doesn't change when the load
+#                            balancer is replaced, so it is known before the load balancer is created
+#   AWS_VPC_ID:              the cluster's VPC, used by the AWS Load Balancer Controller
+#   INGRESS_VPC_SOURCE_RANGES: the CIDR blocks of the VPC and the VPCs peered with it, which reach the load balancer's
+#                            private IP addresses, see eks_ingress_private_dns. VPCs peered later are added when
+#                            setup.sh is run again
+#   INGRESS_PRIVATE_ZONE_ID: the ingress domain's private hosted zone, created by terraform/aws/eks
+# Needs valid AWS credentials
+function eks_ingress_env() {
+  local eips
+  # Sorted by name, <cluster>-ingress-<n>, so the first is always the same
+  eips="$(aws ec2 describe-addresses --region "${AWS_REGION}" \
+    --filters "Name=tag:Name,Values=${EKS_CLUSTER_NAME}-ingress-*" \
+    --query 'Addresses[].[Tags[?Key==`Name`]|[0].Value,AllocationId,PublicIp]' --output text | sort)"
+  if [ -z "${eips}" ]; then
+    echo "The ingress Elastic IP addresses, ${EKS_CLUSTER_NAME}-ingress-*, don't exist. Run setup.sh --target eks in the" >&2
+    echo "cluster repository's root folder to update the EKS cluster's Terraform" >&2
+    exit 1
+  fi
+  INGRESS_EIP_ALLOCATIONS="$(awk '{print $2}' <<<"${eips}" | paste -sd, -)"
+  export INGRESS_EIP_ALLOCATIONS
+  export local_dns="$(head -1 <<<"${eips}" | awk '{print $3}').nip.io"
+  AWS_VPC_ID="$(aws eks describe-cluster --region "${AWS_REGION}" --name "${EKS_CLUSTER_NAME}" \
+    --query cluster.resourcesVpcConfig.vpcId --output text)"
+  export AWS_VPC_ID
+  INGRESS_VPC_SOURCE_RANGES="$( {
+    aws ec2 describe-vpcs --region "${AWS_REGION}" --vpc-ids "${AWS_VPC_ID}" --query 'Vpcs[].CidrBlock' --output text
+    aws ec2 describe-vpc-peering-connections --region "${AWS_REGION}" \
+      --filters "Name=requester-vpc-info.vpc-id,Values=${AWS_VPC_ID}" "Name=status-code,Values=active" \
+      --query 'VpcPeeringConnections[].AccepterVpcInfo.CidrBlock' --output text
+    aws ec2 describe-vpc-peering-connections --region "${AWS_REGION}" \
+      --filters "Name=accepter-vpc-info.vpc-id,Values=${AWS_VPC_ID}" "Name=status-code,Values=active" \
+      --query 'VpcPeeringConnections[].RequesterVpcInfo.CidrBlock' --output text
+  } | tr '\t' '\n' | grep -v '^$' | sort -u | paste -sd, -)"
+  export INGRESS_VPC_SOURCE_RANGES
+  INGRESS_PRIVATE_ZONE_ID="$(aws route53 list-hosted-zones-by-vpc --region "${AWS_REGION}" --vpc-id "${AWS_VPC_ID}" \
+    --vpc-region "${AWS_REGION}" --query "HostedZoneSummaries[?Name=='${local_dns}.'].HostedZoneId" --output text)"
+  if [ -z "${INGRESS_PRIVATE_ZONE_ID}" ]; then
+    echo "The ingress domain's private hosted zone, ${local_dns}, doesn't exist. Run setup.sh --target eks in the" >&2
+    echo "cluster repository's root folder to update the EKS cluster's Terraform" >&2
+    exit 1
+  fi
+  export INGRESS_PRIVATE_ZONE_ID
+}
+
+# Set the ingress domain's private hosted zone records, <domain> and *.<domain>, to the ingress load balancer's private
+# IP addresses, so in the cluster's VPC, and VPCs associated with the zone, the ingress host names resolve to them,
+# see terraform/aws/eks. Waits for the AWS Load Balancer Controller to create the load balancer. Its private IP
+# addresses, one in each public subnet, don't change unless it is replaced, e.g. Traefik's Service is deleted, then
+# run setup.sh again. Needs eks_ingress_env's settings
+# Usage: eks_ingress_private_dns [timeout seconds]
+function eks_ingress_private_dns() {
+  local timeout_secs="${1:-900}" lb_host="" lb_arn="" lb_state="" ips="" end
   end=$((SECONDS + timeout_secs))
-  while (( SECONDS < end )); do
-    lb_host="$(kubectl get service -n ingress-nginx ingress-nginx-controller \
+  until [ -n "${ips}" ]; do
+    if (( SECONDS >= end )); then
+      echo "Timed out waiting for the ingress load balancer's private IP addresses" >&2
+      return 1
+    fi
+    lb_host="$(kubectl get service -n traefik traefik \
       -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)"
     if [ -n "${lb_host}" ]; then
       read -r lb_arn lb_state < <(aws elbv2 describe-load-balancers --region "${AWS_REGION}" \
         --query "LoadBalancers[?DNSName=='${lb_host}'].[LoadBalancerArn,State.Code]" --output text || true)
       if [ "${lb_state:-}" == "active" ]; then
-        # The NLB's network interfaces are described as ELB net/<name>/<id>, from its ARN
-        lb_ips="$(aws ec2 describe-network-interfaces --region "${AWS_REGION}" \
+        # The load balancer's network interfaces are described as ELB net/<name>/<id>, from its ARN
+        ips="$(aws ec2 describe-network-interfaces --region "${AWS_REGION}" \
           --filters "Name=description,Values=ELB ${lb_arn#*:loadbalancer/}" \
-          --query 'NetworkInterfaces[].Association.PublicIp' --output text | tr '\t' '\n' | grep -v '^None$' | sort)"
-        if [ -n "${lb_ips}" ]; then
-          current_ip="${local_dns%.nip.io}"
-          if grep -qx "${current_ip}" <<<"${lb_ips}"; then
-            echo "${local_dns}"
-          else
-            echo "$(head -1 <<<"${lb_ips}").nip.io"
-          fi
-          return
-        fi
+          --query 'NetworkInterfaces[].PrivateIpAddress' --output text | tr '\t' '\n' | grep -v '^$' | sort)"
       fi
     fi
-    echo "Waiting for the ingress load balancer ${lb_host:-to be created} ${lb_state:-}" >&2
-    sleep 10
+    if [ -z "${ips}" ]; then
+      echo "Waiting for the ingress load balancer ${lb_host:-to be created} ${lb_state:-}"
+      sleep 10
+    fi
   done
-  echo "Timed out waiting for the ingress load balancer's IP addresses" >&2
-  return 1
+  echo "Ingress private IP addresses: $(paste -sd, - <<<"${ips}")"
+  aws route53 change-resource-record-sets --hosted-zone-id "${INGRESS_PRIVATE_ZONE_ID}" --change-batch "$(
+    jq -n --arg domain "${local_dns}" --arg ips "${ips}" '
+      ($ips | split("\n") | map({Value: .})) as $records |
+      {Changes: [$domain, "*." + $domain] | map({Action: "UPSERT", ResourceRecordSet:
+        {Name: ., Type: "A", TTL: 60, ResourceRecords: $records}})}')" >/dev/null
 }
 
 # Wait for an https endpoint to respond, any HTTP status, e.g. vault via the ingress once the DNS name is in use

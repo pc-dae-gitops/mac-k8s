@@ -54,7 +54,7 @@ function args()
 }
 
 # Settings used by setup.sh in the target-cluster folder, layered on the repository's .envrc. local_dns, the ingress
-# domain, is set by setup.sh once the EKS cluster's ingress load balancer exists, an existing value is kept
+# domain, is set by setup.sh from the EKS cluster's ingress Elastic IP addresses, an existing value is kept
 function write_target_envrc()
 {
   local envrc="target-cluster/.envrc" dns=""
@@ -75,7 +75,7 @@ export CLUSTER_TYPE=eks
 export EXTERNAL_VAULT=false
 export CLUSTER_NAME="${EKS_CLUSTER_NAME}"
 export KUBECONFIG="\${HOME}/.kube/eks-${EKS_CLUSTER_NAME}.yaml"
-# <ingress load balancer IP>.nip.io, set by setup.sh once the ingress controller has a load balancer
+# <ingress load balancer Elastic IP address>.nip.io, set by setup.sh
 export local_dns="${dns}"
 export VAULT_ADDR="https://vault.\${local_dns}"
 # The EKS cluster's vault has its own root token and unseal keys, not in git
@@ -95,7 +95,8 @@ function target_setup()
   (
     unset KIND_CLUSTER CLUSTER_IP STORAGE_CLASS INGRESS_CLASS_NAME FLUX_CLUSTER_TYPE KUBELET_INSECURE_TLS \
       VAULT_CA_CONFIGMAP VAULT_CA_KEY CA_CERT CLUSTER_NAME CLUSTER_TYPE VAULT_TOKEN VAULT_ADDR vaultIngress namespace \
-      nameSpace FLUX_SYNC_PATH INGRESS_SOURCE_RANGES local_dns target_path VAULT_INIT_FILE EXTERNAL_VAULT \
+      nameSpace FLUX_SYNC_PATH INGRESS_SOURCE_RANGES INGRESS_EIP_ALLOCATIONS INGRESS_VPC_SOURCE_RANGES AWS_VPC_ID \
+      INGRESS_PRIVATE_ZONE_ID local_dns target_path VAULT_INIT_FILE EXTERNAL_VAULT \
       VAULT_CLUSTER_ID VAULT_SECRETS_PREFIX VAULT_AUTH_MOUNT VAULT_STORE_SUFFIX VAULT_SERVER VAULT_POLICY_PREFIX \
       VAULT_KV_MOUNT VAULT_POLICY VAULT_NAMESPACE VAULT_CACERT
     # kubectl authenticates to EKS using the AWS profile, e.g. AWS SSO, which refreshes its credentials, rather than
@@ -131,6 +132,8 @@ if [ "$finish" == "1" ]; then
     echo "and the runner pod's logs, kubectl logs -n flux-system eks-tf-runner" >&2
     exit 1
   fi
+  # The eks Terraform object may be Ready from a previous run, before this machine's public IP address changed
+  eks_wait_endpoint_access
   # A separate kubeconfig, so the default kubeconfig's current context is still the local cluster
   aws eks update-kubeconfig --region "${AWS_REGION}" --name "${EKS_CLUSTER_NAME}" --alias "eks-${EKS_CLUSTER_NAME}" \
     --kubeconfig "${target_kubeconfig}"
