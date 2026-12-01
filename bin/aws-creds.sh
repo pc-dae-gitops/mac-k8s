@@ -74,8 +74,8 @@ function seconds_to_expiry()
 }
 
 # Replace credentials expiring within this many minutes, a runner pod keeps the credentials it started with and
-# creating an EKS cluster takes 15 to 20 minutes
-min_minutes="${AWS_CREDS_MIN_MINUTES:-45}"
+# creating an EKS cluster takes 15 to 20 minutes. AWS SSO role credentials last an hour, so it must be less than 60
+min_minutes="${AWS_CREDS_MIN_MINUTES:-50}"
 
 # The file's credentials are checked in a subshell, so they don't replace the session's
 if [ -f "${creds_file}" ] && ( source "${creds_file}"; aws sts get-caller-identity >/dev/null 2>&1 && \
@@ -85,6 +85,13 @@ else
   if [ -f "${creds_file}" ]; then
     echo "AWS credentials in ${creds_file} are invalid or expire within ${min_minutes} minutes, using the current session's credentials"
   fi
+  # The AWS CLI reuses its cached SSO role credentials until they are within 15 minutes of expiring, remove them so it
+  # gets new ones, which last an hour, using the SSO session's token
+  for cache_file in ~/.aws/cli/cache/*.json; do
+    if [ -f "${cache_file}" ] && [ "$(jq -r '.ProviderType // ""' "${cache_file}" 2>/dev/null)" == "sso" ]; then
+      rm -f "${cache_file}"
+    fi
+  done
   if ! aws sts get-caller-identity >/dev/null 2>&1; then
     echo "The current session has no valid AWS credentials, e.g. run aws sso login, then run ${0} again" >&2
     exit 1
