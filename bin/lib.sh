@@ -189,7 +189,7 @@ function configure_vault_environment() {
 # Write the Vault policies for the secrets written by secrets.sh and aws-creds.sh, using the settings set by
 # configure_vault_environment. namespace-common is attached to every app namespace's role, see deploy-apps.sh, for the
 # ExternalSecrets in local-cluster/templates/namespace/vault.yaml. flux-system is attached to the flux-system role,
-# for the ExternalSecrets in local-cluster/bases/flux/secrets.yaml and local-cluster/targets/eks/infra
+# for the ExternalSecrets in local-cluster/bases/flux/secrets.yaml and local-cluster/targets/eks/credentials
 # Usage: write_vault_common_policies [vault option]...
 function write_vault_common_policies() {
     local secrets="${VAULT_KV_MOUNT}/data/${VAULT_SECRETS_PREFIX}"

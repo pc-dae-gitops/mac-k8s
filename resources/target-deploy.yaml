@@ -18,16 +18,41 @@ spec:
     kind: GitRepository
     name: mac-k8s-config
 ---
+# The target's credentials, used by the Terraform runner pods. Ready once External Secrets has created the secret from
+# Vault, i.e. after bin/aws-creds.sh has written them, so the runner pods don't start without them
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: ${TARGET_TYPE}-credentials
+  namespace: flux-system
+spec:
+  # The secrets Kustomization deploys the External Secrets vault SecretStore
+  dependsOn:
+    - name: secrets
+  interval: 5m0s
+  retryInterval: 30s
+  timeout: 2m
+  path: ./local-cluster/targets/${TARGET_TYPE}/credentials
+  prune: true
+  wait: true
+  sourceRef:
+    kind: GitRepository
+    name: mac-k8s-config
+  postBuild:
+    substituteFrom:
+      # vaultSecretsPrefix, the Vault path of the target's credentials, see credentials/aws-credentials.yaml
+      - kind: ConfigMap
+        name: cluster-config
+---
 apiVersion: kustomize.toolkit.fluxcd.io/v1
 kind: Kustomization
 metadata:
   name: ${TARGET_TYPE}-infra
   namespace: flux-system
 spec:
-  # The secrets Kustomization deploys the External Secrets vault SecretStore, used for the target's credentials
   dependsOn:
     - name: tofu-controller
-    - name: secrets
+    - name: ${TARGET_TYPE}-credentials
   interval: 5m0s
   retryInterval: 30s
   timeout: 2m
@@ -41,8 +66,5 @@ spec:
     name: mac-k8s-config
   postBuild:
     substituteFrom:
-      # vaultSecretsPrefix, the Vault path of the target's credentials, see infra/aws-credentials.yaml
-      - kind: ConfigMap
-        name: cluster-config
       - kind: ConfigMap
         name: target-config

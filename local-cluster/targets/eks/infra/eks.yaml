@@ -2,7 +2,7 @@
 # Deployed by the eks-infra Kustomization, which setup.sh --target eks renders from resources/target-deploy.yaml. Its
 # postBuild substitutes the target-config ConfigMap's settings, see resources/eks-config.yaml
 # The state is in the S3 bucket and DynamoDB lock table created by bin/aws-tf-backend.sh
-# The runner uses the AWS credentials in the aws-credentials secret, see aws-credentials.yaml
+# The runner uses the AWS credentials in the aws-credentials secret, see ../credentials/aws-credentials.yaml
 # Deleting this object destroys the AWS resources, see bin/eks-teardown.sh
 apiVersion: infra.contrib.fluxcd.io/v1alpha2
 kind: Terraform

@@ -12,7 +12,7 @@ function usage()
     echo "This script checks the AWS credentials in the cluster repository's creds/aws.sh, which is not in git" >&2
     echo "If the file is missing or its credentials have expired it is written with the current session's credentials," >&2
     echo "e.g. after aws sso login. Then it writes them to Vault at secrets/aws-credentials, External Secrets creates the" >&2
-    echo "aws-credentials secret used by the tofu-controller runner pods, see local-cluster/targets/eks/infra" >&2
+    echo "aws-credentials secret used by the tofu-controller runner pods, see local-cluster/targets/eks/credentials" >&2
     echo "Run it when temporary credentials expire, e.g. AWS SSO credentials" >&2
     echo "  --debug: emmit debugging information" >&2
     echo "  --tls-skip: skip vault TLS verification" >&2
