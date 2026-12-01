@@ -41,7 +41,7 @@ output "ingress_eip_allocation_ids" {
 }
 
 output "ingress_public_ips" {
-  description = "Comma separated public IP addresses of the ingress load balancer, the ingress domain is <first>.nip.io"
+  description = "Comma separated public IP addresses of the ingress load balancer, the ingress domain is <first>.sslip.io"
   value       = join(",", aws_eip.ingress[*].public_ip)
 }
 

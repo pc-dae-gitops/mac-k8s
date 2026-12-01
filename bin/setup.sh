@@ -133,7 +133,7 @@ if [ "$CLUSTER_TYPE" != "k8s" ]; then
       export INGRESS_SOURCE_RANGES="${PUBLIC_IP_CIDR}"
     fi
     echo "Ingress source ranges: ${INGRESS_SOURCE_RANGES}"
-    # The ingress domain, <Elastic IP address>.nip.io, and the load balancer's settings
+    # The ingress domain, <Elastic IP address>.sslip.io, and the load balancer's settings
     eks_target_env
     eks_ingress_env
     export VAULT_ADDR="https://vault.${local_dns}"

@@ -809,7 +809,7 @@ function commit_and_push() {
 
 # Settings for an EKS cluster's ingress load balancer, from the AWS resources created by terraform/aws/eks:
 #   INGRESS_EIP_ALLOCATIONS: the Elastic IP addresses the AWS Load Balancer Controller gives the load balancer
-#   local_dns:               the ingress domain, <first Elastic IP address>.nip.io, it doesn't change when the load
+#   local_dns:               the ingress domain, <first Elastic IP address>.sslip.io, it doesn't change when the load
 #                            balancer is replaced, so it is known before the load balancer is created
 #   AWS_VPC_ID:              the cluster's VPC, used by the AWS Load Balancer Controller
 #   INGRESS_VPC_SOURCE_RANGES: the CIDR blocks of the VPC and the VPCs peered with it, which reach the load balancer's
@@ -830,7 +830,7 @@ function eks_ingress_env() {
   fi
   INGRESS_EIP_ALLOCATIONS="$(awk '{print $2}' <<<"${eips}" | paste -sd, -)"
   export INGRESS_EIP_ALLOCATIONS
-  export local_dns="$(head -1 <<<"${eips}" | awk '{print $3}').nip.io"
+  export local_dns="$(head -1 <<<"${eips}" | awk '{print $3}').sslip.io"
   AWS_VPC_ID="$(aws eks describe-cluster --region "${AWS_REGION}" --name "${EKS_CLUSTER_NAME}" \
     --query cluster.resourcesVpcConfig.vpcId --output text)"
   export AWS_VPC_ID

@@ -75,7 +75,7 @@ export CLUSTER_TYPE=eks
 export EXTERNAL_VAULT=false
 export CLUSTER_NAME="${EKS_CLUSTER_NAME}"
 export KUBECONFIG="\${HOME}/.kube/eks-${EKS_CLUSTER_NAME}.yaml"
-# <ingress load balancer Elastic IP address>.nip.io, set by setup.sh
+# <ingress load balancer Elastic IP address>.sslip.io, set by setup.sh
 export local_dns="${dns}"
 export VAULT_ADDR="https://vault.\${local_dns}"
 # The EKS cluster's vault has its own root token and unseal keys, not in git

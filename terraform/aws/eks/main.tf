@@ -154,7 +154,7 @@ module "aws_lb_controller_pod_identity" {
 }
 
 # The ingress load balancer's public IP addresses, one in each availability zone's public subnet. They are kept when
-# the load balancer is replaced, so the ingress domain, <first IP address>.nip.io, doesn't change, see
+# the load balancer is replaced, so the ingress domain, <first IP address>.sslip.io, doesn't change, see
 # eks_ingress_env in bin/lib.sh. The load balancer must be deleted before they are, see bin/eks-teardown.sh
 resource "aws_eip" "ingress" {
   count  = var.az_count
@@ -167,10 +167,10 @@ resource "aws_eip" "ingress" {
 # Private hosted zone for the ingress domain. In the cluster's VPC, and VPCs associated with the zone, e.g. a peered
 # application VPC, the ingress host names resolve to the load balancer's private IP addresses rather than its public
 # ones, so the cluster's pods and the application's VMs reach it from their VPC addresses. Elsewhere, e.g. on this
-# machine, they resolve to the public IP addresses using nip.io. Its records are set by setup.sh once the load
+# machine, they resolve to the public IP addresses using sslip.io. Its records are set by setup.sh once the load
 # balancer exists, see eks_ingress_private_dns in bin/lib.sh
 resource "aws_route53_zone" "ingress" {
-  name = "${aws_eip.ingress[0].public_ip}.nip.io"
+  name = "${aws_eip.ingress[0].public_ip}.sslip.io"
   # The records set by setup.sh aren't in the Terraform state
   force_destroy = true
 

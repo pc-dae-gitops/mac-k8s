@@ -117,7 +117,7 @@ spec:
     service:
       {{- if eq .Values.clusterType "eks" }}
       # An internet facing network load balancer created by the AWS Load Balancer Controller, targeting the Traefik pods,
-      # with the cluster's Elastic IP addresses, so the ingress domain, <first IP address>.nip.io, doesn't change
+      # with the cluster's Elastic IP addresses, so the ingress domain, <first IP address>.sslip.io, doesn't change
       annotations:
         service.beta.kubernetes.io/aws-load-balancer-type: external
         service.beta.kubernetes.io/aws-load-balancer-scheme: internet-facing
