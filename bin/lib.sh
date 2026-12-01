@@ -896,15 +896,21 @@ function eks_ingress_private_dns() {
 # Wait for an https endpoint to respond, any HTTP status, e.g. vault via the ingress once the DNS name is in use
 # Usage: wait_for_url <url> [timeout seconds]
 function wait_for_url() {
-  local url="${1:?usage: wait_for_url <url> [timeout seconds]}" timeout_secs="${2:-600}" end code
+  local url="${1:?usage: wait_for_url <url> [timeout seconds]}" timeout_secs="${2:-600}" end code out
   end=$((SECONDS + timeout_secs))
   while (( SECONDS < end )); do
-    code="$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 "${url}" || true)"
+    # curl's error, e.g. the name doesn't resolve, followed by the status code, 000 if there's no response
+    out="$(curl -sSk -o /dev/null -w '%{http_code}' --max-time 5 "${url}" 2>&1 || true)"
+    code="${out: -3}"
     # The ingress controller's default backend returns 404 for hosts no ingress matches
     if [[ "${code}" != "000" && "${code}" != "404" ]]; then
       return
     fi
-    echo "Waiting for ${url}" >&2
+    if [[ "${code}" == "404" ]]; then
+      echo "Waiting for ${url}, the ingress controller returned 404, no ingress matches the host yet" >&2
+    else
+      echo "Waiting for ${url}, ${out%000}" >&2
+    fi
     sleep 10
   done
   echo "Timed out waiting for ${url}" >&2
