@@ -712,10 +712,14 @@ function set_public_ip_cidr() {
 # Succeeds if the EKS cluster's public API endpoint allows this machine, PUBLIC_IP_CIDR, and the cluster isn't being
 # updated, e.g. its endpoint access being changed. Needs valid AWS credentials
 function eks_endpoint_allows_this_machine() {
-  local status cidrs
+  local status cidrs out
   set_public_ip_cidr
-  read -r status cidrs < <(aws eks describe-cluster --region "${AWS_REGION}" --name "${EKS_CLUSTER_NAME}" \
-    --query 'cluster.[status,join(`,`,resourcesVpcConfig.publicAccessCidrs)]' --output text 2>/dev/null || true)
+  if ! out="$(aws eks describe-cluster --region "${AWS_REGION}" --name "${EKS_CLUSTER_NAME}" \
+      --query 'cluster.[status,join(`,`,resourcesVpcConfig.publicAccessCidrs)]' --output text 2>&1)"; then
+    echo "Can't describe the EKS cluster ${EKS_CLUSTER_NAME}, if the AWS credentials have expired run aws-creds.sh: ${out}" >&2
+    return 1
+  fi
+  read -r status cidrs <<< "${out}"
   [[ "${status:-}" == "ACTIVE" && ",${cidrs:-}," == *",${PUBLIC_IP_CIDR},"* ]]
 }
 
@@ -725,7 +729,7 @@ function eks_endpoint_allows_this_machine() {
 # Usage: eks_wait_endpoint_access [timeout seconds]
 function eks_wait_endpoint_access() {
   local timeout_secs="${1:-1800}" end
-  if eks_endpoint_allows_this_machine; then
+  if load_aws_creds && eks_endpoint_allows_this_machine; then
     return
   fi
   echo "Updating the EKS API endpoint's allowed CIDR blocks to ${EKS_PUBLIC_ACCESS_CIDRS}"
@@ -733,7 +737,8 @@ function eks_wait_endpoint_access() {
   kubectl annotate terraforms.infra.contrib.fluxcd.io eks -n flux-system --overwrite \
     reconcile.fluxcd.io/requestedAt="$(date +%s)" >/dev/null
   end=$((SECONDS + timeout_secs))
-  until eks_endpoint_allows_this_machine; do
+  # Reload the credentials each time, they may have been refreshed by aws-creds.sh while waiting
+  until load_aws_creds && eks_endpoint_allows_this_machine; do
     if (( SECONDS >= end )); then
       echo "Timed out waiting for the EKS API endpoint to allow ${PUBLIC_IP_CIDR}, see kubectl describe terraform eks -n flux-system" >&2
       return 1

@@ -117,8 +117,10 @@ fi
 export CLUSTER_NAME="${CLUSTER_NAME:-$(default_cluster_name)}"
 configure_vault_environment
 export_vault_cacert
+# credential_expiry is the eks Terraform object's credential_expiry variable, its plans fail if they expire too soon
 jq -n '{AWS_ACCESS_KEY_ID: env.AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY: env.AWS_SECRET_ACCESS_KEY,
-        AWS_REGION: env.AWS_REGION, AWS_DEFAULT_REGION: env.AWS_REGION}
+        AWS_REGION: env.AWS_REGION, AWS_DEFAULT_REGION: env.AWS_REGION,
+        credential_expiry: (env.AWS_CREDENTIAL_EXPIRATION // "")}
        + (if env.AWS_SESSION_TOKEN then {AWS_SESSION_TOKEN: env.AWS_SESSION_TOKEN} else {} end)' | \
   vault kv put ${tls_skip} -mount="${VAULT_KV_MOUNT}" "${VAULT_SECRETS_PREFIX}aws-credentials" - >/dev/null
 echo "Written AWS credentials to Vault at ${VAULT_KV_MOUNT}/${VAULT_SECRETS_PREFIX}aws-credentials"
@@ -138,6 +140,10 @@ if kubectl get externalsecrets.external-secrets.io aws-credentials -n flux-syste
     exit 1
   fi
 fi
-for tf in $(kubectl get terraforms.infra.contrib.fluxcd.io -n flux-system -o name 2>/dev/null || true); do
-  kubectl annotate -n flux-system "${tf}" --overwrite reconcile.fluxcd.io/requestedAt="$(date +%s)"
+# Only the failed ones, e.g. their credentials expired, so running it periodically doesn't run the others' plans
+for tf in $(kubectl get terraforms.infra.contrib.fluxcd.io -n flux-system \
+    -o jsonpath='{range .items[*]}{.metadata.name}={.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' \
+    2>/dev/null | sed -n 's/=False$//p' || true); do
+  kubectl annotate -n flux-system "terraforms.infra.contrib.fluxcd.io/${tf}" --overwrite \
+    reconcile.fluxcd.io/requestedAt="$(date +%s)"
 done

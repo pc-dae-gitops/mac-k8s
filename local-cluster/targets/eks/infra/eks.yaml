@@ -48,6 +48,11 @@ spec:
         - owner_email
         - tf_state_bucket
         - tf_lock_table
+    # Written by bin/aws-creds.sh, plans fail if the runner's credentials expire too soon, see terraform/aws/eks
+    - kind: Secret
+      name: aws-credentials
+      varsKeys:
+        - credential_expiry
   # Used to connect to the cluster, i.e. by setup.sh to add it to the kubeconfig
   writeOutputsToSecret:
     name: eks-outputs
