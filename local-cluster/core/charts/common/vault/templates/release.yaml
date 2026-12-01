@@ -65,6 +65,10 @@ spec:
         storageClass: {{ $storageClass }}
       serviceAccount:
         name: vault
+      # Ready while uninitialised or sealed, otherwise the ingress has no endpoints and vault-init.sh and
+      # vault-unseal.sh, which connect through it, get 503 no available server
+      readinessProbe:
+        path: "/v1/sys/health?standbyok=true&sealedcode=204&uninitcode=204"
       # The vault CLI in the pod, i.e. vault-unseal.sh, connects to https://127.0.0.1:8200, which is not in the certificate
       extraEnvironmentVars:
         VAULT_TLS_SERVER_NAME: vault.vault.svc
