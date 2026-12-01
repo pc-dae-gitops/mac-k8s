@@ -15,6 +15,17 @@
 #   app-<app>:         the manifests at sourcePath in the source repository, if sourcePath is set or the app has no
 #                      releases, sourcePath defaults to apps/<app>
 #   release-<release>: a HelmRelease for each of the app's releases, see local-cluster/templates/helm-release
+# - if the app has infra, its infrastructure, e.g. Terraform objects applied by tofu-controller, in flux-system:
+#   <app>-infra-source -> <app>-infra
+#   <app>-infra-source: the GitRepository <app> in flux-system, the app's source repository and branch, which the
+#                       Terraform objects' sourceRef uses, see local-cluster/templates/app-source. The repository must be
+#                       public, the app's sourceSecret is in the app's namespace
+#   <app>-infra:        the manifests at infra.path in the source repository, with infra.dependsOn, e.g. core-eks for
+#                       tofu-controller. Substitutes appName, nameSpace, sourceBranch, the cluster-config and, if it
+#                       exists, tf-config ConfigMaps. The Terraform variables in the app's tf-vars secret are readable by
+#                       the flux-system SecretStore, at apps/<app>/tf-vars, e.g. for an ExternalSecret in the manifests.
+#                       Removing the app or its infra does not delete the Kustomization, which would prune the Terraform
+#                       objects and destroy the infrastructure, suspend it and delete the Terraform objects instead
 apiVersion: fluxcd.controlplane.io/v1
 kind: ResourceSet
 metadata:
@@ -33,6 +44,7 @@ spec:
     <<- $config := get $a "config" | default dict >>
     <<- $secrets := get $a "secrets" | default dict >>
     <<- $releases := get $a "releases" | default list >>
+    <<- $infra := get $a "infra" | default dict >>
     <<- $sourceSecret := get $source "sourceSecret" >>
     <<- $sourcePath := get $source "sourcePath" | default (ternary "" (printf "apps/%s" $app) (gt (len $releases) 0)) >>
     <<- $configDep := ternary (printf "app-config-%s" $app) (printf "app-source-%s" $app) (eq (toString (get $a "clusterConfig")) "true") >>
@@ -302,5 +314,72 @@ spec:
             name: cluster-config
           - kind: ConfigMap
             name: << $app >>-config
+    <<- end >>
+    <<- if $infra >>
+    <<- if not (get $infra "path") >><<- fail (printf "app %s infra.path is required" $app) >><<- end >>
+    ---
+    apiVersion: kustomize.toolkit.fluxcd.io/v1
+    kind: Kustomization
+    metadata:
+      name: << $app >>-infra-source
+      namespace: flux-system
+    spec:
+      interval: 5m0s
+      retryInterval: 30s
+      timeout: 2m
+      path: ./local-cluster/templates/app-source
+      prune: true
+      wait: true
+      sourceRef:
+        kind: GitRepository
+        name: mac-k8s-config
+      postBuild:
+        substitute:
+          <<- range $k, $v := $source >>
+          <<- if and (ne $k "sourcePath") (ne $k "sourceSecret") >>
+          << $k >>: << $v | toString | quote >>
+          <<- end >>
+          <<- end >>
+          nameSpace: flux-system
+          appName: << $app >>
+        substituteFrom:
+          - kind: ConfigMap
+            name: cluster-config
+    ---
+    apiVersion: kustomize.toolkit.fluxcd.io/v1
+    kind: Kustomization
+    metadata:
+      name: << $app >>-infra
+      namespace: flux-system
+      annotations:
+        # Pruning the Kustomization's Terraform objects destroys the infrastructure
+        fluxcd.controlplane.io/prune: disabled
+    spec:
+      interval: 5m0s
+      retryInterval: 30s
+      timeout: << get $infra "timeout" | default "2m" >>
+      dependsOn:
+        - name: << $app >>-infra-source
+        <<- range $d := get $infra "dependsOn" | default list >>
+        - name: << $d >>
+        <<- end >>
+      path: ./<< get $infra "path" | trimPrefix "./" >>
+      prune: true
+      # Creating infrastructure usually takes longer than the timeout, wait for the Terraform objects instead
+      wait: false
+      sourceRef:
+        kind: GitRepository
+        name: << $app >>
+      postBuild:
+        substitute:
+          appName: << $app >>
+          nameSpace: << $ns >>
+          sourceBranch: << get $source "sourceBranch" | default "${globalGitHubBranch}" | quote >>
+        substituteFrom:
+          - kind: ConfigMap
+            name: cluster-config
+          - kind: ConfigMap
+            name: tf-config
+            optional: true
     <<- end >>
     <<- end >>

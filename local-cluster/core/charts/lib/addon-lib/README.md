@@ -20,7 +20,7 @@ corporate mirror registry, image pull secret, proxy and additional root CAs.
 | Value | Effect |
 | --- | --- |
 | `clusterType` | `crc` enables the OpenShift settings, i.e. vault `global.openshift`, kyverno webhook namespace exclusions |
-| `kindCluster` | ingress-nginx runs on the kind control-plane node, binding the host ports kind maps to the host |
+| `kindCluster` | Traefik runs on the kind control-plane node, binding the host ports kind maps to the host |
 | `kubeletInsecureTLS` | metrics-server skips kubelet certificate verification, kubelet serving certificates are self signed, i.e. Docker Kubernetes, or kind without the metrics extra |
 | `mirrorRegistry` | Images are pulled from the mirror, the image path is unchanged, i.e. `<mirror>/hashicorp/vault` |
 | `imagePullSecretName` | Added to the `imagePullSecrets` of every addon pod |

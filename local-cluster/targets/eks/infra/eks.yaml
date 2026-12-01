@@ -2,7 +2,7 @@
 # Deployed by the eks-infra Kustomization, which setup.sh --target eks renders from resources/target-deploy.yaml. Its
 # postBuild substitutes the target-config ConfigMap's settings, see resources/eks-config.yaml
 # The state is in the S3 bucket and DynamoDB lock table created by bin/aws-tf-backend.sh
-# The runner uses the AWS credentials in the aws-credentials secret, see aws-credentials.yaml
+# The runner uses the AWS credentials in the aws-credentials secret, see ../credentials/aws-credentials.yaml
 # Deleting this object destroys the AWS resources, see bin/eks-teardown.sh
 apiVersion: infra.contrib.fluxcd.io/v1alpha2
 kind: Terraform
@@ -48,6 +48,11 @@ spec:
         - owner_email
         - tf_state_bucket
         - tf_lock_table
+    # Written by bin/aws-creds.sh, plans fail if the runner's credentials expire too soon, see terraform/aws/eks
+    - kind: Secret
+      name: aws-credentials
+      varsKeys:
+        - credential_expiry
   # Used to connect to the cluster, i.e. by setup.sh to add it to the kubeconfig
   writeOutputsToSecret:
     name: eks-outputs
@@ -57,6 +62,7 @@ spec:
       - cluster_endpoint
       - cluster_certificate_authority_data
       - vpc_id
+      - ingress_public_ips
   runnerPodTemplate:
     spec:
       envFrom:

@@ -1,0 +1,11 @@
+# The IngressClass of the apps' Ingresses, see cluster-config ingressClassName. Traefik's kubernetesIngressNGINX
+# provider serves the IngressClasses with the ingress-nginx controller, translating their nginx.ingress.kubernetes.io
+# annotations, so Ingresses written for ingress-nginx work unchanged
+apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata:
+  name: nginx
+  annotations:
+    ingressclass.kubernetes.io/is-default-class: "true"
+spec:
+  controller: k8s.io/ingress-nginx

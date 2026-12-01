@@ -79,3 +79,16 @@ variable "tf_lock_table" {
   description = "DynamoDB table used to lock the Terraform state, the tf-runner role can use it"
   type        = string
 }
+
+# A runner pod keeps the AWS credentials it started with, if they expire during an apply the state isn't saved and the
+# lock isn't released, so plans fail if they expire within 30 minutes, creating the cluster takes about 20. The
+# Terraform object retries, a new runner pod uses the credentials refreshed by bin/aws-creds.sh
+variable "credential_expiry" {
+  description = "Expiry time of the runner's temporary AWS credentials, RFC 3339, empty if they don't expire"
+  type        = string
+  default     = ""
+  validation {
+    condition     = var.credential_expiry == "" || timecmp(var.credential_expiry, timeadd(plantimestamp(), "30m")) > 0
+    error_message = "The AWS credentials expire within 30 minutes, at ${var.credential_expiry}, run bin/aws-creds.sh to refresh them."
+  }
+}

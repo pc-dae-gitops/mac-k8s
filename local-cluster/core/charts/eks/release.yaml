@@ -1,5 +1,5 @@
 # Core addons for EKS clusters, deployed by the core-eks Kustomization, see local-cluster/release.yaml. EKS clusters use
-# the k8s and common charts, the cluster type specific settings, e.g. ingress-nginx's network load balancer, are
+# the k8s and common charts, the cluster type specific settings, e.g. Traefik's network load balancer, are
 # handled by the charts based on the cluster-config ConfigMap's clusterType. The cluster's own EKS addons provide
 # networking, CoreDNS, kube-proxy and EBS storage, see terraform/aws/eks
 apiVersion: helm.toolkit.fluxcd.io/v2
@@ -79,9 +79,12 @@ spec:
 apiVersion: helm.toolkit.fluxcd.io/v2
 kind: HelmRelease
 metadata:
-  name: eks-nginx
+  name: eks-traefik
   namespace: flux-system
 spec:
+  # Its load balancer is created by the AWS Load Balancer Controller
+  dependsOn:
+    - name: eks-aws-load-balancer-controller
   interval: 5m0s
   timeout: 5m
   targetNamespace: flux-system
@@ -94,7 +97,7 @@ spec:
       remediateLastFailure: true
   chart:
     spec:
-      chart: ./local-cluster/core/charts/k8s/nginx
+      chart: ./local-cluster/core/charts/k8s/traefik
       reconcileStrategy: Revision
       sourceRef:
         kind: GitRepository
@@ -103,6 +106,8 @@ spec:
   # Cluster settings from the cluster-config ConfigMap, substituted by the core Kustomizations, see lib/addon-lib
   values:
     ingressSourceRanges: "${ingressSourceRanges:=}"
+    ingressEipAllocations: "${ingressEipAllocations:=}"
+    ingressVpcSourceRanges: "${ingressVpcSourceRanges:=}"
     clusterType: ${clusterType}
     dnsSuffix: "${dnsSuffix}"
     clusterIP: "${clusterIP:=}"
@@ -156,12 +161,12 @@ spec:
 apiVersion: helm.toolkit.fluxcd.io/v2
 kind: HelmRelease
 metadata:
-  name: nginx-ingress
+  name: ingress-cert
   namespace: flux-system
 spec:
   dependsOn:
     - name: cert-config
-    - name: eks-nginx
+    - name: eks-traefik
   interval: 5m0s
   timeout: 5m
   targetNamespace: flux-system
@@ -421,3 +426,39 @@ spec:
     certs: "${certs:=false}"
     kindCluster: "${kindCluster:=false}"
     kubeletInsecureTLS: "${kubeletInsecureTLS:=false}"
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: eks-aws-load-balancer-controller
+  namespace: flux-system
+spec:
+  interval: 5m0s
+  timeout: 5m
+  targetNamespace: flux-system
+  install:
+    remediation:
+      retries: -1
+  upgrade:
+    remediation:
+      retries: -1
+      remediateLastFailure: true
+  chart:
+    spec:
+      chart: ./local-cluster/core/charts/eks/aws-load-balancer-controller
+      reconcileStrategy: Revision
+      sourceRef:
+        kind: GitRepository
+        name: mac-k8s-config
+        namespace: flux-system
+  # Cluster settings from the cluster-config ConfigMap, substituted by the core Kustomizations, see lib/addon-lib
+  values:
+    clusterName: "${clusterName}"
+    awsRegion: "${awsRegion:=}"
+    awsVpcId: "${awsVpcId:=}"
+    clusterType: ${clusterType}
+    dnsSuffix: "${dnsSuffix}"
+    mirrorRegistry: "${mirrorRegistry:=}"
+    imagePullSecretName: "${imagePullSecretName:=}"
+    proxy: "${proxy:=false}"
+    certs: "${certs:=false}"

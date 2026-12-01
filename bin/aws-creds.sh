@@ -12,7 +12,7 @@ function usage()
     echo "This script checks the AWS credentials in the cluster repository's creds/aws.sh, which is not in git" >&2
     echo "If the file is missing or its credentials have expired it is written with the current session's credentials," >&2
     echo "e.g. after aws sso login. Then it writes them to Vault at secrets/aws-credentials, External Secrets creates the" >&2
-    echo "aws-credentials secret used by the tofu-controller runner pods, see local-cluster/targets/eks/infra" >&2
+    echo "aws-credentials secret used by the tofu-controller runner pods, see local-cluster/targets/eks/credentials" >&2
     echo "Run it when temporary credentials expire, e.g. AWS SSO credentials" >&2
     echo "  --debug: emmit debugging information" >&2
     echo "  --tls-skip: skip vault TLS verification" >&2
@@ -74,8 +74,8 @@ function seconds_to_expiry()
 }
 
 # Replace credentials expiring within this many minutes, a runner pod keeps the credentials it started with and
-# creating an EKS cluster takes 15 to 20 minutes
-min_minutes="${AWS_CREDS_MIN_MINUTES:-45}"
+# creating an EKS cluster takes 15 to 20 minutes. AWS SSO role credentials last an hour, so it must be less than 60
+min_minutes="${AWS_CREDS_MIN_MINUTES:-50}"
 
 # The file's credentials are checked in a subshell, so they don't replace the session's
 if [ -f "${creds_file}" ] && ( source "${creds_file}"; aws sts get-caller-identity >/dev/null 2>&1 && \
@@ -85,6 +85,13 @@ else
   if [ -f "${creds_file}" ]; then
     echo "AWS credentials in ${creds_file} are invalid or expire within ${min_minutes} minutes, using the current session's credentials"
   fi
+  # The AWS CLI reuses its cached SSO role credentials until they are within 15 minutes of expiring, remove them so it
+  # gets new ones, which last an hour, using the SSO session's token
+  for cache_file in ~/.aws/cli/cache/*.json; do
+    if [ -f "${cache_file}" ] && [ "$(jq -r '.ProviderType // ""' "${cache_file}" 2>/dev/null)" == "sso" ]; then
+      rm -f "${cache_file}"
+    fi
+  done
   if ! aws sts get-caller-identity >/dev/null 2>&1; then
     echo "The current session has no valid AWS credentials, e.g. run aws sso login, then run ${0} again" >&2
     exit 1
@@ -110,8 +117,10 @@ fi
 export CLUSTER_NAME="${CLUSTER_NAME:-$(default_cluster_name)}"
 configure_vault_environment
 export_vault_cacert
+# credential_expiry is the eks Terraform object's credential_expiry variable, its plans fail if they expire too soon
 jq -n '{AWS_ACCESS_KEY_ID: env.AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY: env.AWS_SECRET_ACCESS_KEY,
-        AWS_REGION: env.AWS_REGION, AWS_DEFAULT_REGION: env.AWS_REGION}
+        AWS_REGION: env.AWS_REGION, AWS_DEFAULT_REGION: env.AWS_REGION,
+        credential_expiry: (env.AWS_CREDENTIAL_EXPIRATION // "")}
        + (if env.AWS_SESSION_TOKEN then {AWS_SESSION_TOKEN: env.AWS_SESSION_TOKEN} else {} end)' | \
   vault kv put ${tls_skip} -mount="${VAULT_KV_MOUNT}" "${VAULT_SECRETS_PREFIX}aws-credentials" - >/dev/null
 echo "Written AWS credentials to Vault at ${VAULT_KV_MOUNT}/${VAULT_SECRETS_PREFIX}aws-credentials"
@@ -131,6 +140,10 @@ if kubectl get externalsecrets.external-secrets.io aws-credentials -n flux-syste
     exit 1
   fi
 fi
-for tf in $(kubectl get terraforms.infra.contrib.fluxcd.io -n flux-system -o name 2>/dev/null || true); do
-  kubectl annotate -n flux-system "${tf}" --overwrite reconcile.fluxcd.io/requestedAt="$(date +%s)"
+# Only the failed ones, e.g. their credentials expired, so running it periodically doesn't run the others' plans
+for tf in $(kubectl get terraforms.infra.contrib.fluxcd.io -n flux-system \
+    -o jsonpath='{range .items[*]}{.metadata.name}={.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' \
+    2>/dev/null | sed -n 's/=False$//p' || true); do
+  kubectl annotate -n flux-system "terraforms.infra.contrib.fluxcd.io/${tf}" --overwrite \
+    reconcile.fluxcd.io/requestedAt="$(date +%s)"
 done

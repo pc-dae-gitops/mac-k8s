@@ -23,6 +23,29 @@ Apps are described in `local-cluster/apps/inputs/apps.yaml` in the cluster repos
 
 Add them to `local-cluster/apps/inputs/apps.yaml` in the cluster repository, then run `deploy-apps.sh`, which writes each app's `secrets` to Vault. The examples' `sourceSecret` is `observability-git-token`, so each app needs its own copy of the observability repository token template at `resources/secrets/apps/<app>/observability-git-token.json`; `secrets.sh` loads it into Vault.
 
+### App infrastructure
+
+An app's `infra` deploys its infrastructure, e.g. `Terraform` objects applied by tofu-controller on an EKS cluster, from the app's source repository and branch, so the infrastructure and the app use the same branch:
+
+```yaml
+      - name: voters
+        namespace: voters
+        source:
+          sourceGitHubOrg: pc-dae-voters
+          sourceGitHubRepo: voters
+          sourceBranch: main
+          sourcePath: deploy/eks
+        infra:
+          path: infra/aws/flux
+          dependsOn:
+            - core-eks
+        secrets:
+          tf-vars:
+            db_password: ${VOTERS_PGPASSWORD}
+```
+
+The ResourceSet creates the `<app>` GitRepository in `flux-system`, which the `Terraform` objects' `sourceRef` uses, and the `<app>-infra` Kustomization, which applies the manifests at `infra.path`, with `postBuild` substitution of `appName`, `nameSpace`, `sourceBranch`, and the `cluster-config` and `tf-config` ConfigMaps' settings. The repository must be public. The app's `tf-vars` secret is readable by the `flux-system` SecretStore, at `apps/<app>/tf-vars`, so the manifests can have an ExternalSecret for the `Terraform` objects' `varsFrom`. Removing the app or its `infra` doesn't delete the `<app>-infra` Kustomization, as pruning its `Terraform` objects destroys the infrastructure, suspend it and delete the `Terraform` objects, then delete it.
+
 ### Corporate environments
 
 The app releases get the same corporate environment settings as the core addons, see `local-cluster/core/charts/lib/addon-lib`. The `local-cluster/templates/helm-release` HelmRelease passes `cluster-config`'s `mirrorRegistry`, `imagePullSecretName`, `proxy` and `certs` to every release as `global.corp` values. `deploy-apps.sh` creates the image pull secret and the `proxy-config` and `custom-ca` ConfigMaps in each app namespace, as `setup.sh` does for the core addon namespaces. Run it again after changing `proxy.yaml` or `root-ca.crt`. The observability charts use the settings as described in the observability repository's [obs-lib](https://github.com/pc-dae/observability/tree/develop/lib/obs-lib/README.md). Charts that don't use them ignore them.
@@ -58,7 +81,7 @@ Grafana has VictoriaMetrics, the default, and Loki datasources. The otel app's o
 
 The victoria-metrics, loki and grafana apps haven't been tested on crc, and may need SCC changes for their fixed user IDs.
 
-The kind cluster that creates an EKS target cluster can send its telemetry to the EKS cluster's victoria-metrics and loki apps, rather than running its own. Its `cluster-config` has `targetDnsSuffix`, the EKS cluster's ingress domain, set by `setup.sh` once the EKS cluster's ingress load balancer exists. Set the otel gateway's endpoints and CA, the clusters' ingress certificates are issued by the same CA, and set `inCluster` to `false` in otel-cluster, so it doesn't look for them on the kind cluster:
+The kind cluster that creates an EKS target cluster can send its telemetry to the EKS cluster's victoria-metrics and loki apps, rather than running its own. Its `cluster-config` has `targetDnsSuffix`, the EKS cluster's ingress domain, set by `setup.sh` from the EKS cluster's ingress Elastic IP addresses. Set the otel gateway's endpoints and CA, the clusters' ingress certificates are issued by the same CA, and set `inCluster` to `false` in otel-cluster, so it doesn't look for them on the kind cluster:
 
 ```yaml
           - name: otel-gateway
@@ -78,7 +101,7 @@ The kind cluster that creates an EKS target cluster can send its telemetry to th
                     caKey: CA.cer
 ```
 
-The EKS cluster's ingress is only reachable from `INGRESS_SOURCE_RANGES`, which defaults to this machine's public IP address, the kind cluster's too.
+The EKS cluster's ingress is only reachable from `INGRESS_SOURCE_RANGES`, which defaults to this machine's public IP address, the kind cluster's too. The address is looked up each time `setup.sh` is run, see [Network access](#network-access).
 
 The splunk app needs `SPLUNK_ADMIN_PASSWORD` (8 characters or more) and `SPLUNK_HEC_TOKEN` (a GUID, e.g. from `uuidgen`) set in your bash profile. Use the same `SPLUNK_HEC_TOKEN` for the otel app's `splunk-hec-token`, so the otel gateway can send to it. To send logs to it, set `logging.enabled: true` and `targets.splunk.endpoint: http://splunk.splunk.svc:8088` in the otel gateway's values, e.g. `local-cluster/apps/config/otel/gateway-values.yaml` in the cluster repository. The `splunk/splunk` image is amd64 only. On Apple Silicon, add `splunk` to `KIND_EXTRAS`, after `registry`, and set `splunkImageRepository: localhost:5001/splunk` in the app config. The extra relabels the image as arm64 and pushes it to the local registry, which is kept when clusters are deleted. It runs when `kind-cluster.sh` creates the cluster, and again when the cluster already exists, but only pushes the image if the registry doesn't have it. Set `KIND_SPLUNK_TAG` if you change the chart's `image.tag`.
 
@@ -123,7 +146,7 @@ Kind and Docker Desktop clusters:
 
 | Component | crc |
 | --- | --- |
-| Ingress | OpenShift router, Ingresses are converted to Routes, ingress-nginx is not deployed |
+| Ingress | OpenShift router, Ingresses are converted to Routes, Traefik is not deployed |
 | Storage | `crc-csi-hostpath-provisioner` storage class provided by crc |
 | cert-manager | cert-manager Operator for Red Hat OpenShift, `local-cluster/core/crc/cert-manager` |
 | Secrets store csi driver | Secrets Store CSI Driver Operator for Red Hat OpenShift, `local-cluster/core/crc/csi` |
@@ -231,7 +254,7 @@ The EKS settings are set in the cluster repository's `.envrc`. The Terraform var
 | `EKS_NODE_INSTANCE_TYPES` | Comma separated node instance types | `t3.large` |
 | `EKS_NODE_MIN`, `EKS_NODE_MAX`, `EKS_NODE_DESIRED` | Node group size, the desired size is only used when the node group is created | `2`, `4` and `3` |
 | `EKS_NODE_AMI_RELEASE` | Node AMI release version, see [Node AMI](#node-ami) | The latest when the cluster is created |
-| `EKS_PUBLIC_ACCESS_CIDRS` | Comma separated CIDR blocks that can reach the Kubernetes API | `0.0.0.0/0` |
+| `EKS_PUBLIC_ACCESS_CIDRS` | Comma separated CIDR blocks that can reach the Kubernetes API | This machine's public IP address, looked up each time `setup.sh --target eks` is run |
 | `TF_STATE_BUCKET` | Terraform state bucket | `tfstate-<account>-<region>-<EKS_CLUSTER_NAME>` |
 | `TF_LOCK_TABLE` | Terraform state lock table | `tfstate-lock-<EKS_CLUSTER_NAME>` |
 | `AWS_CREDS_FILE` | AWS credentials file | `creds/aws.sh` in the cluster repository |
@@ -255,8 +278,8 @@ The nodes are replaced one at a time, which takes 15 to 30 minutes.
 | Component | EKS |
 | --- | --- |
 | Core addons | `local-cluster/core/charts/eks`, the k8s and common charts with `clusterType` `eks`. Networking, CoreDNS, kube-proxy and EBS storage are EKS addons, see `terraform/aws/eks` |
-| Ingress | ingress-nginx, two replicas in different availability zones, with an internet facing network load balancer, only reachable from `INGRESS_SOURCE_RANGES`, comma separated CIDR blocks, default this machine's public IP address |
-| DNS | `local_dns` is `<load balancer IP>.nip.io`, set by `setup.sh` once the load balancer exists and saved in `target-cluster/.envrc`. Until then the ingress domain is `pending.invalid` |
+| Ingress | Traefik, two replicas in different availability zones, with an internet facing network load balancer created by the AWS Load Balancer Controller, only reachable from `INGRESS_SOURCE_RANGES`, comma separated CIDR blocks, default this machine's public IP address. The load balancer has an Elastic IP address in each availability zone, created by `terraform/aws/eks`, so its addresses don't change when it is replaced |
+| DNS | `local_dns` is `<first Elastic IP address>.sslip.io`, set by `setup.sh` and saved in `target-cluster/.envrc` |
 | Certificates | Issued by the same local CA as the kind cluster, `resources/CA.cer`, so they are trusted on this machine |
 | Vault | Its own root token and unseal keys in `target-cluster/resources/.vault-init.json`, `VAULT_INIT_FILE`, not in git |
 | Terraform | tofu-controller applies Terraform objects deployed to the EKS cluster, e.g. an application's infrastructure. The runner pods use the `tf-runner` IAM role, created by `terraform/aws/eks/tf-runner.tf`, using EKS Pod Identity, with EC2 and RDS access and access to the state bucket and lock table. `setup.sh` writes the `tf-config` ConfigMap, see `resources/eks-tf-config.yaml`, with the region, EKS cluster name, state bucket and lock table, owner email and `ssh_cidrs`, `INGRESS_SOURCE_RANGES`, for the Terraform objects' backend configuration and variables |
@@ -264,6 +287,22 @@ The nodes are replaced one at a time, which takes 15 to 30 minutes.
 `eks-setup.sh`, run by `setup.sh`, fails if the current context isn't an EKS cluster, so it can't set up the kind cluster by mistake.
 
 `setup.sh` and the other scripts commit and push the files they generate only if they have changed, see `commit_and_push` in `lib.sh`, other changes in the working tree aren't committed.
+
+### Network access
+
+The EKS cluster's only inbound access from the internet is restricted to this machine's public IP address by default:
+
+| Access | Restricted by |
+| --- | --- |
+| Kubernetes API endpoint | `EKS_PUBLIC_ACCESS_CIDRS`, the `eks` Terraform object's `endpoint_public_access_cidrs`. The nodes use the private endpoint |
+| Ingress load balancer | `INGRESS_SOURCE_RANGES`, and the CIDR blocks of the EKS VPC and VPCs peered with it, the Traefik Service's `loadBalancerSourceRanges`, the AWS Load Balancer Controller adds them to the load balancer's security group |
+| VMs created by the EKS cluster's Terraform objects, e.g. SSH | `ssh_cidrs` in the `tf-config` ConfigMap, `INGRESS_SOURCE_RANGES` |
+
+The address is looked up, using https://checkip.amazonaws.com, each time `setup.sh` is run, so if your ISP changes it rerun `setup.sh --target eks` in the cluster repository's root folder. It writes the new address to `local-cluster/flux/eks-config.yaml`, runs the `eks` Terraform object to update the API endpoint, then runs `setup.sh` in the `target-cluster` folder, which updates the ingress and `ssh_cidrs`. Until then `setup.sh` in the `target-cluster` folder stops, as it can't reach the API endpoint. Set `EKS_PUBLIC_ACCESS_CIDRS` or `INGRESS_SOURCE_RANGES` in `.envrc` to allow other addresses.
+
+The EKS cluster's pods can use its ingress domain, e.g. `https://vault.<ingress domain>`, rather than in-cluster addresses, so they use HTTPS and only need network access to Traefik. `terraform/aws/eks` creates a Route 53 private hosted zone for the ingress domain, `<Elastic IP address>.sslip.io`, no public domain is needed. `setup.sh` sets its records, the domain and `*.<domain>`, to the load balancer's private IP addresses, so in the EKS VPC the ingress host names resolve to them, and connections come from the VPC's CIDR block, which is allowed. Elsewhere, e.g. on this machine, sslip.io resolves them to the public IP addresses.
+
+An application VPC, e.g. one with VMs, can do the same: peer it with the EKS VPC, with routes in both, and associate it with the zone using `aws_route53_zone_association`, its ID is `ingress_private_zone_id` in the `tf-config` ConfigMap. The `tf-runner` role can associate VPCs with the zone and add records to it, e.g. a CNAME for an application's database, so its pods use a known name, use names other than the ingress host names. Run `setup.sh` in the `target-cluster` folder once the peering exists, so the peered VPC's CIDR block is allowed. If the load balancer is replaced, e.g. Traefik's Service is deleted, run `setup.sh` again to update the zone's records.
 
 ### AWS credentials
 

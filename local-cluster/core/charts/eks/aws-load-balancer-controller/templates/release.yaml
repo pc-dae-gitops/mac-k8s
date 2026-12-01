@@ -1,0 +1,34 @@
+# Creates load balancers for LoadBalancer Services, i.e. Traefik's, see core/charts/k8s/traefik. Its IAM role is
+# assumed via EKS Pod Identity by the aws-load-balancer-controller service account, see terraform/aws/eks
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: aws-load-balancer-controller
+  namespace: kube-system
+spec:
+  chart:
+    spec:
+      chart: aws-load-balancer-controller
+      version: 3.7.0
+      sourceRef:
+        kind: HelmRepository
+        name: eks
+  install:
+    crds: CreateReplace
+    remediation:
+      retries: -1
+  upgrade:
+    remediation:
+      retries: -1
+    crds: CreateReplace
+  interval: 5m0s
+  timeout: 5m
+  values:
+    clusterName: {{ .Values.clusterName }}
+    region: {{ .Values.awsRegion }}
+    vpcId: {{ .Values.awsVpcId }}
+    image:
+      repository: {{ include "addon.registry" (list . "public.ecr.aws") }}/eks/aws-load-balancer-controller
+    imagePullSecrets: {{- include "addon.imagePullSecrets" . | nindent 6 }}
+    serviceAccount:
+      name: aws-load-balancer-controller

@@ -34,3 +34,18 @@ output "tf_runner_role_arn" {
   description = "IAM role used by the tofu-controller runner pods on the EKS cluster"
   value       = aws_iam_role.tf_runner.arn
 }
+
+output "ingress_eip_allocation_ids" {
+  description = "Comma separated allocation IDs of the ingress load balancer's Elastic IP addresses"
+  value       = join(",", aws_eip.ingress[*].allocation_id)
+}
+
+output "ingress_public_ips" {
+  description = "Comma separated public IP addresses of the ingress load balancer, the ingress domain is <first>.sslip.io"
+  value       = join(",", aws_eip.ingress[*].public_ip)
+}
+
+output "ingress_private_zone_id" {
+  description = "ID of the ingress domain's private hosted zone, associate application VPCs with it"
+  value       = aws_route53_zone.ingress.zone_id
+}

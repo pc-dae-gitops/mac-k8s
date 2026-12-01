@@ -1,0 +1,148 @@
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: traefik
+  namespace: traefik
+spec:
+  chart:
+    spec:
+      chart: traefik
+      version: 43.0.0
+      sourceRef:
+        kind: HelmRepository
+        name: traefik
+  rollback:
+    cleanupOnFail: false
+  install:
+    crds: CreateReplace
+    remediation:
+      retries: -1
+  upgrade:
+    remediation:
+      retries: -1
+    crds: CreateReplace
+  interval: 5m0s
+  timeout: 5m
+  values:
+    image:
+      registry: {{ include "addon.registry" (list . "docker.io") }}
+    deployment:
+      {{- if eq .Values.clusterType "eks" }}
+      # Two replicas in different availability zones, so the ingress keeps working while a node is replaced
+      replicas: 2
+      {{- else }}
+      replicas: 1
+      {{- end }}
+      imagePullSecrets: {{- include "addon.imagePullSecrets" . | nindent 8 }}
+    {{- if eq .Values.clusterType "eks" }}
+    # Draining a node leaves one running
+    podDisruptionBudget:
+      enabled: true
+      minAvailable: 1
+    topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: topology.kubernetes.io/zone
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/name: traefik
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: DoNotSchedule
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/name: traefik
+    {{- end }}
+    {{- if eq (toString .Values.kindCluster) "true" }}
+    # Runs on the control-plane node, binding host ports 80/443 which kind maps to the host
+    nodeSelector:
+      ingress-ready: "true"
+    tolerations:
+      - key: node-role.kubernetes.io/control-plane
+        operator: Equal
+        effect: NoSchedule
+    # Host ports prevent a new pod starting on the node until the old one has stopped
+    updateStrategy:
+      type: RollingUpdate
+      rollingUpdate:
+        maxSurge: 0
+        maxUnavailable: 1
+    {{- end }}
+    # Ingresses use the nginx IngressClass, see ingress-class.yaml, not Traefik's own
+    ingressClass:
+      enabled: false
+    providers:
+      kubernetesIngress:
+        enabled: false
+      # Serves the TLSStore below
+      kubernetesCRD:
+        enabled: true
+      # Ingresses written for ingress-nginx, their nginx.ingress.kubernetes.io annotations are translated, see
+      # https://doc.traefik.io/traefik/reference/routing-configuration/kubernetes/ingress-nginx/
+      kubernetesIngressNGINX:
+        enabled: true
+        ingressClass: nginx
+        controllerClass: k8s.io/ingress-nginx
+        watchIngressWithoutClass: true
+        defaultBackendService: traefik/default-backend
+        {{- if eq (toString .Values.kindCluster) "true" }}
+        publishStatusAddress: localhost
+        {{- else }}
+        # The Ingresses' status is the load balancer's address
+        publishService:
+          enabled: true
+        {{- end }}
+    # Wildcard certificate signed by the local CA, created by core/charts/k8s/ingress-cert. Used for Ingresses without
+    # tls, or whose secret doesn't exist. Traefik uses its self-signed default certificate until the secret exists
+    tlsStore:
+      default:
+        defaultCertificate:
+          secretName: default-ssl-certificate
+    ports:
+      web:
+        {{- if eq (toString .Values.kindCluster) "true" }}
+        hostPort: 80
+        {{- end }}
+        # ingress-nginx redirected http to https for Ingresses with tls, Traefik redirects all http requests
+        http:
+          redirections:
+            entryPoint:
+              to: websecure
+              scheme: https
+              permanent: true
+      {{- if eq (toString .Values.kindCluster) "true" }}
+      websecure:
+        hostPort: 443
+      {{- end }}
+    service:
+      {{- if eq .Values.clusterType "eks" }}
+      # An internet facing network load balancer created by the AWS Load Balancer Controller, targeting the Traefik pods,
+      # with the cluster's Elastic IP addresses, so the ingress domain, <first IP address>.sslip.io, doesn't change
+      annotations:
+        service.beta.kubernetes.io/aws-load-balancer-type: external
+        service.beta.kubernetes.io/aws-load-balancer-scheme: internet-facing
+        service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
+        # The load balancer has an address in each availability zone, but the nodes, and so the Traefik pods, may not
+        # be in all of them. Without cross zone load balancing the first address, the ingress domain's, doesn't
+        # respond when its zone has no Traefik pod
+        service.beta.kubernetes.io/aws-load-balancer-attributes: load_balancing.cross_zone.enabled=true
+        {{- with .Values.ingressEipAllocations }}
+        service.beta.kubernetes.io/aws-load-balancer-eip-allocations: {{ . }}
+        {{- end }}
+      {{- end }}
+      spec:
+        {{- if eq (toString .Values.kindCluster) "true" }}
+        type: NodePort
+        {{- end }}
+        {{- if eq .Values.clusterType "eks" }}
+        type: LoadBalancer
+        loadBalancerClass: service.k8s.aws/nlb
+        {{- if .Values.ingressSourceRanges }}
+        # Only these CIDR blocks can reach the load balancer, its security group's inbound rules: ingressSourceRanges,
+        # e.g. this machine, and the VPC and peered VPCs, which use its private IP addresses
+        loadBalancerSourceRanges:
+          {{- range concat (splitList "," .Values.ingressSourceRanges) (splitList "," .Values.ingressVpcSourceRanges) | compact }}
+          - {{ trim . }}
+          {{- end }}
+        {{- end }}
+        {{- end }}

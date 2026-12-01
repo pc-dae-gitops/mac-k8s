@@ -124,13 +124,20 @@ if [ "$CLUSTER_TYPE" != "k8s" ]; then
   fi
   if [ "$CLUSTER_TYPE" == "eks" ]; then
     export FLUX_CLUSTER_TYPE=kubernetes
+    # Traefik serves the nginx IngressClass, using its ingress-nginx annotations, see core/charts/k8s/traefik
     export INGRESS_CLASS_NAME=nginx
-    # The ingress load balancer is internet facing, only this machine's public IP address can reach it by default
-    export INGRESS_SOURCE_RANGES="${INGRESS_SOURCE_RANGES:-$(curl -sf https://checkip.amazonaws.com)/32}"
+    # The ingress load balancer is internet facing, only this machine's public IP address can reach it by default. It
+    # is looked up each time, so a changed address is put in cluster-config.yaml
+    if [ -z "${INGRESS_SOURCE_RANGES:-}" ]; then
+      set_public_ip_cidr
+      export INGRESS_SOURCE_RANGES="${PUBLIC_IP_CIDR}"
+    fi
     echo "Ingress source ranges: ${INGRESS_SOURCE_RANGES}"
-    # The ingress domain is <load balancer IP>.nip.io, set below once ingress-nginx's load balancer exists. Until then
-    # a placeholder, so the ingress and certificate host names are valid
-    export local_dns="${local_dns:-pending.invalid}"
+    # The ingress domain, <Elastic IP address>.sslip.io, and the load balancer's settings
+    eks_target_env
+    eks_ingress_env
+    export VAULT_ADDR="https://vault.${local_dns}"
+    echo "Ingress domain: ${local_dns}"
   fi
   if [ "$CLUSTER_TYPE" == "osc" ]; then
     # OpenShift hosted (osc): render flux with cluster.type openshift so the operator omits the
@@ -161,7 +168,7 @@ else
 fi
 
 # Cluster settings used by the core addon charts, see resources/cluster-config.yaml
-# kind clusters run ingress-nginx on the control-plane node, binding the host ports kind maps to the host
+# kind clusters run the ingress controller, Traefik, on the control-plane node, binding the host ports kind maps to the host
 export KIND_CLUSTER=false
 if [[ "$(kubectl get nodes -o jsonpath='{.items[0].spec.providerID}')" == kind://* ]]; then
   export KIND_CLUSTER=true
@@ -326,19 +333,18 @@ if [[ "${CLUSTER_TYPE}" != "crc" && "${CLUSTER_TYPE}" != "osc" ]]; then
   if [ "$wait" == "1" ]; then
     # Wait for ingress controller to start
     echo "Waiting for ingress controller to start"
-    wait_for 600 Ready helmreleases.helm.toolkit.fluxcd.io ingress-nginx ingress-nginx
+    wait_for 600 Ready helmreleases.helm.toolkit.fluxcd.io traefik traefik
     sleep 5
   fi
-  export CLUSTER_IP=$(kubectl get svc -n ingress-nginx ingress-nginx-controller -o jsonpath='{.spec.clusterIP}')
+  export CLUSTER_IP=$(kubectl get svc -n traefik traefik -o jsonpath='{.spec.clusterIP}')
 else
   export CLUSTER_IP=$(kubectl get svc -n openshift-ingress router-internal-default -o jsonpath='{.spec.clusterIP}')
 fi
 
 if [ "$CLUSTER_TYPE" == "eks" ]; then
-  local_dns="$(eks_ingress_dns)"
-  export local_dns
-  export VAULT_ADDR="https://vault.${local_dns}"
-  echo "Ingress domain: ${local_dns}"
+  # In the VPC, and peered VPCs associated with the private hosted zone, the ingress host names resolve to the load
+  # balancer's private IP addresses
+  eks_ingress_private_dns
   # Used by the scripts and kubectl sessions in the target cluster's folder
   set_envrc_local_dns "${CLUSTER_ENV_DIR}/.envrc" "${local_dns}"
   # Used by the kind cluster's apps, e.g. otel sends its telemetry to this cluster's VictoriaMetrics and Loki

@@ -49,5 +49,14 @@ if [[ "${server}" != *.eks.amazonaws.com ]]; then
   exit 1
 fi
 
+# The API endpoint only allows this machine's public IP address when it was last set up, see eks_target_env
+eks_target_env
+if ! eks_endpoint_allows_this_machine; then
+  echo "The EKS cluster's API endpoint doesn't allow this machine's public IP address, ${PUBLIC_IP_CIDR}, or the cluster" >&2
+  echo "is being updated. If the address has changed run setup.sh --target eks in the cluster repository's root folder" >&2
+  echo "to update the cluster, see aws eks describe-cluster --name ${EKS_CLUSTER_NAME}" >&2
+  exit 1
+fi
+
 echo "Waiting for cluster to be ready"
 kubectl wait --timeout=5m --for=condition=Available -n kube-system deployment coredns
