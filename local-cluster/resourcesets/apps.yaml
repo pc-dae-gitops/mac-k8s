@@ -1,8 +1,9 @@
 # Generates the Flux objects for each app listed in the apps ResourceSetInputProvider,
 # which is in the configuration repository at local-cluster/apps/inputs/apps.yaml.
 # Per app:
-# - the Namespace, the ${vaultCaConfigMap} and cluster-config ConfigMaps, copied from flux-system, and the <app>-config ConfigMap
-#   with the app's config, used by the app's Kustomizations' postBuild substitutions
+# - the Namespace, the ${vaultCaConfigMap} and cluster-config ConfigMaps, copied from flux-system, and the app-vars-<app>
+#   ConfigMap with the app's config, used by the app's Kustomizations' postBuild substitutions. Not <app>-config, which
+#   charts create, e.g. the Mimir chart's mimir-config, whose keys aren't valid substitution variable names
 # - an ExternalSecret for each of the app's secrets and its sourceSecret, deploy-apps.sh writes them to Vault at
 #   apps/<app>/<secret name>. The ExternalSecret and its Secret are named after the secret name's lowercased basename,
 #   e.g. arc-runners/<org>-gha is <org>-gha. A secret whose value is the marker { external: true } is external-only, its
@@ -79,7 +80,7 @@ spec:
     apiVersion: v1
     kind: ConfigMap
     metadata:
-      name: << $app >>-config
+      name: app-vars-<< $app >>
       namespace: << $ns >>
     data:
       nameSpace: << $ns | quote >>
@@ -208,7 +209,7 @@ spec:
           - kind: ConfigMap
             name: cluster-config
           - kind: ConfigMap
-            name: << $app >>-config
+            name: app-vars-<< $app >>
     <<- end >>
     <<- if $sourcePath >>
     ---
@@ -236,7 +237,7 @@ spec:
           - kind: ConfigMap
             name: cluster-config
           - kind: ConfigMap
-            name: << $app >>-config
+            name: app-vars-<< $app >>
     <<- end >>
     <<- range $r := $releases >>
     <<- $chartSource := get $r "chartSource" | default dict >>
@@ -305,7 +306,7 @@ spec:
           - kind: ConfigMap
             name: cluster-config
           - kind: ConfigMap
-            name: << $app >>-config
+            name: app-vars-<< $app >>
     <<- end >>
     <<- if $infra >>
     <<- if not (get $infra "path") >><<- fail (printf "app %s infra.path is required" $app) >><<- end >>
