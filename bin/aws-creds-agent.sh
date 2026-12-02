@@ -15,6 +15,7 @@ function usage()
     echo "It does nothing when the kind cluster isn't running. Run it in the cluster repository's root folder" >&2
     echo "  --debug: emmit debugging information" >&2
     echo "  --install: install a launchd agent that runs it every 15 minutes, using the current AWS_PROFILE and PATH" >&2
+    echo "    and removes other cluster repositories' aws-creds launchd agents" >&2
     echo "  --uninstall: remove the launchd agent" >&2
     echo "  --interval: minutes between runs of the launchd agent, default 15" >&2
     echo "The launchd agent's output is in ~/Library/Logs/aws-creds-<cluster repository>.log" >&2
@@ -75,6 +76,16 @@ if [ "$action" == "install" ]; then
     echo "The launchd agent is only supported on macOS" >&2
     exit 1
   fi
+  # Other cluster repositories' agents would refresh the credentials of whichever kind cluster is running, with their
+  # own Vault token, so only one is installed
+  for other_plist in "$(dirname "${plist}")"/com.github.*.aws-creds.*.plist; do
+    if [ -f "${other_plist}" ] && [ "${other_plist}" != "${plist}" ]; then
+      other_label="$(basename "${other_plist}" .plist)"
+      launchctl bootout "gui/$(id -u)/${other_label}" 2>/dev/null || true
+      rm -f "${other_plist}"
+      echo "Removed the launchd agent ${other_label}"
+    fi
+  done
   mkdir -p "$(dirname "${plist}")" "$(dirname "${log_file}")"
   cat > "${plist}" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
