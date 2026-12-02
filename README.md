@@ -314,4 +314,6 @@ Temporary credentials, e.g. from AWS SSO, expire, after which the `eks` Terrafor
 
 Deleting the kind cluster doesn't destroy the AWS resources, their state is kept in the S3 bucket. Run `setup.sh --kind --target eks` to recreate the kind cluster, it uses the existing state, then `eks-teardown.sh`.
 
+To stop a Terraform object's plan or apply, e.g. one that won't succeed, run `terminate-tf-runner.sh <namespace>/<name>`, e.g. `terminate-tf-runner.sh flux-system/eks`, rather than deleting its runner pod, which leaves the state locked and may leave its digest out of date. It suspends the Terraform object, so tofu-controller doesn't start another run, then interrupts tofu in the runner pod, as Ctrl-C does, so it stops its resource operations, writes the state and releases the lock. Resources being created are in the state, tainted, so the next apply replaces them. Then it checks the S3 backend's lock, removing it if the runner holds it but tofu has stopped, and the state's digest, `--fix-digest` sets it to the state in S3's. `--resume` resumes the Terraform object afterwards.
+
 Removing `target-deploy.yaml` from the cluster repository's `local-cluster/flux` folder, or the Terraform object from `local-cluster/targets/eks/infra`, also destroys the EKS cluster.
