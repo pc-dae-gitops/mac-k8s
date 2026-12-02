@@ -107,6 +107,9 @@ if kubectl get terraforms.infra.contrib.fluxcd.io eks -n flux-system >/dev/null 
   $SCRIPT_DIR/aws-creds.sh $debug_str $tls_str
   remove_cluster_resources
   flux suspend kustomization eks-infra -n flux-system
+  # tofu-controller doesn't destroy the resources of a suspended Terraform object, e.g. one stopped by
+  # terminate-tf-runner.sh, eks-infra being suspended stops Flux recreating it
+  kubectl patch terraforms.infra.contrib.fluxcd.io eks -n flux-system --type merge -p '{"spec":{"suspend":false}}'
   echo "Destroying EKS cluster ${EKS_CLUSTER_NAME}, this takes 10 to 15 minutes"
   kubectl delete terraforms.infra.contrib.fluxcd.io eks -n flux-system --wait=false
   if ! kubectl wait --for=delete terraforms.infra.contrib.fluxcd.io/eks -n flux-system --timeout=45m; then

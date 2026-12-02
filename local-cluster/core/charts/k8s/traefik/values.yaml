@@ -13,5 +13,3 @@ ingressSourceRanges: ""
 ingressVpcSourceRanges: ""
 # EKS clusters, comma separated allocation IDs of the load balancer's Elastic IP addresses, one per public subnet
 ingressEipAllocations: ""
-# EKS clusters, comma separated IDs of the public subnets the load balancer is in, the same number as ingressEipAllocations
-ingressSubnets: ""

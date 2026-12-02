@@ -122,15 +122,12 @@ spec:
         service.beta.kubernetes.io/aws-load-balancer-type: external
         service.beta.kubernetes.io/aws-load-balancer-scheme: internet-facing
         service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
-        # The load balancer may be in fewer availability zones than the nodes, see ingress_eip_count in terraform/aws/eks,
-        # and the Traefik pods may not be in its zones. Without cross zone load balancing the first address, the
-        # ingress domain's, doesn't respond when its zone has no Traefik pod
+        # The load balancer has an address in each availability zone, but the nodes, and so the Traefik pods, may not
+        # be in all of them. Without cross zone load balancing the first address, the ingress domain's, doesn't
+        # respond when its zone has no Traefik pod
         service.beta.kubernetes.io/aws-load-balancer-attributes: load_balancing.cross_zone.enabled=true
         {{- with .Values.ingressEipAllocations }}
         service.beta.kubernetes.io/aws-load-balancer-eip-allocations: {{ . }}
-        {{- end }}
-        {{- with .Values.ingressSubnets }}
-        service.beta.kubernetes.io/aws-load-balancer-subnets: {{ . }}
         {{- end }}
       {{- end }}
       spec:

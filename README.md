@@ -278,7 +278,7 @@ The nodes are replaced one at a time, which takes 15 to 30 minutes.
 | Component | EKS |
 | --- | --- |
 | Core addons | `local-cluster/core/charts/eks`, the k8s and common charts with `clusterType` `eks`. Networking, CoreDNS, kube-proxy and EBS storage are EKS addons, see `terraform/aws/eks` |
-| Ingress | Traefik, two replicas in different availability zones, with an internet facing network load balancer created by the AWS Load Balancer Controller, only reachable from `INGRESS_SOURCE_RANGES`, comma separated CIDR blocks, default this machine's public IP address. The load balancer has one Elastic IP address, in the first availability zone, created by `terraform/aws/eks`, so its address doesn't change when it is replaced. Set `ingress_eip_count` for an address in more availability zones, it only helps in the VPC, the ingress domain is the first address's, and uses more of the account's Elastic IP address quota |
+| Ingress | Traefik, two replicas in different availability zones, with an internet facing network load balancer created by the AWS Load Balancer Controller, only reachable from `INGRESS_SOURCE_RANGES`, comma separated CIDR blocks, default this machine's public IP address. The load balancer has an Elastic IP address in each availability zone, created by `terraform/aws/eks`, so its addresses don't change when it is replaced |
 | DNS | `local_dns` is `<first Elastic IP address>.sslip.io`, set by `setup.sh` and saved in `target-cluster/.envrc` |
 | Certificates | Issued by the same local CA as the kind cluster, `resources/CA.cer`, so they are trusted on this machine |
 | Vault | Its own root token and unseal keys in `target-cluster/resources/.vault-init.json`, `VAULT_INIT_FILE`, not in git |

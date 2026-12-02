@@ -153,12 +153,13 @@ module "aws_lb_controller_pod_identity" {
   }
 }
 
-# The ingress load balancer's public IP addresses, one in each of the first ingress_eip_count availability zones' public
-# subnets. They are kept when the load balancer is replaced, so the ingress domain, <first IP address>.sslip.io,
-# doesn't change, see eks_ingress_env in bin/lib.sh. The load balancer must be deleted before they are, see
-# bin/eks-teardown.sh
+# The ingress load balancer's public IP addresses, one in each availability zone's public subnet. They are kept when
+# the load balancer is replaced, so the ingress domain, <first IP address>.sslip.io, doesn't change, see
+# eks_ingress_env in bin/lib.sh. The load balancer must be deleted before they are, see bin/eks-teardown.sh
+# One per availability zone, as a network load balancer needs an Elastic IP address in each of its subnets, and doesn't
+# send traffic to targets, the Traefik pods, in availability zones it isn't in, even with cross zone load balancing
 resource "aws_eip" "ingress" {
-  count  = var.ingress_eip_count
+  count  = var.az_count
   domain = "vpc"
   tags = {
     Name = "${var.cluster_name}-ingress-${count.index}"
