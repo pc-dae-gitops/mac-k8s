@@ -137,6 +137,11 @@ if [ "$finish" == "1" ]; then
   # A separate kubeconfig, so the default kubeconfig's current context is still the local cluster
   aws eks update-kubeconfig --region "${AWS_REGION}" --name "${EKS_CLUSTER_NAME}" --alias "eks-${EKS_CLUSTER_NAME}" \
     --kubeconfig "${target_kubeconfig}"
+  # kubectl gets its token from eks-token.sh, which caches aws eks get-token's, so commands don't take seconds each
+  kubectl --kubeconfig "${target_kubeconfig}" config set-credentials \
+    "$(kubectl --kubeconfig "${target_kubeconfig}" config view --minify -o jsonpath='{.users[0].name}')" \
+    --exec-api-version=client.authentication.k8s.io/v1beta1 --exec-command="${SCRIPT_DIR}/eks-token.sh" \
+    --exec-arg="${AWS_REGION}" --exec-arg="${EKS_CLUSTER_NAME}" >/dev/null
   chmod 600 "${target_kubeconfig}"
   kubectl --kubeconfig "${target_kubeconfig}" get nodes
   write_target_envrc
