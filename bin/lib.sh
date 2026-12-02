@@ -809,6 +809,8 @@ function commit_and_push() {
 
 # Settings for an EKS cluster's ingress load balancer, from the AWS resources created by terraform/aws/eks:
 #   INGRESS_EIP_ALLOCATIONS: the Elastic IP addresses the AWS Load Balancer Controller gives the load balancer
+#   INGRESS_SUBNETS:         the public subnets the load balancer is in, one for each Elastic IP address, see
+#                            ingress_eip_count in terraform/aws/eks
 #   local_dns:               the ingress domain, <first Elastic IP address>.sslip.io, it doesn't change when the load
 #                            balancer is replaced, so it is known before the load balancer is created
 #   AWS_VPC_ID:              the cluster's VPC, used by the AWS Load Balancer Controller
@@ -834,6 +836,12 @@ function eks_ingress_env() {
   AWS_VPC_ID="$(aws eks describe-cluster --region "${AWS_REGION}" --name "${EKS_CLUSTER_NAME}" \
     --query cluster.resourcesVpcConfig.vpcId --output text)"
   export AWS_VPC_ID
+  # The first availability zones' public subnets, the load balancer needs an Elastic IP address in each of its subnets
+  INGRESS_SUBNETS="$(aws ec2 describe-subnets --region "${AWS_REGION}" \
+    --filters "Name=vpc-id,Values=${AWS_VPC_ID}" "Name=tag:kubernetes.io/role/elb,Values=1" \
+    --query 'Subnets[].[AvailabilityZone,SubnetId]' --output text | sort | \
+    head -"$(awk 'END {print NR}' <<<"${eips}")" | awk '{print $2}' | paste -sd, -)"
+  export INGRESS_SUBNETS
   INGRESS_VPC_SOURCE_RANGES="$( {
     aws ec2 describe-vpcs --region "${AWS_REGION}" --vpc-ids "${AWS_VPC_ID}" --query 'Vpcs[].CidrBlock' --output text
     aws ec2 describe-vpc-peering-connections --region "${AWS_REGION}" \
@@ -857,7 +865,7 @@ function eks_ingress_env() {
 # Set the ingress domain's private hosted zone records, <domain> and *.<domain>, to the ingress load balancer's private
 # IP addresses, so in the cluster's VPC, and VPCs associated with the zone, the ingress host names resolve to them,
 # see terraform/aws/eks. Waits for the AWS Load Balancer Controller to create the load balancer. Its private IP
-# addresses, one in each public subnet, don't change unless it is replaced, e.g. Traefik's Service is deleted, then
+# addresses, one in each of its subnets, don't change unless it is replaced, e.g. Traefik's Service is deleted, then
 # run setup.sh again. Needs eks_ingress_env's settings
 # Usage: eks_ingress_private_dns [timeout seconds]
 function eks_ingress_private_dns() {

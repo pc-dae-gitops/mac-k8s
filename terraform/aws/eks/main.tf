@@ -153,11 +153,12 @@ module "aws_lb_controller_pod_identity" {
   }
 }
 
-# The ingress load balancer's public IP addresses, one in each availability zone's public subnet. They are kept when
-# the load balancer is replaced, so the ingress domain, <first IP address>.sslip.io, doesn't change, see
-# eks_ingress_env in bin/lib.sh. The load balancer must be deleted before they are, see bin/eks-teardown.sh
+# The ingress load balancer's public IP addresses, one in each of the first ingress_eip_count availability zones' public
+# subnets. They are kept when the load balancer is replaced, so the ingress domain, <first IP address>.sslip.io,
+# doesn't change, see eks_ingress_env in bin/lib.sh. The load balancer must be deleted before they are, see
+# bin/eks-teardown.sh
 resource "aws_eip" "ingress" {
-  count  = var.az_count
+  count  = var.ingress_eip_count
   domain = "vpc"
   tags = {
     Name = "${var.cluster_name}-ingress-${count.index}"

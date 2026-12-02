@@ -107,6 +107,7 @@ spec:
   values:
     ingressSourceRanges: "${ingressSourceRanges:=}"
     ingressEipAllocations: "${ingressEipAllocations:=}"
+    ingressSubnets: "${ingressSubnets:=}"
     ingressVpcSourceRanges: "${ingressVpcSourceRanges:=}"
     clusterType: ${clusterType}
     dnsSuffix: "${dnsSuffix}"

@@ -28,6 +28,17 @@ variable "az_count" {
   default     = 3
 }
 
+variable "ingress_eip_count" {
+  description = "Number of the ingress load balancer's Elastic IP addresses, it is in that many availability zones' public subnets. The ingress domain is the first's, so more only help in the VPC, where it resolves to the load balancer's private IP addresses, and the account's Elastic IP address quota may be low"
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.ingress_eip_count >= 1
+    error_message = "ingress_eip_count must be at least 1, and no more than az_count."
+  }
+}
+
 variable "node_instance_types" {
   description = "Comma separated EC2 instance types for the managed node group"
   type        = string
