@@ -4,9 +4,9 @@
 # - the Namespace, the ${vaultCaConfigMap} and cluster-config ConfigMaps, copied from flux-system, and the <app>-config ConfigMap
 #   with the app's config, used by the app's Kustomizations' postBuild substitutions
 # - an ExternalSecret for each of the app's secrets and its sourceSecret, deploy-apps.sh writes them to Vault at
-#   apps/<app>/<secret name>; a secret whose value is the marker { external: true } is external-only, its
-#   ExternalSecret extracts the secret name as the Vault path verbatim, is named after the path's lowercased basename
-#   and is not written to Vault (matches deploy-apps.sh's .value.external filter). A null value cannot be used, the
+#   apps/<app>/<secret name>. The ExternalSecret and its Secret are named after the secret name's lowercased basename,
+#   e.g. arc-runners/<org>-gha is <org>-gha. A secret whose value is the marker { external: true } is external-only, its
+#   ExternalSecret extracts the secret name as the Vault path verbatim and it is not written to Vault (matches deploy-apps.sh's .value.external filter). A null value cannot be used, the
 #   ResourceSetInputProvider drops null-valued keys from its exported inputs
 # - a chain of Flux Kustomizations:
 #   namespace-<namespace> -> app-source-<app> -> app-config-<app> (if clusterConfig) -> app-<app> and release-<release>
@@ -98,11 +98,7 @@ spec:
     apiVersion: external-secrets.io/v1beta1
     kind: ExternalSecret
     metadata:
-      <<- if $external >>
       name: << base $s | lower >>
-      <<- else >>
-      name: << $s >>
-      <<- end >>
       namespace: << $ns >>
     spec:
       refreshInterval: 5m
@@ -110,11 +106,7 @@ spec:
         kind: SecretStore
         name: vault
       target:
-        <<- if $external >>
         name: << base $s | lower >>
-        <<- else >>
-        name: << $s >>
-        <<- end >>
         creationPolicy: Owner
       dataFrom:
         - extract:
