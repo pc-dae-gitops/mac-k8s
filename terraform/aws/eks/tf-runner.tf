@@ -76,6 +76,51 @@ resource "aws_iam_role_policy" "tf_runner" {
   })
 }
 
+# The observability repository's host collector test VMs, otel/host/infra/aws: their instance role and profile, the
+# packages bucket and the SSM documents and associations that deploy the collector. Named otel-hosts-<cluster>
+resource "aws_iam_role_policy" "tf_runner_otel_hosts" {
+  name = "otel-hosts"
+  role = aws_iam_role.tf_runner.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          "iam:CreateRole", "iam:DeleteRole", "iam:GetRole", "iam:TagRole", "iam:UntagRole", "iam:ListRoleTags",
+          "iam:UpdateAssumeRolePolicy", "iam:ListRolePolicies", "iam:ListAttachedRolePolicies",
+          "iam:ListInstanceProfilesForRole", "iam:PutRolePolicy", "iam:GetRolePolicy", "iam:DeleteRolePolicy",
+          "iam:AttachRolePolicy", "iam:DetachRolePolicy", "iam:PassRole",
+        ]
+        Resource = "arn:aws:iam::*:role/otel-hosts-*"
+      },
+      {
+        Effect = "Allow"
+        Action = [
+          "iam:CreateInstanceProfile", "iam:DeleteInstanceProfile", "iam:GetInstanceProfile", "iam:TagInstanceProfile",
+          "iam:UntagInstanceProfile", "iam:AddRoleToInstanceProfile", "iam:RemoveRoleFromInstanceProfile",
+        ]
+        Resource = "arn:aws:iam::*:instance-profile/otel-hosts-*"
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["s3:*"]
+        Resource = ["arn:aws:s3:::otel-hosts-*", "arn:aws:s3:::otel-hosts-*/*"]
+      },
+      {
+        Effect = "Allow"
+        Action = [
+          "ssm:CreateDocument", "ssm:UpdateDocument", "ssm:DeleteDocument", "ssm:DescribeDocument", "ssm:GetDocument",
+          "ssm:ListDocumentVersions", "ssm:UpdateDocumentDefaultVersion", "ssm:DescribeDocumentPermission",
+          "ssm:CreateAssociation", "ssm:UpdateAssociation", "ssm:DeleteAssociation", "ssm:DescribeAssociation",
+          "ssm:ListAssociations", "ssm:AddTagsToResource", "ssm:RemoveTagsFromResource", "ssm:ListTagsForResource",
+        ]
+        Resource = "*"
+      },
+    ]
+  })
+}
+
 resource "aws_eks_pod_identity_association" "tf_runner" {
   cluster_name    = module.eks.cluster_name
   namespace       = "flux-system"

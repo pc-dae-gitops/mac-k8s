@@ -19,8 +19,8 @@
 # - if the app has infra, its infrastructure, e.g. Terraform objects applied by tofu-controller, in flux-system:
 #   <app>-infra-source -> <app>-infra
 #   <app>-infra-source: the GitRepository <app> in flux-system, the app's source repository and branch, which the
-#                       Terraform objects' sourceRef uses, see local-cluster/templates/app-source. The repository must be
-#                       public, the app's sourceSecret is in the app's namespace
+#                       Terraform objects' sourceRef uses, see local-cluster/templates/app-source. A private repository's
+#                       sourceSecret is copied from the app's namespace to <app>-<sourceSecret> in flux-system
 #   <app>-infra:        the manifests at infra.path in the source repository, with infra.dependsOn, e.g. core-eks for
 #                       tofu-controller. Substitutes appName, nameSpace, sourceBranch, the cluster-config and, if it
 #                       exists, tf-config ConfigMaps. The Terraform variables in the app's tf-vars secret are readable by
@@ -310,6 +310,17 @@ spec:
     <<- end >>
     <<- if $infra >>
     <<- if not (get $infra "path") >><<- fail (printf "app %s infra.path is required" $app) >><<- end >>
+    <<- if $sourceSecret >>
+    ---
+    # The app's sourceSecret, in the app's namespace, for the infra source's GitRepository in flux-system
+    apiVersion: v1
+    kind: Secret
+    metadata:
+      name: << $app >>-<< base $sourceSecret | lower >>
+      namespace: flux-system
+      annotations:
+        fluxcd.controlplane.io/copyFrom: << $ns >>/<< base $sourceSecret | lower >>
+    <<- end >>
     ---
     apiVersion: kustomize.toolkit.fluxcd.io/v1
     kind: Kustomization
@@ -326,6 +337,16 @@ spec:
       sourceRef:
         kind: GitRepository
         name: mac-k8s-config
+      <<- if $sourceSecret >>
+      patches:
+        - target:
+            kind: GitRepository
+          patch: |
+            - op: add
+              path: /spec/secretRef
+              value:
+                name: << $app >>-<< base $sourceSecret | lower >>
+      <<- end >>
       postBuild:
         substitute:
           <<- range $k, $v := $source >>
