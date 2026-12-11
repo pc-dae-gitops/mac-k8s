@@ -1,3 +1,7 @@
+# Git commit statuses for the flux-system Kustomizations, posted to the repository each one is applied from, by its
+# commit-status label: config, the global configuration repository, i.e. mac-k8s-config, or cluster, the cluster
+# repository, i.e. the flux-system GitRepository. The flux-system Kustomization, created by the Flux Operator, is named.
+# An app's infra Kustomization has a provider and alert of its own, see local-cluster/resourcesets/apps.yaml
 apiVersion: notification.toolkit.fluxcd.io/v1beta3
 kind: Provider
 metadata:
@@ -5,7 +9,7 @@ metadata:
   namespace: flux-system
 spec:
   type: github
-  address: https://${GitHubServer}/${GitHubOrg}/${GitHubRepo}
+  address: https://${GitHubServer}/${globalGitHubOrg}/${globalGitHubRepo}
   secretRef:
     name: github-repo-write-token
 ---
@@ -22,6 +26,37 @@ spec:
       name: "*"
       namespace: flux-system
       matchLabels:
-            alert: "commit-status"
+        commit-status: config
+  exclusionList:
+    - "^Dependencies do not meet ready condition, retrying in.*"
+---
+apiVersion: notification.toolkit.fluxcd.io/v1beta3
+kind: Provider
+metadata:
+  name: github-status-cluster
+  namespace: flux-system
+spec:
+  type: github
+  address: https://${GitHubServer}/${GitHubOrg}/${GitHubRepo}
+  secretRef:
+    name: github-repo-write-token
+---
+apiVersion: notification.toolkit.fluxcd.io/v1beta3
+kind: Alert
+metadata:
+  name: github-status-cluster
+  namespace: flux-system
+spec:
+  providerRef:
+    name: github-status-cluster
+  eventSources:
+    - kind: Kustomization
+      name: flux-system
+      namespace: flux-system
+    - kind: Kustomization
+      name: "*"
+      namespace: flux-system
+      matchLabels:
+        commit-status: cluster
   exclusionList:
     - "^Dependencies do not meet ready condition, retrying in.*"

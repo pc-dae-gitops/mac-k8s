@@ -1,3 +1,7 @@
+# Git commit statuses for the namespace's Kustomizations, posted to the repository each one is applied from, by its
+# commit-status label: config, the global configuration repository, i.e. mac-k8s-config, or cluster, the cluster
+# repository, i.e. the flux-system GitRepository. An app's Kustomization of its own source repository's manifests has a
+# provider and alert of its own, see local-cluster/resourcesets/apps.yaml
 apiVersion: notification.toolkit.fluxcd.io/v1beta3
 kind: Provider
 metadata:
@@ -21,3 +25,31 @@ spec:
     - kind: Kustomization
       name: "*"
       namespace: ${nameSpace}
+      matchLabels:
+        commit-status: config
+---
+apiVersion: notification.toolkit.fluxcd.io/v1beta3
+kind: Provider
+metadata:
+  name: github-status-cluster
+  namespace: ${nameSpace}
+spec:
+  type: github
+  address: https://${GitHubServer}/${GitHubOrg}/${GitHubRepo}
+  secretRef:
+    name: github-repo-write-token
+---
+apiVersion: notification.toolkit.fluxcd.io/v1beta3
+kind: Alert
+metadata:
+  name: github-status-cluster
+  namespace: ${nameSpace}
+spec:
+  providerRef:
+    name: github-status-cluster
+  eventSources:
+    - kind: Kustomization
+      name: "*"
+      namespace: ${nameSpace}
+      matchLabels:
+        commit-status: cluster

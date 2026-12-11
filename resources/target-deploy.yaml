@@ -7,6 +7,8 @@ kind: Kustomization
 metadata:
   name: tofu-controller
   namespace: flux-system
+  labels:
+    commit-status: config
 spec:
   interval: 5m0s
   retryInterval: 30s
@@ -25,6 +27,8 @@ kind: Kustomization
 metadata:
   name: ${TARGET_TYPE}-credentials
   namespace: flux-system
+  labels:
+    commit-status: config
 spec:
   # The secrets Kustomization deploys the External Secrets vault SecretStore
   dependsOn:
@@ -49,6 +53,8 @@ kind: Kustomization
 metadata:
   name: ${TARGET_TYPE}-infra
   namespace: flux-system
+  labels:
+    commit-status: config
 spec:
   dependsOn:
     - name: tofu-controller

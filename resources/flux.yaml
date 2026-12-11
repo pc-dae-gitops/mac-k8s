@@ -16,6 +16,8 @@ kind: Kustomization
 metadata:
   name: core
   namespace: flux-system
+  labels:
+    commit-status: config
 spec:
   interval: 5m0s
   retryInterval: 30s

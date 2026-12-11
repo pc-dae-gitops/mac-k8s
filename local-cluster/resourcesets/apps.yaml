@@ -48,6 +48,7 @@ spec:
     <<- $infra := get $a "infra" | default dict >>
     <<- $sourceSecret := get $source "sourceSecret" >>
     <<- $sourcePath := get $source "sourcePath" | default (ternary "" (printf "apps/%s" $app) (gt (len $releases) 0)) >>
+    <<- $sourceRepo := printf "https://%s/%s/%s" (get $source "sourceGitServer" | default "${GitHubServer}") (get $source "sourceGitHubOrg" | default "${globalGitHubOrg}") (get $source "sourceGitHubRepo" | default "${globalGitHubRepo}") >>
     <<- $configDep := ternary (printf "app-config-%s" $app) (printf "app-source-%s" $app) (eq (toString (get $a "clusterConfig")) "true") >>
     ---
     apiVersion: v1
@@ -123,6 +124,8 @@ spec:
     metadata:
       name: namespace-<< $ns >>
       namespace: flux-system
+      labels:
+        commit-status: config
     spec:
       interval: 5m0s
       retryInterval: 30s
@@ -147,6 +150,8 @@ spec:
     metadata:
       name: app-source-<< $app >>
       namespace: << $ns >>
+      labels:
+        commit-status: config
     spec:
       interval: 5m0s
       retryInterval: 30s
@@ -190,6 +195,8 @@ spec:
     metadata:
       name: app-config-<< $app >>
       namespace: << $ns >>
+      labels:
+        commit-status: cluster
     spec:
       interval: 5m0s
       retryInterval: 30s
@@ -238,6 +245,31 @@ spec:
             name: cluster-config
           - kind: ConfigMap
             name: app-vars-<< $app >>
+    ---
+    # The commit statuses of the app's app-<< $app >> Kustomization, applied from the app's source repository
+    apiVersion: notification.toolkit.fluxcd.io/v1beta3
+    kind: Provider
+    metadata:
+      name: << $app >>-source-status
+      namespace: << $ns >>
+    spec:
+      type: github
+      address: << $sourceRepo >>
+      secretRef:
+        name: github-repo-write-token
+    ---
+    apiVersion: notification.toolkit.fluxcd.io/v1beta3
+    kind: Alert
+    metadata:
+      name: << $app >>-source-status
+      namespace: << $ns >>
+    spec:
+      providerRef:
+        name: << $app >>-source-status
+      eventSources:
+        - kind: Kustomization
+          name: app-<< $app >>
+          namespace: << $ns >>
     <<- end >>
     <<- range $r := $releases >>
     <<- $chartSource := get $r "chartSource" | default dict >>
@@ -259,6 +291,8 @@ spec:
     metadata:
       name: release-<< $r.name >>
       namespace: << $ns >>
+      labels:
+        commit-status: config
     spec:
       interval: 5m0s
       retryInterval: 30s
@@ -327,6 +361,8 @@ spec:
     metadata:
       name: << $app >>-infra-source
       namespace: flux-system
+      labels:
+        commit-status: config
     spec:
       interval: 5m0s
       retryInterval: 30s
@@ -395,5 +431,30 @@ spec:
           - kind: ConfigMap
             name: tf-config
             optional: true
+    ---
+    # The commit statuses of the app's << $app >>-infra Kustomization, applied from the app's source repository
+    apiVersion: notification.toolkit.fluxcd.io/v1beta3
+    kind: Provider
+    metadata:
+      name: << $app >>-source-status
+      namespace: flux-system
+    spec:
+      type: github
+      address: << $sourceRepo >>
+      secretRef:
+        name: github-repo-write-token
+    ---
+    apiVersion: notification.toolkit.fluxcd.io/v1beta3
+    kind: Alert
+    metadata:
+      name: << $app >>-source-status
+      namespace: flux-system
+    spec:
+      providerRef:
+        name: << $app >>-source-status
+      eventSources:
+        - kind: Kustomization
+          name: << $app >>-infra
+          namespace: flux-system
     <<- end >>
     <<- end >>
