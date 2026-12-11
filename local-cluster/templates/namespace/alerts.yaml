@@ -5,7 +5,7 @@ metadata:
   namespace: ${nameSpace}
 spec:
   type: github
-  address: https://${GitHubServer}/${GitHubOrg}/${GitHubRepo}
+  address: https://${GitHubServer}/${globalGitHubOrg}/${globalGitHubRepo}
   secretRef:
     name: github-repo-write-token
 ---
