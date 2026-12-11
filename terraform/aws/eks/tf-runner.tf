@@ -114,8 +114,15 @@ resource "aws_iam_role_policy" "tf_runner_otel_hosts" {
           "ssm:ListDocumentVersions", "ssm:UpdateDocumentDefaultVersion", "ssm:DescribeDocumentPermission",
           "ssm:CreateAssociation", "ssm:UpdateAssociation", "ssm:DeleteAssociation", "ssm:DescribeAssociation",
           "ssm:ListAssociations", "ssm:AddTagsToResource", "ssm:RemoveTagsFromResource", "ssm:ListTagsForResource",
+          "ssm:DescribeParameters",
         ]
         Resource = "*"
+      },
+      {
+        # The Windows VM's Administrator password, a SecureString parameter
+        Effect   = "Allow"
+        Action   = ["ssm:PutParameter", "ssm:GetParameter", "ssm:GetParameters", "ssm:DeleteParameter"]
+        Resource = "arn:aws:ssm:*:*:parameter/otel-hosts-*"
       },
     ]
   })
