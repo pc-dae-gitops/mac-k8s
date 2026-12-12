@@ -72,6 +72,35 @@ resource "aws_iam_role_policy" "tf_runner" {
         Action   = ["route53:GetChange", "route53:ListHostedZones", "route53:ListHostedZonesByName", "route53:ListHostedZonesByVPC"]
         Resource = "*"
       },
+      {
+        # An application's EC2 instance roles and profiles, named <cluster>-ec2-*, e.g. so Systems Manager can manage
+        # its VMs, they can only be given the SSM managed instance policy
+        Effect = "Allow"
+        Action = [
+          "iam:CreateRole", "iam:DeleteRole", "iam:GetRole", "iam:TagRole", "iam:UntagRole", "iam:ListRolePolicies",
+          "iam:ListAttachedRolePolicies", "iam:ListInstanceProfilesForRole", "iam:UpdateAssumeRolePolicy",
+          "iam:CreateInstanceProfile", "iam:DeleteInstanceProfile", "iam:GetInstanceProfile", "iam:TagInstanceProfile",
+          "iam:AddRoleToInstanceProfile", "iam:RemoveRoleFromInstanceProfile",
+        ]
+        Resource = [
+          "arn:aws:iam::*:role/${var.cluster_name}-ec2-*",
+          "arn:aws:iam::*:instance-profile/${var.cluster_name}-ec2-*",
+        ]
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["iam:AttachRolePolicy", "iam:DetachRolePolicy"]
+        Resource = "arn:aws:iam::*:role/${var.cluster_name}-ec2-*"
+        Condition = {
+          ArnEquals = { "iam:PolicyARN" = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore" }
+        }
+      },
+      {
+        Effect    = "Allow"
+        Action    = ["iam:PassRole"]
+        Resource  = "arn:aws:iam::*:role/${var.cluster_name}-ec2-*"
+        Condition = { StringEquals = { "iam:PassedToService" = "ec2.amazonaws.com" } }
+      },
     ]
   })
 }
