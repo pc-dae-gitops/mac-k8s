@@ -8,17 +8,22 @@
 #   approval from someone other than the last pusher, so the agent can't change it or merge its own pull requests.
 #   Repository admins can bypass it, so setup.sh and deploy-apps.sh can still push the cluster's generated files to a
 #   configuration repository
-# Version: 1.0
+# - pull requests only from collaborators, people with write access, so a fork's pull request can't change a workflow to
+#   run its code on the repository's self-hosted runners. Anyone can still open issues, the agent ignores those from
+#   people who aren't owners, members or collaborators
+# - approval for the workflows of all external contributors' pull requests, as well
+# Version: 1.1
 # Author: Paul Carlton (mailto:paul.carlton@dae.mn)
 
 set -euo pipefail
 
 function usage()
 {
-    echo "usage ${0} [--debug] [--rulesets-only] [<owner/repo> ...]" >&2
-    echo "This script will add the Claude agent GitHub App's secrets and the default branch ruleset to the repositories" >&2
+    echo "usage ${0} [--debug] [--no-secrets] [<owner/repo> ...]" >&2
+    echo "This script will add the Claude agent GitHub App's secrets, the default branch ruleset and the pull request" >&2
+    echo "restrictions to the repositories" >&2
     echo "Repositories default to: ${default_repos}" >&2
-    echo "  --rulesets-only: only add or update the rulesets" >&2
+    echo "  --no-secrets: only add or update the ruleset and the pull request restrictions, not the App's secrets" >&2
     echo "  --debug: emmit debugging information" >&2
 }
 
@@ -26,7 +31,7 @@ default_repos="pc-dae/observability pc-dae-voters/voters pc-dae-gitops/mac-k8s p
 
 function args()
 {
-  rulesets_only=false
+  no_secrets=false
   repos=()
   arg_list=( "$@" )
   arg_count=${#arg_list[@]}
@@ -34,7 +39,7 @@ function args()
   while (( arg_index < arg_count )); do
     case "${arg_list[${arg_index}]}" in
           "--debug") set -x;;
-  "--rulesets-only") rulesets_only=true;;
+     "--no-secrets") no_secrets=true;;
                "-h") usage; exit;;
            "--help") usage; exit;;
                "-?") usage; exit;;
@@ -93,6 +98,15 @@ function add_ruleset()
   fi
 }
 
+function restrict_pull_requests()
+{
+  local repo="$1"
+  echo "Restrict pull requests: ${repo}, collaborators only, approval for all external contributors' workflows"
+  gh api -X PATCH "repos/${repo}" -f pull_request_creation_policy=collaborators_only >/dev/null
+  gh api -X PUT "repos/${repo}/actions/permissions/fork-pr-contributor-approval" \
+    -f approval_policy=all_external_contributors >/dev/null
+}
+
 function add_secrets()
 {
   local repo="$1"
@@ -103,15 +117,16 @@ function add_secrets()
 
 args "$@"
 
-if [[ "${rulesets_only}" != "true" ]] &&
+if [[ "${no_secrets}" != "true" ]] &&
     [[ -z "${GITHUB_CLAUDE_AGENT_APP_ID:-}" || -z "${GITHUB_CLAUDE_AGENT_APP_PRIVATE_KEY:-}" ]]; then
   echo "GITHUB_CLAUDE_AGENT_APP_ID and GITHUB_CLAUDE_AGENT_APP_PRIVATE_KEY must be set, e.g. in ~/.bash_creds.sh" >&2
   exit 1
 fi
 
 for repo in "${repos[@]}"; do
-  if [[ "${rulesets_only}" != "true" ]]; then
+  if [[ "${no_secrets}" != "true" ]]; then
     add_secrets "${repo}"
   fi
   add_ruleset "${repo}"
+  restrict_pull_requests "${repo}"
 done

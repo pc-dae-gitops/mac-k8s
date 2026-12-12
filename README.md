@@ -139,7 +139,7 @@ runner in the cluster, so it can diagnose the cluster's problems.
 | `.github/actions/claude-agent` | The composite action the `agent` job runs: gets the agent's GitHub tokens, installs its policy, `agent-policy.md`, as `~/.claude/CLAUDE.md`, and runs claude-code-action |
 | `local-cluster/apps/arc-runners` | The `claude-<owner>-<repository>` runner scale sets, with `clusterReader`, `runner.envFromSecrets` and `runner.serviceAccountName: claude-runner-sa` |
 | `images/arc-runner` | The runner image, with kubectl, flux, helm, gh and openssl |
-| `bin/claude-agent-github.sh` | Adds the GitHub App's secrets and the default branch ruleset to the repositories |
+| `bin/claude-agent-github.sh` | Adds the GitHub App's secrets, the default branch ruleset and the pull request restrictions to the repositories |
 
 How it works:
 
@@ -182,10 +182,12 @@ repository's workflow runs on it whichever cluster runs it. Only one cluster may
    `pc-dae-gitops` organisations, for the repositories in `cross-repo-targets`. Generate a private key.
 2. Export the App's ID and private key, as `GITHUB_CLAUDE_AGENT_APP_ID` and `GITHUB_CLAUDE_AGENT_APP_PRIVATE_KEY`, and
    the Claude Code OAuth token, from `claude setup-token`, as `CLAUDE_CODE_OAUTH_TOKEN`, e.g. in `~/.bash_creds.sh`.
-3. Run `bin/claude-agent-github.sh`. It adds the App's secrets and the default branch ruleset to each repository. A
-   private repository needs a paid plan for rulesets, without one nothing stops the agent pushing to its default branch.
-   Repository admins can bypass the ruleset, so `setup.sh` and `deploy-apps.sh` can still push to configuration
-   repositories.
+3. Run `bin/claude-agent-github.sh`. It adds the App's secrets and the default branch ruleset to each repository, and
+   restricts pull requests to collaborators, with approval for external contributors' workflows, so a fork's pull
+   request can't run its code on the self-hosted runners. `--no-secrets` does the rest without the App's secrets, e.g.
+   for a configuration repository with no agent. A private repository needs a paid plan for rulesets, without one
+   nothing stops the agent pushing to its default branch. Repository admins can bypass the ruleset, so `setup.sh` and
+   `deploy-apps.sh` can still push to configuration repositories.
 4. Build and push the runner image: `make push` for EKS, `make kind-push` for kind, in `images/arc-runner`.
 5. Add the `claude-<owner>-<repository>` apps to the cluster's apps.yaml, as in `pc-dae-gitops/aws-eks-voters`'s
    `target-cluster/apps/inputs/apps.yaml`. Run `deploy-apps.sh`, in the folder with the cluster's `.envrc`, e.g.
