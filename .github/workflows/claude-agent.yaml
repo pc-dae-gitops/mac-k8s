@@ -20,8 +20,8 @@
 #
 # The agent answers questions with comments and makes changes with pull requests from claude/ branches. It never
 # merges, the merge job merges the agent's pull requests once a human with write access has approved them, the default
-# branch's ruleset requires the approval. Only the repository's owners, members and collaborators, and the agents of
-# the other repositories, can start it, it can read the cluster its runner is in.
+# branch's ruleset requires the approval. Only people who can write to the repository, and the agents of the other
+# repositories, can start it, the authorise job checks, it can read the cluster its runner is in.
 name: Claude agent
 
 on:
@@ -84,14 +84,13 @@ permissions:
   contents: read
 
 jobs:
-  agent:
-    # Trusted authors only, the agent can read the cluster and these repositories are public. The agent's own comments
-    # don't start it again, issues its bot raises from other repositories do
+  # Whether the event is one for the agent, and whether the person who triggered it can write to the repository. Asks
+  # the API, the events' author_association isn't enough, it says CONTRIBUTOR or NONE for members whose organisation
+  # membership is private. On a GitHub-hosted runner, so other people's events never start the cluster's runners
+  authorise:
     if: >-
       (
         github.event_name == 'issues' &&
-        (contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association) ||
-          github.event.issue.user.login == format('{0}[bot]', inputs.app-slug)) &&
         (
           (github.event.action == 'opened' &&
             (inputs.auto-respond || contains(format('{0} {1}', github.event.issue.title, github.event.issue.body), inputs.trigger-phrase))) ||
@@ -100,14 +99,48 @@ jobs:
       ) || (
         (github.event_name == 'issue_comment' || github.event_name == 'pull_request_review_comment') &&
         github.event.comment.user.login != format('{0}[bot]', inputs.app-slug) &&
-        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
         contains(github.event.comment.body, inputs.trigger-phrase)
       ) || (
         github.event_name == 'pull_request_review' &&
         github.event.review.user.login != format('{0}[bot]', inputs.app-slug) &&
-        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association) &&
-        contains(github.event.review.body, inputs.trigger-phrase)
+        (contains(github.event.review.body, inputs.trigger-phrase) ||
+          (inputs.merge-on-approval && github.event.review.state == 'approved'))
       )
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      allowed: ${{ steps.check.outputs.allowed }}
+    steps:
+      - name: Check the triggering user can write to the repository
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.triggering_actor }}
+          AGENT_BOT: ${{ format('{0}[bot]', inputs.app-slug) }}
+          EVENT: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+        run: |
+          # Issues the other repositories' agents raise, the bot has no repository permission to check
+          if [[ "${ACTOR}" == "${AGENT_BOT}" ]]; then
+            allowed=$([[ "${EVENT}" == "issues" && "${ACTION}" == "opened" ]] && echo true || echo false)
+          elif permission="$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${ACTOR}/permission" --jq .permission)"; then
+            case "${permission}" in
+              admin|maintain|write) allowed=true ;;
+              *) allowed=false ;;
+            esac
+          else
+            echo "::warning::Could not get ${ACTOR}'s permission on ${GITHUB_REPOSITORY}"
+            allowed=false
+          fi
+          echo "${ACTOR}: ${permission:-agent bot}, allowed: ${allowed}"
+          echo "allowed=${allowed}" >> "${GITHUB_OUTPUT}"
+
+  agent:
+    needs: authorise
+    # Not for an approval without the trigger phrase, that is the merge job's
+    if: >-
+      needs.authorise.outputs.allowed == 'true' &&
+      !(github.event_name == 'pull_request_review' && !contains(github.event.review.body, inputs.trigger-phrase))
     runs-on: ${{ inputs.runner != '' && inputs.runner || format('claude-{0}-{1}', github.repository_owner, github.event.repository.name) }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     # One run at a time per issue or pull request, queued rather than cancelled, so no comment is missed
@@ -132,12 +165,13 @@ jobs:
   # Not Claude, merges the agent's pull request once a human with write access approves it, the ruleset's required
   # approval and checks still apply
   merge:
+    needs: authorise
     if: >-
+      needs.authorise.outputs.allowed == 'true' &&
       inputs.merge-on-approval &&
       github.event_name == 'pull_request_review' &&
       github.event.review.state == 'approved' &&
       github.event.review.user.type != 'Bot' &&
-      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association) &&
       github.event.pull_request.user.login == format('{0}[bot]', inputs.app-slug) &&
       startsWith(github.event.pull_request.head.ref, inputs.branch-prefix) &&
       github.event.pull_request.head.repo.full_name == github.repository

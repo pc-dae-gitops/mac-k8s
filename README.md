@@ -143,9 +143,11 @@ runner in the cluster, so it can diagnose the cluster's problems.
 
 How it works:
 
-- A new issue from the repository's owners, members or collaborators, or one raised by another repository's agent,
-  starts the agent. So does a comment or review mentioning `@claude`, or the `claude` label on an issue. Anyone else's
-  issues and comments are ignored, the repositories are public and the agent can read the cluster.
+- A new issue from someone who can write to the repository, or one raised by another repository's agent, starts the
+  agent. So does a comment or review mentioning `@claude`, or the `claude` label on an issue. The `authorise` job, on a
+  GitHub-hosted runner, asks the API for the person's permission, the events' `author_association` says `CONTRIBUTOR`
+  for organisation members whose membership is private. Anyone else's issues and comments are ignored, the
+  repositories are public and the agent can read the cluster.
 - The agent answers questions with a comment. It makes changes on `claude/` branches and opens a pull request.
 - A human reviews the pull request. A review comment mentioning `@claude` gets the agent to change it. An approval
   starts the `merge` job, not Claude, which squash-merges the approved commit. The agent can't merge, approve or push
