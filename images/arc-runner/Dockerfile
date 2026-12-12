@@ -10,6 +10,11 @@ ARG RUNNER_VERSION=2.338.2
 ARG RUNNER_CONTAINER_HOOKS_VERSION=0.8.1
 ARG HELM_VERSION=3.17.1
 ARG YQ_VERSION=4.45.1
+# Used by the Claude agent workflow, pc-dae-gitops/mac-k8s/.github/workflows/claude-agent.yaml, to diagnose the cluster
+# read-only and to work with issues and pull requests
+ARG KUBECTL_VERSION=1.33.4
+ARG FLUX_VERSION=2.6.4
+ARG GH_VERSION=2.74.0
 
 RUN apt-get update -y \
     && apt-get install -y --no-install-recommends ca-certificates curl unzip tar gzip \
@@ -40,7 +45,18 @@ RUN case "${TARGETOS}" in \
     && curl -fsSL -o helm.tar.gz \
       "https://get.helm.sh/helm-v${HELM_VERSION}-linux-${TOOL_ARCH}.tar.gz" \
     && tar -xzf helm.tar.gz -C /tmp/downloads \
-    && install -m 755 "linux-${TOOL_ARCH}/helm" /opt/tools/helm
+    && install -m 755 "linux-${TOOL_ARCH}/helm" /opt/tools/helm \
+    && curl -fsSL -o /opt/tools/kubectl \
+      "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/${TOOL_ARCH}/kubectl" \
+    && chmod 755 /opt/tools/kubectl \
+    && curl -fsSL -o flux.tar.gz \
+      "https://github.com/fluxcd/flux2/releases/download/v${FLUX_VERSION}/flux_${FLUX_VERSION}_linux_${TOOL_ARCH}.tar.gz" \
+    && tar -xzf flux.tar.gz -C /tmp/downloads flux \
+    && install -m 755 flux /opt/tools/flux \
+    && curl -fsSL -o gh.tar.gz \
+      "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${TOOL_ARCH}.tar.gz" \
+    && tar -xzf gh.tar.gz -C /tmp/downloads \
+    && install -m 755 "gh_${GH_VERSION}_linux_${TOOL_ARCH}/bin/gh" /opt/tools/gh
 
 FROM mcr.microsoft.com/dotnet/runtime-deps:8.0-jammy
 
@@ -66,6 +82,7 @@ RUN apt-get update -y \
       git-lfs \
       gzip \
       jq \
+      openssl \
       python3 \
       python3-pip \
       tar \
@@ -75,7 +92,7 @@ RUN apt-get update -y \
     && git lfs install --system
 
 COPY --from=build /opt/runner/ /home/runner/
-COPY --from=build /opt/tools/helm /opt/tools/yq /usr/local/bin/
+COPY --from=build /opt/tools/helm /opt/tools/yq /opt/tools/kubectl /opt/tools/flux /opt/tools/gh /usr/local/bin/
 
 # Corporate/zscaler CA is injected at runtime via the chart's customCA ConfigMap mount, not baked.
 RUN ln -sf /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-bundle.crt \

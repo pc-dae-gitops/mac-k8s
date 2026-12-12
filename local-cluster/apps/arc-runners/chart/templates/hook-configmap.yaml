@@ -14,7 +14,7 @@ data:
         app.kubernetes.io/component: arc-runner-job
         region: {{ default "unknown" .Values.region | quote }}
     spec:
-      serviceAccountName: arc-runner-sa
+      serviceAccountName: {{ .Values.runner.serviceAccountName }}
       securityContext:
         runAsUser: {{ .Values.runner.uid }}
         fsGroup: {{ .Values.runner.fsGroup }}

@@ -23,7 +23,9 @@ roleRef:
   kind: Role
   name: arc-runner-scc-user
 subjects:
+{{- range uniq (list .Values.listener.serviceAccountName .Values.runner.serviceAccountName) }}
   - kind: ServiceAccount
-    name: arc-runner-sa
-    namespace: {{ include "arc-runners.namespace" . }}
+    name: {{ . }}
+    namespace: {{ include "arc-runners.namespace" $ }}
+{{- end }}
 {{- end }}

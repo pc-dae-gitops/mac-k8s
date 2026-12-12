@@ -1,0 +1,218 @@
+name: Claude agent
+description: >-
+  Runs Claude Code on an issue or pull request event, on a Claude agent ARC runner, see the Claude agent section of
+  pc-dae-gitops/mac-k8s's README. Answers questions with comments and makes changes with pull requests, which a human
+  reviews, can read the runner's cluster but not change it, and raises issues on other repositories for their agents.
+  Used by the reusable workflow .github/workflows/claude-agent.yaml.
+
+inputs:
+  app-id:
+    description: The Claude agent GitHub App's ID
+    required: true
+  app-private-key:
+    description: The Claude agent GitHub App's private key
+    required: true
+  cross-repo-targets:
+    description: owner/repo repositories the agent can raise issues on, separated by spaces or newlines
+    required: false
+    default: ""
+  trigger-phrase:
+    description: The phrase in a comment that starts the agent
+    required: false
+    default: "@claude"
+  label-trigger:
+    description: The label that starts the agent on an issue
+    required: false
+    default: claude
+  branch-prefix:
+    description: Prefix of the agent's branches, the merge job only merges pull requests from these branches
+    required: false
+    default: claude/
+  auto-respond:
+    description: Respond to every new issue, not only those mentioning the trigger phrase
+    required: false
+    default: "true"
+  model:
+    description: Claude model, the Claude Code default when empty
+    required: false
+    default: ""
+  max-turns:
+    description: Maximum conversation turns per run
+    required: false
+    default: "80"
+  extra-allowed-tools:
+    description: Comma separated Claude Code tools to allow as well as the defaults, e.g. Bash(go test:*),Bash(make:*)
+    required: false
+    default: ""
+
+outputs:
+  conclusion:
+    description: success or failure
+    value: ${{ steps.claude.outputs.conclusion }}
+  branch-name:
+    description: The branch the agent created, if any
+    value: ${{ steps.claude.outputs.branch_name }}
+
+runs:
+  using: composite
+  steps:
+    # deploy-apps.sh writes it to the cluster's Vault from apps.yaml, the runner pods get it from the
+    # claude-code-oauth-token secret, see the arc-runners chart's runner.envFromSecrets
+    - name: Check the Claude Code OAuth token
+      id: oauth
+      shell: bash
+      run: |
+        if [[ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]]; then
+          echo "::error::CLAUDE_CODE_OAUTH_TOKEN isn't set, is this a Claude agent runner? Run deploy-apps.sh with it set to write it to the cluster's Vault"
+          exit 1
+        fi
+        echo "::add-mask::${CLAUDE_CODE_OAUTH_TOKEN}"
+        echo "token=${CLAUDE_CODE_OAUTH_TOKEN}" >> "${GITHUB_OUTPUT}"
+
+    # A GitHub App token rather than GITHUB_TOKEN, pull requests opened with GITHUB_TOKEN don't run the repository's
+    # workflows. Limited to this repository, a branch ruleset stops it pushing to the default branch
+    - name: Get the agent's token for this repository
+      id: app-token
+      uses: actions/create-github-app-token@v2
+      with:
+        app-id: ${{ inputs.app-id }}
+        private-key: ${{ inputs.app-private-key }}
+        repositories: ${{ github.event.repository.name }}
+
+    - name: Get the agent's identity
+      id: bot
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+      run: |
+        echo "login=${APP_SLUG}[bot]" >> "${GITHUB_OUTPUT}"
+        echo "id=$(gh api "users/${APP_SLUG}%5Bbot%5D" --jq .id)" >> "${GITHUB_OUTPUT}"
+
+    - name: Get the agent's tokens for raising issues on other repositories
+      id: issue-tokens
+      shell: bash
+      env:
+        APP_ID: ${{ inputs.app-id }}
+        APP_PRIVATE_KEY: ${{ inputs.app-private-key }}
+        TARGETS: ${{ inputs.cross-repo-targets }}
+        OWN_REPO: ${{ github.repository }}
+        TOKEN_DIR: ${{ runner.temp }}/claude-agent/issue-tokens
+      run: bash "${GITHUB_ACTION_PATH}/mint-issue-tokens.sh"
+
+    - name: Install the agent's policy and raise-issue
+      shell: bash
+      env:
+        ISSUE_TARGETS: ${{ steps.issue-tokens.outputs.issue-targets }}
+        BRANCH_PREFIX: ${{ inputs.branch-prefix }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      run: |
+        mkdir -p "${HOME}/.local/bin" "${HOME}/.claude"
+        install -m 755 "${GITHUB_ACTION_PATH}/raise-issue" "${HOME}/.local/bin/raise-issue"
+        {
+          echo "CLAUDE_AGENT_ISSUE_TOKEN_DIR=${RUNNER_TEMP}/claude-agent/issue-tokens"
+          echo "CLAUDE_AGENT_ISSUE_TARGETS=${ISSUE_TARGETS}"
+        } >> "${GITHUB_ENV}"
+        # User level instructions, Claude Code reads them as well as the repository's CLAUDE.md
+        {
+          cat "${GITHUB_ACTION_PATH}/agent-policy.md"
+          echo
+          echo "## This run"
+          echo
+          echo "- Repository: ${GITHUB_REPOSITORY}, default branch ${DEFAULT_BRANCH}, branch prefix ${BRANCH_PREFIX}"
+          echo "- Cluster: ${CLAUDE_AGENT_CLUSTER:-unknown}"
+          echo "- Configuration repository: ${CLAUDE_AGENT_CONFIG_REPO:-unknown}"
+          echo "- Repositories you can raise issues on: ${ISSUE_TARGETS:-none}"
+          echo "- Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+        } > "${HOME}/.claude/CLAUDE.md"
+
+    - name: Check out the repository
+      uses: actions/checkout@v4
+      with:
+        token: ${{ steps.app-token.outputs.token }}
+        fetch-depth: 0
+
+    - name: Set up the prompt and Claude Code arguments
+      id: args
+      shell: bash
+      env:
+        AUTO_RESPOND: ${{ inputs.auto-respond }}
+        TRIGGER: ${{ inputs.trigger-phrase }}
+        LABEL: ${{ inputs.label-trigger }}
+        BRANCH_PREFIX: ${{ inputs.branch-prefix }}
+        MODEL: ${{ inputs.model }}
+        MAX_TURNS: ${{ inputs.max-turns }}
+        EXTRA_TOOLS: ${{ inputs.extra-allowed-tools }}
+        ISSUE_NUMBER: ${{ github.event.issue.number }}
+        ISSUE_TITLE: ${{ github.event.issue.title }}
+        ISSUE_BODY: ${{ github.event.issue.body }}
+        ISSUE_LABELS: ${{ join(github.event.issue.labels.*.name, ',') }}
+      run: |
+        # A new issue that doesn't mention the trigger phrase or have the label, the action's tag mode handles the rest,
+        # comments, reviews, labels and assignments, and starts with a tracking comment
+        prompt=""
+        if [[ "${GITHUB_EVENT_NAME}" == "issues" && "$(jq -r .action "${GITHUB_EVENT_PATH}")" == "opened" &&
+              "${AUTO_RESPOND}" == "true" && "${ISSUE_TITLE}${ISSUE_BODY}" != *"${TRIGGER}"* &&
+              ",${ISSUE_LABELS}," != *",${LABEL},"* ]]; then
+          prompt="A new issue, #${ISSUE_NUMBER}, has been opened in ${GITHUB_REPOSITORY}. Read it, and its comments, with
+        gh issue view ${ISSUE_NUMBER} --comments. Follow the policy in your user instructions.
+        If it is a question, or needs no change, answer it with gh issue comment ${ISSUE_NUMBER}.
+        If it asks for a change to this repository, make it on a new branch whose name starts with ${BRANCH_PREFIX}issue-${ISSUE_NUMBER}-,
+        push it, open a pull request with gh pr create that says Closes #${ISSUE_NUMBER}, then comment on the issue with its link.
+        If it needs a change to another repository, raise an issue there with raise-issue and comment with its link.
+        If it is unclear, comment with the questions you need answered, a human replies mentioning ${TRIGGER}."
+        fi
+        {
+          echo "prompt<<CLAUDE_AGENT_EOF"
+          echo "${prompt}"
+          echo "CLAUDE_AGENT_EOF"
+        } >> "${GITHUB_OUTPUT}"
+
+        # Read-only cluster commands, issues and pull requests, git on the agent's branches. Defence in depth, the
+        # ServiceAccount's RBAC and the branch ruleset are what stop changes
+        allowed="Edit,MultiEdit,Write,Read,Glob,Grep,LS,WebFetch,TodoWrite"
+        allowed+=",Bash(git:*),Bash(gh issue view:*),Bash(gh issue list:*),Bash(gh issue comment:*)"
+        allowed+=",Bash(gh pr create:*),Bash(gh pr view:*),Bash(gh pr list:*),Bash(gh pr diff:*),Bash(gh pr comment:*)"
+        allowed+=",Bash(gh pr checks:*),Bash(gh run list:*),Bash(gh run view:*),Bash(gh search:*),Bash(raise-issue:*)"
+        allowed+=",Bash(kubectl get:*),Bash(kubectl describe:*),Bash(kubectl logs:*),Bash(kubectl events:*)"
+        allowed+=",Bash(kubectl top:*),Bash(kubectl api-resources:*),Bash(kubectl api-versions:*),Bash(kubectl explain:*)"
+        allowed+=",Bash(kubectl auth can-i:*),Bash(kubectl version:*),Bash(flux get:*),Bash(flux tree:*)"
+        allowed+=",Bash(flux logs:*),Bash(flux events:*),Bash(flux stats:*),Bash(flux version:*),Bash(helm list:*)"
+        allowed+=",Bash(helm get:*),Bash(helm status:*),Bash(helm history:*),Bash(helm template:*),Bash(helm lint:*)"
+        allowed+=",Bash(helm show:*),Bash(helm dependency:*),Bash(yq:*),Bash(jq:*),Bash(ls:*),Bash(cat:*),Bash(grep:*)"
+        allowed+=",Bash(find:*),Bash(head:*),Bash(tail:*),Bash(wc:*),Bash(sort:*),Bash(diff:*)"
+        [[ -n "${EXTRA_TOOLS}" ]] && allowed+=",${EXTRA_TOOLS}"
+        disallowed="Bash(gh pr merge:*),Bash(gh pr review:*),Bash(gh pr close:*),Bash(gh pr ready:*),Bash(gh api:*)"
+        disallowed+=",Bash(gh auth:*),Bash(gh secret:*),Bash(gh variable:*),Bash(gh workflow:*),Bash(gh repo:*)"
+        disallowed+=",Bash(gh release:*),Bash(kubectl apply:*),Bash(kubectl create:*),Bash(kubectl delete:*)"
+        disallowed+=",Bash(kubectl edit:*),Bash(kubectl patch:*),Bash(kubectl exec:*),Bash(kubectl scale:*)"
+        disallowed+=",Bash(kubectl rollout:*),Bash(flux reconcile:*),Bash(flux suspend:*),Bash(flux resume:*)"
+        disallowed+=",Bash(helm install:*),Bash(helm upgrade:*),Bash(helm uninstall:*),Bash(helm rollback:*)"
+        disallowed+=",Bash(env:*),Bash(printenv:*)"
+        {
+          echo "claude-args<<CLAUDE_AGENT_EOF"
+          echo "--max-turns ${MAX_TURNS}"
+          [[ -n "${MODEL}" ]] && echo "--model ${MODEL}"
+          echo "--allowedTools \"${allowed}\""
+          echo "--disallowedTools \"${disallowed}\""
+          echo "CLAUDE_AGENT_EOF"
+        } >> "${GITHUB_OUTPUT}"
+
+    - name: Run Claude
+      id: claude
+      uses: anthropics/claude-code-action@v1
+      env:
+        # For gh, the agent's token for this repository
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
+      with:
+        claude_code_oauth_token: ${{ steps.oauth.outputs.token }}
+        github_token: ${{ steps.app-token.outputs.token }}
+        trigger_phrase: ${{ inputs.trigger-phrase }}
+        label_trigger: ${{ inputs.label-trigger }}
+        branch_prefix: ${{ inputs.branch-prefix }}
+        bot_name: ${{ steps.bot.outputs.login }}
+        bot_id: ${{ steps.bot.outputs.id }}
+        # Issues raised by the agents of the other repositories, the reusable workflow ignores the agent's own comments
+        allowed_bots: ${{ steps.bot.outputs.login }}
+        prompt: ${{ steps.args.outputs.prompt }}
+        claude_args: ${{ steps.args.outputs.claude-args }}

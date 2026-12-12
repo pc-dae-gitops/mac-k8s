@@ -1,0 +1,35 @@
+{{- if .Values.clusterReader.enabled }}
+{{- $namespace := include "arc-runners.namespace" . -}}
+{{- /* Cluster scoped, so named after the namespace and release, unique per runner scale set */ -}}
+{{- $name := printf "arc-runner-reader-%s-%s" $namespace .Release.Name | trunc 63 | trimSuffix "-" }}
+# Read-only access to the whole cluster for the runner pods, except Secrets and pods/exec, see clusterReader in
+# values.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}
+rules:
+  - apiGroups: [""]
+    resources:
+{{ toYaml .Values.clusterReader.coreResources | indent 6 }}
+    verbs: ["get", "list", "watch"]
+  - apiGroups:
+{{ toYaml .Values.clusterReader.apiGroups | indent 6 }}
+    resources: ["*"]
+    verbs: ["get", "list", "watch"]
+  - nonResourceURLs: ["/healthz", "/livez", "/readyz", "/version", "/metrics", "/api", "/api/*", "/apis", "/apis/*"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.runner.serviceAccountName }}
+    namespace: {{ $namespace }}
+{{- end }}

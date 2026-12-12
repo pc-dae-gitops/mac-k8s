@@ -126,6 +126,79 @@ it, a kind cluster's isn't. An EKS target cluster always uses its own in-cluster
 `local-cluster/apps/arc-runners-controller` and `local-cluster/apps/arc-runners` deploy GitHub Actions Runner
 Controller and runner scale sets as apps, see `local-cluster/core/charts/lib/addon-lib/README.md` for an example.
 
+## Claude agent
+
+A repository's Claude agent answers its issues and makes the changes they ask for, with pull requests that a human
+reviews. It runs Claude Code, with [claude-code-action](https://github.com/anthropics/claude-code-action), on an ARC
+runner in the cluster, so it can diagnose the cluster's problems.
+
+| Part | What it does |
+| ---- | ------------ |
+| `.github/workflows/claude.yaml`, in each repository | Calls the reusable workflow on issue, comment and review events |
+| `.github/workflows/claude-agent.yaml` | The reusable workflow. The `agent` job runs the agent, the `merge` job merges the agent's pull requests once a human approves them |
+| `.github/actions/claude-agent` | The composite action the `agent` job runs: gets the agent's GitHub tokens, installs its policy, `agent-policy.md`, as `~/.claude/CLAUDE.md`, and runs claude-code-action |
+| `local-cluster/apps/arc-runners` | The `claude-<owner>-<repository>` runner scale sets, with `clusterReader`, `runner.envFromSecrets` and `runner.serviceAccountName: claude-runner-sa` |
+| `images/arc-runner` | The runner image, with kubectl, flux, helm, gh and openssl |
+| `bin/claude-agent-github.sh` | Adds the GitHub App's secrets, the default branch ruleset and the pull request restrictions to the repositories |
+
+How it works:
+
+- A new issue from the repository's owners, members or collaborators, or one raised by another repository's agent,
+  starts the agent. So does a comment or review mentioning `@claude`, or the `claude` label on an issue. Anyone else's
+  issues and comments are ignored, the repositories are public and the agent can read the cluster.
+- The agent answers questions with a comment. It makes changes on `claude/` branches and opens a pull request.
+- A human reviews the pull request. A review comment mentioning `@claude` gets the agent to change it. An approval
+  starts the `merge` job, not Claude, which squash-merges the approved commit. The agent can't merge, approve or push
+  to the default branch: its tools deny it, and the default branch's ruleset requires a pull request approved by
+  someone other than the last pusher.
+- The agent's GitHub App token for its own repository has contents, pull request and issue write. For the other
+  repositories, `cross-repo-targets`, it only gets an issue token. When another repository needs a change, the agent
+  raises an issue there with `raise-issue`, and that repository's agent makes it.
+- The runner's `claude-runner-sa` can get, list and watch everything in the cluster except Secrets and `pods/exec`, see
+  `clusterReader` in the chart's values. It isn't in the namespace's Vault role, so the agent can't read Vault, unlike
+  `arc-runner-sa`.
+- When the cluster needs fixing, the agent writes the commands, including destructive ones, in a comment for a human to
+  run. For a permanent fix it raises an issue on the configuration repository, `CLAUDE_AGENT_CONFIG_REPO`, the
+  cluster-config's `GitHubOrg`/`GitHubRepo`, e.g. `pc-dae-gitops/aws-eks-voters`. That repository's agent opens the pull
+  request, and once it is merged, Flux deploys it, so the agents can test changes by deploying them.
+
+### Where the runners run
+
+Each repository has one runner scale set, `claude-<owner>-<repository>`, e.g. `claude-pc-dae-observability`. The
+repository's workflow runs on it whichever cluster runs it. Only one cluster may run a repository's scale set:
+
+- Without an EKS cluster, the kind cluster runs them, from its configuration repository's
+  `local-cluster/apps/inputs/apps.yaml`, e.g. `pc-dae-gitops/paulc-dae-mba`'s.
+- With an EKS cluster, `setup.sh --target eks`, the EKS cluster runs them, from `target-cluster/apps/inputs/apps.yaml`.
+  They aren't in `local-cluster/apps/inputs/apps.yaml`, so the kind cluster doesn't run them, e.g. in
+  `pc-dae-gitops/aws-eks-voters`. Move them back to `local-cluster`, with the kind registry's `runnerImage` and
+  `region: local`, when the EKS cluster is destroyed.
+
+### Set up
+
+1. Create a GitHub App for the agent, e.g. `pc-dae-claude-agent`, the reusable workflow's default `app-slug`. Give it
+   these repository permissions: Contents, Issues and Pull requests read and write; Actions, Checks and Metadata read.
+   Don't give it Workflows or Administration. It needs no webhook. Install it on the `pc-dae`, `pc-dae-voters` and
+   `pc-dae-gitops` organisations, for the repositories in `cross-repo-targets`. Generate a private key.
+2. Export the App's ID and private key, as `GITHUB_CLAUDE_AGENT_APP_ID` and `GITHUB_CLAUDE_AGENT_APP_PRIVATE_KEY`, and
+   the Claude Code OAuth token, from `claude setup-token`, as `CLAUDE_CODE_OAUTH_TOKEN`, e.g. in `~/.bash_creds.sh`.
+3. Run `bin/claude-agent-github.sh`. It adds the App's secrets and the default branch ruleset to each repository, and
+   restricts pull requests to collaborators, with approval for external contributors' workflows, so a fork's pull
+   request can't run its code on the self-hosted runners. `--no-secrets` does the rest without the App's secrets, e.g.
+   for a configuration repository with no agent. A private repository needs a paid plan for rulesets, without one
+   nothing stops the agent pushing to its default branch. Repository admins can bypass the ruleset, so `setup.sh` and
+   `deploy-apps.sh` can still push to configuration repositories.
+4. Build and push the runner image: `make push` for EKS, `make kind-push` for kind, in `images/arc-runner`.
+5. Add the `claude-<owner>-<repository>` apps to the cluster's apps.yaml, as in `pc-dae-gitops/aws-eks-voters`'s
+   `target-cluster/apps/inputs/apps.yaml`. Run `deploy-apps.sh`, in the folder with the cluster's `.envrc`, e.g.
+   `target-cluster` for EKS, with `CLAUDE_CODE_OAUTH_TOKEN` set. It writes the token to the cluster's Vault, at
+   `apps/<app>/claude-code-oauth-token`, from which External Secrets creates the runner's `claude-code-oauth-token`
+   secret. Run it again when the token changes.
+6. Add `.github/workflows/claude.yaml` to each repository, see the top of `.github/workflows/claude-agent.yaml`.
+
+A repository whose agent needs more tools, e.g. to build and test Go code, adds them with the workflow's
+`extra-allowed-tools` input, e.g. `Bash(go test:*),Bash(make:*)`, and the tools to the runner image.
+
 ## Cluster repository branch
 
 Flux deploys the cluster repository's `main` branch. To use another branch, e.g. one for a different cluster type, set `GITHUB_MGMT_BRANCH` in that branch's `.envrc` and check it out before running `setup.sh`. It's used for the `flux-system` GitRepository in `flux-system` and in each app namespace. `setup.sh`, `crc-setup.sh` and `deploy-apps.sh` commit and push generated files to the checked out branch, so they fail if it isn't `GITHUB_MGMT_BRANCH`.
