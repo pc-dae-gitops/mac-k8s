@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+
+# Raises an issue on another repository, for its own Claude agent to act on, the agent can't change other repositories.
+# usage: raise-issue <owner/repo> <title> <body file, - for stdin>
+# The issue is raised by the Claude agent GitHub App, with a token limited to issues on that repository, minted by
+# mint-issue-tokens.sh. Its body says which repository and workflow run raised it.
+
+set -euo pipefail
+
+if [[ $# -ne 3 ]]; then
+  echo "usage: raise-issue <owner/repo> <title> <body file, - for stdin>" >&2
+  echo "targets: ${CLAUDE_AGENT_ISSUE_TARGETS:-none}" >&2
+  exit 2
+fi
+target="$1"
+title="$2"
+body_file="$3"
+
+if [[ ! "${target}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+  echo "raise-issue: ${target} must be owner/repo" >&2
+  exit 2
+fi
+token_file="${CLAUDE_AGENT_ISSUE_TOKEN_DIR}/${target}"
+if [[ ! -f "${token_file}" ]]; then
+  echo "raise-issue: no token for ${target}, the targets are: ${CLAUDE_AGENT_ISSUE_TARGETS:-none}." >&2
+  echo "Ask a human, in a comment, to raise the issue instead." >&2
+  exit 1
+fi
+
+body="$(cat "${body_file}")"
+body="${body}
+
+---
+Raised by the Claude agent in ${GITHUB_REPOSITORY}, ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+GH_TOKEN="$(cat "${token_file}")" gh issue create --repo "${target}" --title "${title}" --body "${body}"

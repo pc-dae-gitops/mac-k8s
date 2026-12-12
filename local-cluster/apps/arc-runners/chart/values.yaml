@@ -73,7 +73,20 @@ listener:
 
 # Baked runner pod/container defaults.
 runner:
+  # The runner pods' ServiceAccount, created by the chart. deploy-apps.sh gives arc-runner-sa read access to the app's
+  # Vault secrets, use another name, e.g. claude-runner-sa, for runners whose jobs must not read Vault
   serviceAccountName: arc-runner-sa
+  # The Role used by kubernetes mode's job pods, pods, jobs and secrets in the namespace. Disable it for none mode
+  # runners whose jobs must not read the namespace's secrets, e.g. the GitHub App credentials
+  jobPodRbac: true
+  # Extra environment variables for the runner container, e.g.
+  #   extraEnv:
+  #     - name: CLAUDE_AGENT_CONFIG_REPO
+  #       value: pc-dae-gitops/aws-eks-voters
+  extraEnv: []
+  # Secrets whose keys are added to the runner container's environment, e.g. the claude-code-oauth-token secret, written
+  # to Vault by deploy-apps.sh from apps.yaml, with the key CLAUDE_CODE_OAUTH_TOKEN
+  envFromSecrets: []
   uid: 1001
   fsGroup: 123
   # Runner container hardening, runAsUser is added from uid. The job pods get theirs from the hook template.
@@ -109,6 +122,85 @@ runner:
     disableRunnerUpdate: "true"
     runnerNamePrefix: ocp-runner
     printLogToStdout: "1"
+
+# Read-only access to the whole cluster for the runner ServiceAccount, e.g. for the Claude agent runners, so their jobs
+# can diagnose problems with kubectl, flux and helm. get, list and watch only, Secrets are left out, they have the
+# credentials of every app, as is pods/exec. RBAC can't exclude a resource from a wildcard, so the core resources and the
+# API groups are listed, add a group to read its resources, e.g. a CRD's
+clusterReader:
+  enabled: false
+  coreResources:
+    - bindings
+    - componentstatuses
+    - configmaps
+    - endpoints
+    - events
+    - limitranges
+    - namespaces
+    - namespaces/status
+    - nodes
+    - nodes/status
+    - persistentvolumeclaims
+    - persistentvolumeclaims/status
+    - persistentvolumes
+    - pods
+    - pods/log
+    - pods/status
+    - podtemplates
+    - replicationcontrollers
+    - replicationcontrollers/status
+    - resourcequotas
+    - resourcequotas/status
+    - serviceaccounts
+    - services
+    - services/status
+  apiGroups:
+    - admissionregistration.k8s.io
+    - apiextensions.k8s.io
+    - apiregistration.k8s.io
+    - apps
+    - autoscaling
+    - batch
+    - certificates.k8s.io
+    - coordination.k8s.io
+    - discovery.k8s.io
+    - events.k8s.io
+    - flowcontrol.apiserver.k8s.io
+    - gateway.networking.k8s.io
+    - metrics.k8s.io
+    - networking.k8s.io
+    - node.k8s.io
+    - policy
+    - rbac.authorization.k8s.io
+    - scheduling.k8s.io
+    - snapshot.storage.k8s.io
+    - storage.k8s.io
+    # Flux and tofu-controller
+    - fluxcd.controlplane.io
+    - helm.toolkit.fluxcd.io
+    - image.toolkit.fluxcd.io
+    - infra.contrib.fluxcd.io
+    - kustomize.toolkit.fluxcd.io
+    - notification.toolkit.fluxcd.io
+    - source.toolkit.fluxcd.io
+    # Cluster addons
+    - acme.cert-manager.io
+    - actions.github.com
+    - cert-manager.io
+    - consul.hashicorp.com
+    - external-secrets.io
+    - generators.external-secrets.io
+    - kyverno.io
+    - monitoring.coreos.com
+    - opentelemetry.io
+    - traefik.io
+    # EKS
+    - crd.k8s.amazonaws.com
+    - elbv2.k8s.aws
+    - vpcresources.k8s.aws
+    # CNIs
+    - cilium.io
+    - crd.projectcalico.org
 
 # Work volume defaults. The size is also used as the none-mode emptyDir sizeLimit.
 workVolume:

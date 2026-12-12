@@ -114,12 +114,22 @@ spec:
                 value: {{ .Values.runner.env.printLogToStdout | quote }}
               - name: ACTIONS_RUNNER_REGION
                 value: {{ .Values.region | quote }}
+{{- with .Values.runner.extraEnv }}
+{{ toYaml . | indent 14 }}
+{{- end }}
 {{- if .Values.customCA.enabled }}
               - name: NODE_EXTRA_CA_CERTS
 {{- if .Values.customCA.completeBundle }}
                 value: /etc/ssl/certs/ca-bundle.crt
 {{- else }}
                 value: /etc/ssl/certs/custom-ca.crt
+{{- end }}
+{{- end }}
+{{- with .Values.runner.envFromSecrets }}
+            envFrom:
+{{- range . }}
+              - secretRef:
+                  name: {{ . | quote }}
 {{- end }}
 {{- end }}
             resources:

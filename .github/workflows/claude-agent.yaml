@@ -1,0 +1,181 @@
+# Reusable workflow running the Claude agent on a repository's issues and pull requests, on the repository's Claude agent
+# ARC runner scale set, see the Claude agent section of the README. Call it from the repository's workflow:
+#
+#   name: Claude agent
+#   on:
+#     issues:
+#       types: [opened, labeled]
+#     issue_comment:
+#       types: [created]
+#     pull_request_review_comment:
+#       types: [created]
+#     pull_request_review:
+#       types: [submitted]
+#   permissions:
+#     contents: read
+#   jobs:
+#     claude:
+#       uses: pc-dae-gitops/mac-k8s/.github/workflows/claude-agent.yaml@main
+#       secrets: inherit
+#
+# The agent answers questions with comments and makes changes with pull requests from claude/ branches. It never
+# merges, the merge job merges the agent's pull requests once a human with write access has approved them, the default
+# branch's ruleset requires the approval. Only the repository's owners, members and collaborators, and the agents of
+# the other repositories, can start it, it can read the cluster its runner is in.
+name: Claude agent
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: The runner scale set, claude-<owner>-<repository> when empty
+        type: string
+        default: ""
+      app-slug:
+        description: The Claude agent GitHub App's slug, its bot's issues start the agent, its comments don't
+        type: string
+        default: pc-dae-claude-agent
+      cross-repo-targets:
+        description: owner/repo repositories the agent can raise issues on
+        type: string
+        default: >-
+          pc-dae/observability
+          pc-dae-voters/voters
+          pc-dae-gitops/mac-k8s
+          pc-dae-gitops/aws-eks-voters
+      trigger-phrase:
+        type: string
+        default: "@claude"
+      label-trigger:
+        type: string
+        default: claude
+      branch-prefix:
+        type: string
+        default: claude/
+      auto-respond:
+        description: Respond to every new issue from a trusted author, not only those mentioning the trigger phrase
+        type: boolean
+        default: true
+      merge-on-approval:
+        description: Merge the agent's pull requests once a human with write access approves them
+        type: boolean
+        default: true
+      model:
+        type: string
+        default: ""
+      max-turns:
+        type: number
+        default: 80
+      extra-allowed-tools:
+        description: Comma separated Claude Code tools to allow, e.g. Bash(go test:*),Bash(make:*)
+        type: string
+        default: ""
+      timeout-minutes:
+        type: number
+        default: 60
+    secrets:
+      CLAUDE_AGENT_APP_ID:
+        required: true
+      CLAUDE_AGENT_APP_PRIVATE_KEY:
+        required: true
+
+# The jobs use the agent GitHub App's tokens
+permissions:
+  contents: read
+
+jobs:
+  agent:
+    # Trusted authors only, the agent can read the cluster and these repositories are public. The agent's own comments
+    # don't start it again, issues its bot raises from other repositories do
+    if: >-
+      (
+        github.event_name == 'issues' &&
+        (contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association) ||
+          github.event.issue.user.login == format('{0}[bot]', inputs.app-slug)) &&
+        (
+          (github.event.action == 'opened' &&
+            (inputs.auto-respond || contains(format('{0} {1}', github.event.issue.title, github.event.issue.body), inputs.trigger-phrase))) ||
+          (github.event.action == 'labeled' && github.event.label.name == inputs.label-trigger)
+        )
+      ) || (
+        (github.event_name == 'issue_comment' || github.event_name == 'pull_request_review_comment') &&
+        github.event.comment.user.login != format('{0}[bot]', inputs.app-slug) &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+        contains(github.event.comment.body, inputs.trigger-phrase)
+      ) || (
+        github.event_name == 'pull_request_review' &&
+        github.event.review.user.login != format('{0}[bot]', inputs.app-slug) &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association) &&
+        contains(github.event.review.body, inputs.trigger-phrase)
+      )
+    runs-on: ${{ inputs.runner != '' && inputs.runner || format('claude-{0}-{1}', github.repository_owner, github.event.repository.name) }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    # One run at a time per issue or pull request, queued rather than cancelled, so no comment is missed
+    concurrency:
+      group: claude-agent-${{ github.repository }}-${{ github.event.issue.number || github.event.pull_request.number }}
+      cancel-in-progress: false
+    steps:
+      - name: Run the Claude agent
+        uses: pc-dae-gitops/mac-k8s/.github/actions/claude-agent@main
+        with:
+          app-id: ${{ secrets.CLAUDE_AGENT_APP_ID }}
+          app-private-key: ${{ secrets.CLAUDE_AGENT_APP_PRIVATE_KEY }}
+          cross-repo-targets: ${{ inputs.cross-repo-targets }}
+          trigger-phrase: ${{ inputs.trigger-phrase }}
+          label-trigger: ${{ inputs.label-trigger }}
+          branch-prefix: ${{ inputs.branch-prefix }}
+          auto-respond: ${{ inputs.auto-respond }}
+          model: ${{ inputs.model }}
+          max-turns: ${{ inputs.max-turns }}
+          extra-allowed-tools: ${{ inputs.extra-allowed-tools }}
+
+  # Not Claude, merges the agent's pull request once a human with write access approves it, the ruleset's required
+  # approval and checks still apply
+  merge:
+    if: >-
+      inputs.merge-on-approval &&
+      github.event_name == 'pull_request_review' &&
+      github.event.review.state == 'approved' &&
+      github.event.review.user.type != 'Bot' &&
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association) &&
+      github.event.pull_request.user.login == format('{0}[bot]', inputs.app-slug) &&
+      startsWith(github.event.pull_request.head.ref, inputs.branch-prefix) &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ inputs.runner != '' && inputs.runner || format('claude-{0}-{1}', github.repository_owner, github.event.repository.name) }}
+    timeout-minutes: 10
+    concurrency:
+      group: claude-agent-merge-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      # The App's token, so the merge runs the default branch's workflows, GITHUB_TOKEN's pushes don't
+      - name: Get the agent's token for this repository
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.CLAUDE_AGENT_APP_ID }}
+          private-key: ${{ secrets.CLAUDE_AGENT_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+
+      - name: Merge the approved pull request
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR: ${{ github.event.pull_request.number }}
+          APPROVER: ${{ github.event.review.user.login }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # --match-head-commit, only the commit that was approved is merged
+          if output="$(gh pr merge "${PR}" --repo "${GITHUB_REPOSITORY}" --squash --delete-branch \
+              --match-head-commit "${HEAD_SHA}" 2>&1)"; then
+            echo "${output}"
+            gh pr comment "${PR}" --repo "${GITHUB_REPOSITORY}" --body "Merged after @${APPROVER}'s approval."
+          else
+            echo "${output}" >&2
+            gh pr comment "${PR}" --repo "${GITHUB_REPOSITORY}" --body "Approved by @${APPROVER}, but it can't be merged yet:
+
+          \`\`\`
+          ${output}
+          \`\`\`
+
+          Approve it again once that's fixed, or merge it yourself."
+            exit 1
+          fi

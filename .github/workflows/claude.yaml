@@ -1,0 +1,22 @@
+# The Claude agent, see the Claude agent section of pc-dae-gitops/mac-k8s's README. Mention @claude in an issue or pull
+# request comment, or open an issue, and the agent answers with a comment or makes the change with a pull request. A
+# human reviews and approves its pull requests, it can't merge them itself
+name: Claude agent
+
+on:
+  issues:
+    types: [opened, labeled]
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+  pull_request_review:
+    types: [submitted]
+
+permissions:
+  contents: read
+
+jobs:
+  claude:
+    uses: pc-dae-gitops/mac-k8s/.github/workflows/claude-agent.yaml@main
+    secrets: inherit
