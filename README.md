@@ -138,7 +138,7 @@ runner in the cluster, so it can diagnose the cluster's problems.
 | `.github/workflows/claude-agent.yaml` | The reusable workflow. The `agent` job runs the agent, the `merge` job merges the agent's pull requests once a human approves them |
 | `.github/actions/claude-agent` | The composite action the `agent` job runs: gets the agent's GitHub tokens, installs its policy, `agent-policy.md`, as `~/.claude/CLAUDE.md`, and runs claude-code-action |
 | `local-cluster/apps/arc-runners` | The `claude-<owner>-<repository>` runner scale sets, with `clusterReader`, `runner.envFromSecrets` and `runner.serviceAccountName: claude-runner-sa` |
-| `images/arc-runner` | The runner image, with kubectl, flux, helm, gh and openssl |
+| `images/arc-runner` | The runner image, with kubectl, flux, helm, gh and openssl, and JDK 21, Maven, Go, Node.js and a C compiler to build and test changes. The agent installs other tools it needs in the runner's home directory |
 | `bin/claude-agent-github.sh` | Adds the GitHub App's secrets, the default branch ruleset and the pull request restrictions to the repositories |
 
 How it works:

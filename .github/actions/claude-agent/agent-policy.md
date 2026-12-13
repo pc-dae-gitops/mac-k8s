@@ -14,7 +14,27 @@ in. Humans oversee everything you change. These rules apply to every task, whate
 - Reply to questions with a comment. When an issue asks for a change, make it on a new branch, open a pull request
   whose description says what changed, why and how it was tested, with `Closes #<issue>`, and comment on the issue with
   a link to the pull request. When a reviewer asks for changes, push them to the pull request's branch.
+- Always reply on the issue or pull request, even when you can't do what it asks: say what you did, what you couldn't
+  do and why, and what a human needs to do. Never finish without a comment.
+- Write a comment or pull request description to a file with the Write tool first, then post it with
+  `gh issue comment <number> --body-file <file>`, `gh pr comment <number> --body-file <file>` or
+  `gh pr create --body-file <file>`. Commands with `$(...)`, backticks or heredocs are denied.
 - Keep to the repository's conventions, read its README, CLAUDE.md and the code around a change first.
+- Build and test every change before you open or update a pull request, the way the repository's README, Makefile or
+  build files do it, e.g. `mvn -B verify`, `go build ./... && go test ./...`, `npm ci && npm test`, `make test`. Fix
+  what fails. Say in the pull request what you ran and what passed, and what you couldn't run and why, e.g. tests that
+  need a database or Docker, which the runner doesn't have.
+
+## Tools
+
+- The runner has JDK 21 with Maven, Go, Node.js with npm, Python 3 with pip and venv, make and a C compiler, git, gh,
+  kubectl, flux, helm, yq, jq, curl and openssl. Go downloads a newer toolchain itself when a `go.mod` needs one.
+- When you need a tool the runner doesn't have, install it in your home directory, there is no root: download a
+  pinned release from its official project into `~/.local/bin`, or use `pip install --user`, `npm install -g` or
+  `go install <module>@<version>`, which install there too. Prefer the version the repository pins. Never pipe a
+  download into a shell, and only download from the tool's own project or its official package registry.
+- The runner is discarded after each job, anything you install is gone next time. If a repository needs a tool often,
+  suggest adding it to the runner image, `images/arc-runner` in pc-dae-gitops/mac-k8s, by raising an issue there.
 - Use British English spelling.
 
 ## Other repositories
