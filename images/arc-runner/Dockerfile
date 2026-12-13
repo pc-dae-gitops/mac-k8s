@@ -15,9 +15,15 @@ ARG YQ_VERSION=4.45.1
 ARG KUBECTL_VERSION=1.33.4
 ARG FLUX_VERSION=2.6.4
 ARG GH_VERSION=2.74.0
+# Build toolchains, so the Claude agent can build and test the changes it makes. Temurin's version is as its release
+# names it, e.g. 21.0.13.1+2
+ARG JDK_VERSION=21.0.13.1+2
+ARG MAVEN_VERSION=3.9.16
+ARG GO_VERSION=1.26.12
+ARG NODE_VERSION=26.15.0
 
 RUN apt-get update -y \
-    && apt-get install -y --no-install-recommends ca-certificates curl unzip tar gzip \
+    && apt-get install -y --no-install-recommends ca-certificates curl unzip tar gzip xz-utils \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /tmp/downloads
@@ -27,8 +33,8 @@ RUN case "${TARGETOS}" in \
       *) echo "unsupported operating system: ${TARGETOS}" >&2; exit 1 ;; \
     esac \
     && case "${TARGETARCH}" in \
-      amd64) RUNNER_ARCH=x64; TOOL_ARCH=amd64 ;; \
-      arm64) RUNNER_ARCH=arm64; TOOL_ARCH=arm64 ;; \
+      amd64) RUNNER_ARCH=x64; TOOL_ARCH=amd64; JDK_ARCH=x64 ;; \
+      arm64) RUNNER_ARCH=arm64; TOOL_ARCH=arm64; JDK_ARCH=aarch64 ;; \
       *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
     esac \
     && mkdir -p /opt/runner /opt/tools \
@@ -56,7 +62,19 @@ RUN case "${TARGETOS}" in \
     && curl -fsSL -o gh.tar.gz \
       "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${TOOL_ARCH}.tar.gz" \
     && tar -xzf gh.tar.gz -C /tmp/downloads \
-    && install -m 755 "gh_${GH_VERSION}_linux_${TOOL_ARCH}/bin/gh" /opt/tools/gh
+    && install -m 755 "gh_${GH_VERSION}_linux_${TOOL_ARCH}/bin/gh" /opt/tools/gh \
+    && mkdir -p /opt/jdk /opt/maven /opt/go /opt/node \
+    && curl -fsSL -o jdk.tar.gz \
+      "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-$(echo "${JDK_VERSION}" | sed 's/+/%2B/')/OpenJDK21U-jdk_${JDK_ARCH}_linux_hotspot_$(echo "${JDK_VERSION}" | tr + _).tar.gz" \
+    && tar -xzf jdk.tar.gz -C /opt/jdk --strip-components=1 \
+    && curl -fsSL -o maven.tar.gz \
+      "https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/${MAVEN_VERSION}/apache-maven-${MAVEN_VERSION}-bin.tar.gz" \
+    && tar -xzf maven.tar.gz -C /opt/maven --strip-components=1 \
+    && curl -fsSL -o go.tar.gz "https://go.dev/dl/go${GO_VERSION}.linux-${TOOL_ARCH}.tar.gz" \
+    && tar -xzf go.tar.gz -C /opt/go --strip-components=1 \
+    && curl -fsSL -o node.tar.xz \
+      "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${RUNNER_ARCH}.tar.xz" \
+    && tar -xJf node.tar.xz -C /opt/node --strip-components=1
 
 FROM mcr.microsoft.com/dotnet/runtime-deps:8.0-jammy
 
@@ -65,9 +83,17 @@ ARG RUNNER_UID=1001
 # RUNNER_MANUALLY_TRAP_SIG, ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT and ImageOS match
 # the upstream ghcr.io/actions/actions-runner image this replaces: run.sh (PID 1)
 # forwards SIGTERM to the listener, and runner logs reach pod stdout.
+#
+# The toolchains are in /opt. A job without root installs more tools in its home directory, which is on the PATH:
+# downloaded binaries in ~/.local/bin, `pip install --user`, `npm install -g` and `go install`
 ENV DEBIAN_FRONTEND=noninteractive \
     HOME=/home/runner \
-    PATH=/home/runner/.local/bin:${PATH} \
+    JAVA_HOME=/opt/jdk \
+    MAVEN_HOME=/opt/maven \
+    GOPATH=/home/runner/go \
+    GOBIN=/home/runner/.local/bin \
+    NPM_CONFIG_PREFIX=/home/runner/.local \
+    PATH=/home/runner/.local/bin:/opt/jdk/bin:/opt/maven/bin:/opt/go/bin:/opt/node/bin:${PATH} \
     RUNNER_MANUALLY_TRAP_SIG=1 \
     ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT=1 \
     ImageOS=ubuntu22
@@ -75,6 +101,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 RUN apt-get update -y \
     && apt-get install -y --no-install-recommends \
       bash \
+      build-essential \
       ca-certificates \
       coreutils \
       curl \
@@ -85,14 +112,21 @@ RUN apt-get update -y \
       openssl \
       python3 \
       python3-pip \
+      python3-venv \
       tar \
       unzip \
       wget \
+      xz-utils \
+      zip \
     && rm -rf /var/lib/apt/lists/* \
     && git lfs install --system
 
 COPY --from=build /opt/runner/ /home/runner/
 COPY --from=build /opt/tools/helm /opt/tools/yq /opt/tools/kubectl /opt/tools/flux /opt/tools/gh /usr/local/bin/
+COPY --from=build /opt/jdk/ /opt/jdk/
+COPY --from=build /opt/maven/ /opt/maven/
+COPY --from=build /opt/go/ /opt/go/
+COPY --from=build /opt/node/ /opt/node/
 
 # Corporate/zscaler CA is injected at runtime via the chart's customCA ConfigMap mount, not baked.
 RUN ln -sf /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-bundle.crt \

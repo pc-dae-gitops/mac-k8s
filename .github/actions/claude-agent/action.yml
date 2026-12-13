@@ -181,6 +181,13 @@ runs:
         allowed+=",Bash(helm get:*),Bash(helm status:*),Bash(helm history:*),Bash(helm template:*),Bash(helm lint:*)"
         allowed+=",Bash(helm show:*),Bash(helm dependency:*),Bash(yq:*),Bash(jq:*),Bash(ls:*),Bash(cat:*),Bash(grep:*)"
         allowed+=",Bash(find:*),Bash(head:*),Bash(tail:*),Bash(wc:*),Bash(sort:*),Bash(diff:*)"
+        # Building and testing changes with the image's toolchains, and installing tools a job lacks in the runner's
+        # home directory, see the agent policy. The runner pod is ephemeral and runs without root
+        allowed+=",Bash(java:*),Bash(javac:*),Bash(mvn:*),Bash(./mvnw:*),Bash(go:*),Bash(gofmt:*),Bash(node:*)"
+        allowed+=",Bash(npm:*),Bash(npx:*),Bash(python3:*),Bash(pip:*),Bash(pip3:*),Bash(make:*),Bash(curl:*)"
+        allowed+=",Bash(wget:*),Bash(tar:*),Bash(unzip:*),Bash(gzip:*),Bash(chmod:*),Bash(mkdir:*),Bash(cp:*)"
+        allowed+=",Bash(mv:*),Bash(rm:*),Bash(ln:*),Bash(touch:*),Bash(which:*),Bash(sed:*),Bash(awk:*),Bash(xargs:*)"
+        allowed+=",Bash(cd:*),Bash(echo:*),Bash(pwd:*),Bash(uniq:*),Bash(cut:*),Bash(tr:*),Bash(sha256sum:*)"
         [[ -n "${EXTRA_TOOLS}" ]] && allowed+=",${EXTRA_TOOLS}"
         disallowed="Bash(gh pr merge:*),Bash(gh pr review:*),Bash(gh pr close:*),Bash(gh pr ready:*),Bash(gh api:*)"
         disallowed+=",Bash(gh auth:*),Bash(gh secret:*),Bash(gh variable:*),Bash(gh workflow:*),Bash(gh repo:*)"
@@ -188,7 +195,7 @@ runs:
         disallowed+=",Bash(kubectl edit:*),Bash(kubectl patch:*),Bash(kubectl exec:*),Bash(kubectl scale:*)"
         disallowed+=",Bash(kubectl rollout:*),Bash(flux reconcile:*),Bash(flux suspend:*),Bash(flux resume:*)"
         disallowed+=",Bash(helm install:*),Bash(helm upgrade:*),Bash(helm uninstall:*),Bash(helm rollback:*)"
-        disallowed+=",Bash(env:*),Bash(printenv:*)"
+        disallowed+=",Bash(env:*),Bash(printenv:*),Bash(sudo:*),Bash(su:*)"
         {
           echo "claude-args<<CLAUDE_AGENT_EOF"
           echo "--max-turns ${MAX_TURNS}"
