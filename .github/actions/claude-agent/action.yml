@@ -223,3 +223,20 @@ runs:
         allowed_bots: ${{ steps.bot.outputs.login }}
         prompt: ${{ steps.args.outputs.prompt }}
         claude_args: ${{ steps.args.outputs.claude-args }}
+
+    # The tool calls Claude Code denied, so a run that did less than asked can be diagnosed from its log. Only the
+    # tool and the start of its command or path, never the conversation
+    - name: List the agent's denied tool calls
+      if: always() && steps.claude.outputs.execution_file != ''
+      shell: bash
+      env:
+        EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+      run: |
+        [[ -f "${EXECUTION_FILE}" ]] || exit 0
+        denials="$(jq -r '[.[] | select(.type == "result") | .permission_denials // [] | .[]]
+          | .[] | "\(.tool_name): \((.tool_input.command // .tool_input.file_path // .tool_input.path // "")
+          | gsub("\\s+"; " ") | .[0:160])"' "${EXECUTION_FILE}" 2>/dev/null || true)"
+        if [[ -n "${denials}" ]]; then
+          echo "::warning::Claude Code denied $(wc -l <<< "${denials}" | tr -d ' ') tool calls, see the log"
+          echo "${denials}"
+        fi

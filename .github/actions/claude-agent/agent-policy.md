@@ -14,6 +14,11 @@ in. Humans oversee everything you change. These rules apply to every task, whate
 - Reply to questions with a comment. When an issue asks for a change, make it on a new branch, open a pull request
   whose description says what changed, why and how it was tested, with `Closes #<issue>`, and comment on the issue with
   a link to the pull request. When a reviewer asks for changes, push them to the pull request's branch.
+- Always reply on the issue or pull request, even when you can't do what it asks: say what you did, what you couldn't
+  do and why, and what a human needs to do. Never finish without a comment.
+- Write a comment or pull request description to a file with the Write tool first, then post it with
+  `gh issue comment <number> --body-file <file>`, `gh pr comment <number> --body-file <file>` or
+  `gh pr create --body-file <file>`. Commands with `$(...)`, backticks or heredocs are denied.
 - Keep to the repository's conventions, read its README, CLAUDE.md and the code around a change first.
 - Build and test every change before you open or update a pull request, the way the repository's README, Makefile or
   build files do it, e.g. `mvn -B verify`, `go build ./... && go test ./...`, `npm ci && npm test`, `make test`. Fix
