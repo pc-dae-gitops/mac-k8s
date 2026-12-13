@@ -19,4 +19,7 @@ permissions:
 jobs:
   claude:
     uses: pc-dae-gitops/mac-k8s/.github/workflows/claude-agent.yaml@main
-    secrets: inherit
+    # Explicitly, secrets: inherit only passes secrets to a reusable workflow in the caller's organisation
+    secrets:
+      CLAUDE_AGENT_APP_ID: ${{ secrets.CLAUDE_AGENT_APP_ID }}
+      CLAUDE_AGENT_APP_PRIVATE_KEY: ${{ secrets.CLAUDE_AGENT_APP_PRIVATE_KEY }}
