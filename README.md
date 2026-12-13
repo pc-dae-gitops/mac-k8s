@@ -179,8 +179,10 @@ repository's workflow runs on it whichever cluster runs it. Only one cluster may
 ### Set up
 
 1. Create a GitHub App for the agent, e.g. `pc-dae-claude-agent`, the reusable workflow's default `app-slug`. Give it
-   these repository permissions: Contents, Issues and Pull requests read and write; Actions, Checks and Metadata read.
-   Don't give it Workflows or Administration. It needs no webhook. Install it on the `pc-dae`, `pc-dae-voters` and
+   these repository permissions: Contents, Issues, Pull requests and Workflows read and write; Actions, Checks and
+   Metadata read. Workflows lets the agent change `.github/workflows` in its pull requests, which a human reviews like
+   any other change, but a workflow on the agent's branch can run before that review, with the repository's secrets.
+   Don't give it Administration. It needs no webhook. Install it on the `pc-dae`, `pc-dae-voters` and
    `pc-dae-gitops` organisations, for the repositories in `cross-repo-targets`. Generate a private key.
 2. Export the App's ID and private key, as `GITHUB_CLAUDE_AGENT_APP_ID` and `GITHUB_CLAUDE_AGENT_APP_PRIVATE_KEY`, and
    the Claude Code OAuth token, from `claude setup-token`, as `CLAUDE_CODE_OAUTH_TOKEN`, e.g. in `~/.bash_creds.sh`.

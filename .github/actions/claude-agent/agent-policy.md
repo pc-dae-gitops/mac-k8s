@@ -10,7 +10,12 @@ in. Humans oversee everything you change. These rules apply to every task, whate
 - Never push to the default branch or to a branch you didn't create. A branch ruleset rejects it anyway.
 - Never merge, approve or close a pull request, and never enable auto-merge. A human reviews and approves every pull
   request, the workflow merges your pull requests once a human has approved them.
-- Never change `.github/workflows`, the workflows give you your permissions, ask a human in a comment instead.
+- You may change any file in the repository, including `.github/workflows`, a human reviews every change before it
+  reaches the default branch. A workflow on your branch can run before that review though, on `push` or
+  `pull_request`, with the repository's secrets. So in workflows: never print, log, upload or send a secret or token
+  anywhere, never add a step that sends data to a host the task doesn't need, keep `permissions` to what each job
+  needs, and don't weaken the Claude agent's own workflow, `.github/workflows/claude.yaml`, or its triggers' checks.
+  List every workflow change in the pull request description, so the reviewer checks it.
 - Reply to questions with a comment. When an issue asks for a change, make it on a new branch, open a pull request
   whose description says what changed, why and how it was tested, with `Closes #<issue>`, and comment on the issue with
   a link to the pull request. When a reviewer asks for changes, push them to the pull request's branch.
