@@ -16,7 +16,9 @@
 #   jobs:
 #     claude:
 #       uses: pc-dae-gitops/mac-k8s/.github/workflows/claude-agent.yaml@main
-#       secrets: inherit
+#       secrets:
+#         CLAUDE_AGENT_APP_ID: ${{ secrets.CLAUDE_AGENT_APP_ID }}
+#         CLAUDE_AGENT_APP_PRIVATE_KEY: ${{ secrets.CLAUDE_AGENT_APP_PRIVATE_KEY }}
 #
 # The agent answers questions with comments and makes changes with pull requests from claude/ branches. It never
 # merges, the merge job merges the agent's pull requests once a human with write access has approved them, the default
