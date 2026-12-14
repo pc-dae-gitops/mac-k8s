@@ -113,7 +113,8 @@ jobs:
         )
       ) || (
         github.event_name == 'pull_request_review' &&
-        github.event.review.user.login != format('{0}[bot]', inputs.app-slug) &&
+        (github.event.review.user.login != format('{0}[bot]', inputs.app-slug) ||
+          contains(github.event.review.body, '<!-- claude-reviewer -->')) &&
         (contains(github.event.review.body, inputs.trigger-phrase) ||
           (inputs.merge-on-approval && github.event.review.state == 'approved') ||
           (github.event.pull_request.user.login == format('{0}[bot]', inputs.app-slug) &&
@@ -132,10 +133,17 @@ jobs:
           AGENT_BOT: ${{ format('{0}[bot]', inputs.app-slug) }}
           EVENT: ${{ github.event_name }}
           ACTION: ${{ github.event.action }}
+          REVIEW_BODY: ${{ github.event.review.body }}
         run: |
-          # Issues the other repositories' agents raise, the bot has no repository permission to check
+          # Issues the other repositories' agents raise, and the reviews claude-reviewer.yaml posts, marked in their
+          # body, the bot has no repository permission to check
           if [[ "${ACTOR}" == "${AGENT_BOT}" ]]; then
-            allowed=$([[ "${EVENT}" == "issues" && "${ACTION}" == "opened" ]] && echo true || echo false)
+            if [[ "${EVENT}" == "issues" && "${ACTION}" == "opened" ]] ||
+               [[ "${EVENT}" == "pull_request_review" && "${REVIEW_BODY}" == *"<!-- claude-reviewer -->"* ]]; then
+              allowed=true
+            else
+              allowed=false
+            fi
           elif permission="$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${ACTOR}/permission" --jq .permission)"; then
             case "${permission}" in
               admin|maintain|write) allowed=true ;;

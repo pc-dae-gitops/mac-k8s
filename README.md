@@ -185,6 +185,34 @@ How it works:
   cluster-config's `GitHubOrg`/`GitHubRepo`, e.g. `pc-dae-gitops/aws-eks-voters`. That repository's agent opens the pull
   request, and once it is merged, Flux deploys it, so the agents can test changes by deploying them.
 
+### Claude reviewer
+
+A second Claude, using a different model, reviews the pull requests, so the agent's work is checked by something that
+doesn't share its blind spots, before a human reviews it.
+
+| Part | What it does |
+| ---- | ------------ |
+| `.github/workflows/claude-review.yaml`, in each repository | Calls the reusable workflow on pull request events |
+| `.github/workflows/claude-reviewer.yaml` | The reusable workflow: the `authorise` job, then the `review` job on the repository's Claude runner |
+| `.github/actions/claude-reviewer` | The composite action: installs `reviewer-policy.md` and `submit-review`, and runs claude-code-action read-only with the `model` input, `claude-opus-5-5` by default |
+
+- Every commit to a pull request from a branch of the repository itself, labelled `claude` or opened by the agent, is
+  reviewed. Fork pull requests aren't, they can't use the secrets or the runners. Adding the label reviews the
+  pull request too.
+- The reviewer reads the pull request and posts one review with `submit-review`, as the agent's GitHub App, with inline
+  comments. It can't edit files, approve, request changes or merge, a human still approves.
+- On the agent's own pull request, a review with findings starts the agent, like a human's review does, without
+  `@claude`. It reassesses, pushes fixes to the branch, and replies, and the push is reviewed again. The reviewer can be
+  wrong, the agent says in its reply when it disagrees. A review with nothing to change is a plain comment, which doesn't
+  start the agent. On other labelled pull requests the review is advice for the author, the agent never pushes to
+  branches it didn't create.
+- `max-rounds`, four by default, limits the reviewer's reviews of one pull request, so the two can't loop. After that,
+  only humans review it.
+- The reviews carry the `<!-- claude-reviewer -->` marker, which `claude-agent.yaml` uses to accept the bot's reviews.
+
+To add it to a repository, add `.github/workflows/claude-review.yaml`, as in this repository's, next to its
+`claude.yaml`. It uses the same secrets and runner. Set `model` to use another model.
+
 ### Where the runners run
 
 Each repository has one runner scale set, `claude-<owner>-<repository>`, e.g. `claude-pc-dae-observability`. The

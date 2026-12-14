@@ -220,7 +220,10 @@ runs:
                 "${REVIEW_BODY}" != *"${TRIGGER}"* ]]; then
           # A review of the agent's own pull request, it's for the agent, no trigger phrase needed. Approvals don't get
           # here, the merge job handles them
-          prompt="@${SENDER} has reviewed your pull request #${PR_NUMBER} in ${GITHUB_REPOSITORY}, review ${REVIEW_ID}, ${REVIEW_STATE}.
+          reviewer="@${SENDER}"
+          [[ "${REVIEW_BODY}" == *"<!-- claude-reviewer -->"* ]] &&
+            reviewer="The Claude reviewer, an automated reviewer using another model that can be wrong,"
+          prompt="${reviewer} has reviewed your pull request #${PR_NUMBER} in ${GITHUB_REPOSITORY}, review ${REVIEW_ID}, ${REVIEW_STATE}.
         Read the review and its inline comments with pr-review-comments ${PR_NUMBER}, and the conversation with gh pr view ${PR_NUMBER} --comments.
         Follow the policy in your user instructions. Make the changes the review asks for on the pull request's branch,
         ${PR_HEAD}: check it out, commit and push to it. Then reply with gh pr comment ${PR_NUMBER} --body-file, saying what you changed

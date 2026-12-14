@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+
+# Posts the Claude reviewer's review of a pull request, as the agent's GitHub App, so the reviewer can't approve or
+# request changes, and can only use this fixed endpoint, Claude Code denies it gh api.
+# usage: submit-review <pull request number> <review file>
+# The review file is JSON:
+#   {"summary": "...", "actionable": true, "comments": [{"path": "a/b.yaml", "line": 12, "body": "..."}]}
+# With findings, a review of the pull request's head commit with inline comments, which starts the agent when the pull
+# request is its own. With "actionable": false and no comments, an ordinary comment instead, which doesn't, so a clean
+# review doesn't start another run. Both carry the marker claude-agent.yaml recognises.
+
+set -euo pipefail
+
+marker='<!-- claude-reviewer -->'
+
+if [[ $# -ne 2 || ! "$1" =~ ^[0-9]+$ || ! -f "$2" ]]; then
+  echo "usage: submit-review <pull request number> <review file>" >&2
+  exit 2
+fi
+pr="$1"
+file="$2"
+repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is not set}"
+
+jq -e '(.summary | type == "string") and (.comments // [] | all(.path and .line and .body))' "${file}" > /dev/null ||
+  { echo "${file} isn't a valid review file" >&2; exit 2; }
+
+summary="$(jq -r .summary "${file}")"
+count="$(jq '.comments // [] | length' "${file}")"
+actionable="$(jq -r '.actionable // false' "${file}")"
+head_sha="$(gh pr view "${pr}" --repo "${repo}" --json headRefOid --jq .headRefOid)"
+
+if [[ "${count}" -eq 0 && "${actionable}" != "true" ]]; then
+  printf '%s\n\n**Claude review of %s:** %s\n' "${marker}" "${head_sha:0:7}" "${summary}" > "${file}.body"
+  gh pr comment "${pr}" --repo "${repo}" --body-file "${file}.body"
+  exit 0
+fi
+
+body="$(printf '%s\n\n**Claude review of %s:** %s' "${marker}" "${head_sha:0:7}" "${summary}")"
+request="$(jq --arg body "${body}" --arg sha "${head_sha}" \
+  '{commit_id: $sha, event: "COMMENT", body: $body,
+    comments: [(.comments // [])[] | {path, line, side: "RIGHT", body}]}' "${file}")"
+if ! gh api --method POST "repos/${repo}/pulls/${pr}/reviews" --input - <<< "${request}" > /dev/null; then
+  # An inline comment on a line outside the diff fails the whole review, post the findings in the body instead
+  echo "::warning::The inline comments were rejected, posting them in the review's body"
+  fallback="$(jq -r --arg body "${body}" \
+    '$body + "\n\n" + ([(.comments // [])[] | "- `\(.path):\(.line)` \(.body)"] | join("\n"))' "${file}")"
+  jq -n --arg body "${fallback}" --arg sha "${head_sha}" '{commit_id: $sha, event: "COMMENT", body: $body}' |
+    gh api --method POST "repos/${repo}/pulls/${pr}/reviews" --input - > /dev/null
+fi
+echo "Posted the review of ${repo}#${pr}"
