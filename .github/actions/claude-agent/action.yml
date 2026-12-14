@@ -278,6 +278,9 @@ runs:
         allowed+=",Bash(wget:*),Bash(tar:*),Bash(unzip:*),Bash(gzip:*),Bash(chmod:*),Bash(mkdir:*),Bash(cp:*)"
         allowed+=",Bash(mv:*),Bash(rm:*),Bash(ln:*),Bash(touch:*),Bash(which:*),Bash(sed:*),Bash(awk:*),Bash(xargs:*)"
         allowed+=",Bash(cd:*),Bash(echo:*),Bash(pwd:*),Bash(uniq:*),Bash(cut:*),Bash(tr:*),Bash(sha256sum:*)"
+        # Running and checking the repository's own scripts, e.g. bin/<script>.sh, bash -n <script>, so the agent can
+        # test its changes as the policy asks. No broader than python3, make or npm above, which run any code too
+        allowed+=",Bash(bash:*),Bash(sh:*),Bash(./*),Bash(bin/*),Bash(shellcheck:*)"
         [[ -n "${EXTRA_TOOLS}" ]] && allowed+=",${EXTRA_TOOLS}"
         if [[ "${MODE}" == "review" ]]; then
           # The reviewer reads and comments, it can't change the repository. Write is for the comment's file, the
