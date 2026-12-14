@@ -182,7 +182,7 @@ doesn't share its blind spots, before a human reviews it.
 | ---- | ------------ |
 | `.github/workflows/claude-review.yaml`, in each repository | Calls the reusable workflow on pull request events |
 | `.github/workflows/claude-reviewer.yaml` | The reusable workflow: the `authorise` job, then the `review` job on the repository's Claude runner |
-| `.github/actions/claude-reviewer` | The composite action: installs `reviewer-policy.md` and `submit-review`, and runs claude-code-action read-only with the `model` input, `claude-opus-5-5` by default |
+| `.github/actions/claude-reviewer` | The composite action: installs `reviewer-policy.md` and `submit-review`, and runs claude-code-action read-only with the `model` input, `claude-sonnet-5-5` by default, the agent uses `claude-opus-5-5` |
 
 - Every commit to a pull request from a branch of the repository itself, labelled `claude` or opened by the agent, is
   reviewed. Fork pull requests aren't, they can't use the secrets or the runners. Adding the label reviews the
