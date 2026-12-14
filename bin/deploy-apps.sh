@@ -167,6 +167,16 @@ if [[ "${EXTERNAL_VAULT}" != "true" ]]; then
   export_vault_cacert
 fi
 
+# Fail early, naming the variable, if apps.yaml takes a secret value from one of these and it is unset or empty. The CD
+# runner sets' dockerhub-credentials secret, DOCKERHUB_USERNAME from DOCKERHUB_USER and DOCKERHUB_TOKEN from
+# DOCKER_HUB_WRITE, is written to Vault below. Only the names are reported, never the values
+for docker_var in DOCKERHUB_USER DOCKER_HUB_WRITE; do
+  if grep -q "\${${docker_var}}" "${apps_file}" && [[ -z "${!docker_var:-}" ]]; then
+    echo "ERROR: ${docker_var} is unset, it is needed for the Docker Hub credentials of the CD runners in ${apps_file}" >&2
+    exit 1
+  fi
+done
+
 # The custom-ca ConfigMap
 combined_ca_certs
 
