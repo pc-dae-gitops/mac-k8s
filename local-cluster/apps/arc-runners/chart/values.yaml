@@ -12,8 +12,13 @@ githubConfigSecret: ""
 runnerGroup: Default
 # Region label and ACTIONS_RUNNER_REGION value.
 region: ""
-# Runner image used by the upstream chart. This kind-local reference can be overridden per deployment.
-runnerImage: localhost:5001/arc-runner:0.1.0
+# Runner image used by the upstream chart. If set it is used as is, e.g. a kind-local localhost:5001/arc-runner:0.3.0.
+# Otherwise it is <registry>/<runnerImageRepository>:<runnerImageTag>, where <registry> is global.corp.registry
+# (CORP_REGISTRY), else global.corp.mirrorRegistry (CORP_MIRROR), else none, i.e. Docker Hub. Keep the tag in step with
+# images/arc-runner/Makefile.
+runnerImage: ""
+runnerImageRepository: paulcarltondae/arc-runner
+runnerImageTag: 0.3.0
 # Corporate/zscaler CA trust, injected at runtime from a cluster ConfigMap (not baked into the image).
 # On OpenShift use the inject-trusted-cabundle ConfigMap (e.g. corp-ca) which is a COMPLETE bundle.
 # On Kind use custom-ca (corporate-only) with completeBundle: false.
@@ -39,7 +44,10 @@ global: {}
 
 # Upstream OCI chart source. Registry and chart can be overridden for a corporate mirror.
 upstream:
-  registry: oci://ghcr.io/actions/actions-runner-controller-charts
+  # Empty means oci://<global.corp.mirrorRegistry, or ghcr.io>/actions/actions-runner-controller-charts
+  registry: ""
+  # Secret for the OCIRepository, defaults to the image pull secret when there is a mirror
+  secretRef: ""
   chart: gha-runner-scale-set
   version: "0.12.1"
   interval: 5m0s

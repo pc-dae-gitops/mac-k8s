@@ -1,8 +1,11 @@
 # syntax=docker/dockerfile:1
 
+# The base image, the Makefile sets it to the CORP_MIRROR's copy when that is set
+ARG BASE_IMAGE=mcr.microsoft.com/dotnet/runtime-deps:8.0-jammy
+
 # GitHub Actions ARC runner for none-mode jobs. All downloaded tool versions
 # are pinned and can be overridden with --build-arg when upgrading.
-FROM mcr.microsoft.com/dotnet/runtime-deps:8.0-jammy AS build
+FROM ${BASE_IMAGE} AS build
 
 ARG TARGETOS
 ARG TARGETARCH
@@ -76,7 +79,7 @@ RUN case "${TARGETOS}" in \
       "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${RUNNER_ARCH}.tar.xz" \
     && tar -xJf node.tar.xz -C /opt/node --strip-components=1
 
-FROM mcr.microsoft.com/dotnet/runtime-deps:8.0-jammy
+FROM ${BASE_IMAGE}
 
 ARG RUNNER_UID=1001
 

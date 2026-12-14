@@ -3,6 +3,7 @@
 {{- $runnerScaleSetName := default .Release.Name .Values.runnerScaleSetName -}}
 {{- $namespace := include "arc-runners.namespace" . -}}
 {{- $chartSourceName := include "arc-runners.chartSourceName" . -}}
+{{- $imagePullSecretName := include "arc-runners.imagePullSecretName" . -}}
 {{- /* The child Helm release is stored in the same namespace as this wrapper's, so its name must differ */ -}}
 {{- $upstreamReleaseName := .Values.upstream.releaseName | default (printf "%s-upstream" .Release.Name) -}}
 {{- if eq $upstreamReleaseName .Release.Name -}}
@@ -22,7 +23,11 @@ metadata:
   namespace: {{ $namespace }}
 spec:
   interval: {{ .Values.upstream.interval }}
-  url: {{ printf "%s/%s" (trimSuffix "/" .Values.upstream.registry) .Values.upstream.chart }}
+  url: {{ printf "%s/%s" (trimSuffix "/" (include "arc-runners.upstreamRegistry" .)) .Values.upstream.chart }}
+{{- with include "arc-runners.upstreamSecretRef" . }}
+  secretRef:
+    name: {{ . | quote }}
+{{- end }}
   # The Helm chart layer, copied as is, as recommended for HelmRelease chartRef sources.
   layerSelector:
     mediaType: application/vnd.cncf.helm.chart.content.v1.tar+gzip
@@ -73,6 +78,10 @@ spec:
 {{ toYaml .Values.listener.annotations | indent 10 }}
       spec:
         serviceAccountName: {{ .Values.listener.serviceAccountName | quote }}
+{{- if $imagePullSecretName }}
+        imagePullSecrets:
+          - name: {{ $imagePullSecretName | quote }}
+{{- end }}
         containers:
           - name: listener
             resources:
@@ -80,13 +89,17 @@ spec:
     template:
       spec:
         serviceAccountName: {{ .Values.runner.serviceAccountName | quote }}
+{{- if $imagePullSecretName }}
+        imagePullSecrets:
+          - name: {{ $imagePullSecretName | quote }}
+{{- end }}
         securityContext:
           runAsNonRoot: true
           runAsUser: {{ .Values.runner.uid }}
           fsGroup: {{ .Values.runner.fsGroup }}
         containers:
           - name: runner
-            image: {{ .Values.runnerImage | quote }}
+            image: {{ include "arc-runners.runnerImage" . | quote }}
             command:
 {{ toYaml .Values.runner.command | indent 14 }}
             securityContext:

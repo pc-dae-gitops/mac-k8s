@@ -11,7 +11,11 @@ metadata:
   namespace: {{ .Release.Namespace }}
 spec:
   interval: {{ .Values.upstream.interval }}
-  url: {{ printf "%s/%s" (trimSuffix "/" .Values.upstream.registry) .Values.upstream.chart }}
+  url: {{ printf "%s/%s" (trimSuffix "/" (include "arc-runners-controller.upstreamRegistry" .)) .Values.upstream.chart }}
+{{- with include "arc-runners-controller.upstreamSecretRef" . }}
+  secretRef:
+    name: {{ . | quote }}
+{{- end }}
   # The Helm chart layer, copied as is, as recommended for HelmRelease chartRef sources.
   layerSelector:
     mediaType: application/vnd.cncf.helm.chart.content.v1.tar+gzip
@@ -46,3 +50,9 @@ spec:
     serviceAccount:
       name: {{ .Values.serviceAccount.name | quote }}
     replicaCount: {{ .Values.replicaCount }}
+    image:
+      repository: {{ include "arc-runners-controller.imageRepository" . | quote }}
+{{- with include "arc-runners-controller.imagePullSecretName" . }}
+    imagePullSecrets:
+      - name: {{ . | quote }}
+{{- end }}

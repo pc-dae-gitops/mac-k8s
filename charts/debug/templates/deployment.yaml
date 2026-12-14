@@ -22,9 +22,13 @@ spec:
       {{- if .Values.node }}
       nodeName: {{ .Values.node | quote }}
       {{- end }}
+      {{- if .Values.imagePullSecretName }}
+      imagePullSecrets:
+        - name: {{ .Values.imagePullSecretName | quote }}
+      {{- end }}
       containers:
         - name: {{ include "debug-pod.name" . }}
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          image: {{ include "debug-pod.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["/bin/sh", "-c", "sleep infinity"]
           resources:
