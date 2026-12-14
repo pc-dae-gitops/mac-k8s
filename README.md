@@ -152,7 +152,10 @@ How it works:
   for organisation members whose membership is private. Anyone else's issues and comments are ignored, the
   repositories are public and the agent can read the cluster.
 - The agent answers questions with a comment. It makes changes on `claude/` branches and opens a pull request.
-- A human reviews the pull request. A review comment mentioning `@claude` gets the agent to change it. An approval
+- A human reviews the pull request. On the agent's own pull requests, every review that isn't an approval, and every
+  comment, goes to the agent without `@claude`: it reads the review's inline comments with `pr-review-comments`, pushes
+  the changes to the pull request's branch and replies. Inline comments start it once, with their review, not one by
+  one. On other pull requests a comment or review needs `@claude`. An approval
   starts the `merge` job, not Claude, which squash-merges the approved commit. The agent can't merge, approve or push
   to the default branch: its tools deny it, and the default branch's ruleset requires a pull request approved by
   someone other than the last pusher.
