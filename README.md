@@ -160,7 +160,8 @@ How it works:
   to the default branch: its tools deny it, and the default branch's ruleset requires a pull request approved by
   someone other than the last pusher.
 - The agent's GitHub App token for its own repository has contents, pull request and issue write. For the other
-  repositories, `cross-repo-targets`, it only gets an issue token. When another repository needs a change, the agent
+  repositories, `cross-repo-targets`, it gets a token that reads their contents and pull requests and raises issues,
+  with `read-repo` and `repo-gh` to use it, it can't push to them. When another repository needs a change, the agent
   raises an issue there with `raise-issue`, and that repository's agent makes it. It can also raise issues on its own
   repository with `gh issue create`, which start the agent like any new issue, the gate is a human approving the pull
   request that results.

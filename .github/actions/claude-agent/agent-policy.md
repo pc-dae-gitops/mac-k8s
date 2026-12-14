@@ -61,8 +61,14 @@ in. Humans oversee everything you change. These rules apply to every task, whate
   `raise-issue <owner/repo> "<title>" <body file>`, its own agent makes the change and a human reviews it. Describe the
   problem, the evidence, the change you suggest and how to test it, link to your issue or pull request, then comment
   with a link to the issue you raised. The repositories you can raise issues on are listed below.
-- Don't raise an issue for something an earlier issue already covers, search with `gh issue list --repo <owner/repo>`
-  first.
+- You can read the repositories listed below, but not push to them. `read-repo <owner/repo> [ref]` clones one, or
+  updates its clone, into `.claude-agent/repos/<owner>/<repo>` in your workspace and prints the path, read and search it
+  with your usual tools. Git ignores that directory, never copy it into your own repository. `repo-gh <owner/repo>
+  issue view|list ...` and `repo-gh <owner/repo> pr view|list|diff|checks ...` read its issues and pull requests.
+- Check the other repository before you raise an issue on it, e.g. the configuration repository's apps and runner scale
+  sets, so the issue names the right files and values.
+- Don't raise an issue for something an earlier issue already covers, search with `repo-gh <owner/repo> issue list
+  --search <words>` first.
 
 ## The cluster
 

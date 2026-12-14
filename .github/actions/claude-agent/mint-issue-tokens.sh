@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 
-# Mints a GitHub App installation token per cross-repository target, limited to that repository and to creating issues,
-# so the agent can raise an issue on another repository, whose own agent makes the change, but can't change its code.
+# Mints a GitHub App installation token per cross-repository target, limited to that repository, to reading its
+# contents and pull requests and to creating issues, so the agent can read another repository and raise an issue on it,
+# whose own agent makes the change, but can't change its code.
 # The App's private key is only in this step's environment, the agent sees the tokens, not the key.
 # Environment:
 #   APP_ID, APP_PRIVATE_KEY  the Claude agent GitHub App
@@ -43,9 +44,9 @@ for target in ${TARGETS}; do
   fi
   if ! token="$(curl -fsS -X POST -H "Authorization: Bearer ${jwt}" -H "Accept: application/vnd.github+json" \
       "${api}/app/installations/${installation_id}/access_tokens" \
-      -d "$(jq -cn --arg repo "${repo}" '{repositories: [$repo], permissions: {issues: "write", metadata: "read"}}')" \
+      -d "$(jq -cn --arg repo "${repo}" '{repositories: [$repo], permissions: {issues: "write", contents: "read", pull_requests: "read", metadata: "read"}}')" \
       | jq -er '.token')"; then
-    echo "::warning::Could not mint an issues token for ${target}, check the App has the Issues read and write permission"
+    echo "::warning::Could not mint a token for ${target}, check the App has the Issues and Contents permissions"
     continue
   fi
   echo "::add-mask::${token}"
