@@ -110,6 +110,8 @@ runs:
         mkdir -p "${HOME}/.local/bin" "${HOME}/.claude"
         install -m 755 "${GITHUB_ACTION_PATH}/raise-issue" "${HOME}/.local/bin/raise-issue"
         install -m 755 "${GITHUB_ACTION_PATH}/pr-review-comments" "${HOME}/.local/bin/pr-review-comments"
+        install -m 755 "${GITHUB_ACTION_PATH}/read-repo" "${HOME}/.local/bin/read-repo"
+        install -m 755 "${GITHUB_ACTION_PATH}/repo-gh" "${HOME}/.local/bin/repo-gh"
         {
           echo "CLAUDE_AGENT_ISSUE_TOKEN_DIR=${RUNNER_TEMP}/claude-agent/issue-tokens"
           echo "CLAUDE_AGENT_ISSUE_TARGETS=${ISSUE_TARGETS}"
@@ -123,7 +125,7 @@ runs:
           echo "- Repository: ${GITHUB_REPOSITORY}, default branch ${DEFAULT_BRANCH}, branch prefix ${BRANCH_PREFIX}"
           echo "- Cluster: ${CLAUDE_AGENT_CLUSTER:-unknown}"
           echo "- Configuration repository: ${CLAUDE_AGENT_CONFIG_REPO:-unknown}"
-          echo "- Repositories you can raise issues on: ${ISSUE_TARGETS:-none}"
+          echo "- Repositories you can read and raise issues on: ${ISSUE_TARGETS:-none}"
           echo "- Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
         } > "${HOME}/.claude/CLAUDE.md"
 
@@ -219,7 +221,7 @@ runs:
         allowed+=",Bash(gh issue create:*)"
         allowed+=",Bash(gh pr create:*),Bash(gh pr view:*),Bash(gh pr list:*),Bash(gh pr diff:*),Bash(gh pr comment:*)"
         allowed+=",Bash(gh pr checks:*),Bash(gh run list:*),Bash(gh run view:*),Bash(gh search:*),Bash(raise-issue:*)"
-        allowed+=",Bash(pr-review-comments:*)"
+        allowed+=",Bash(pr-review-comments:*),Bash(read-repo:*),Bash(repo-gh:*)"
         allowed+=",Bash(kubectl get:*),Bash(kubectl describe:*),Bash(kubectl logs:*),Bash(kubectl events:*)"
         allowed+=",Bash(kubectl top:*),Bash(kubectl api-resources:*),Bash(kubectl api-versions:*),Bash(kubectl explain:*)"
         allowed+=",Bash(kubectl auth can-i:*),Bash(kubectl version:*),Bash(flux get:*),Bash(flux tree:*)"
