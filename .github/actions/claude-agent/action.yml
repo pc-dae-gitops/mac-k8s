@@ -6,6 +6,13 @@ description: >-
   Used by the reusable workflow .github/workflows/claude-agent.yaml.
 
 inputs:
+  mode:
+    description: >-
+      agent, the default, handles issue and pull request events. review reviews the pull request the pull_request event
+      is for, read-only, with a comment ending in a verdict. respond makes the agent address that review on the pull
+      request's branch. review and respond are run by the reusable workflow .github/workflows/claude-pr-review.yaml
+    required: false
+    default: agent
   app-id:
     description: The Claude agent GitHub App's ID
     required: true
@@ -52,6 +59,9 @@ outputs:
   branch-name:
     description: The branch the agent created, if any
     value: ${{ steps.claude.outputs.branch_name }}
+  review-verdict:
+    description: In review mode, changes when the review asks for changes, ok when it doesn't, none when there is no review
+    value: ${{ steps.verdict.outputs.verdict }}
 
 runs:
   using: composite
@@ -145,6 +155,7 @@ runs:
         BRANCH_PREFIX: ${{ inputs.branch-prefix }}
         MODEL: ${{ inputs.model }}
         MAX_TURNS: ${{ inputs.max-turns }}
+        MODE: ${{ inputs.mode }}
         EXTRA_TOOLS: ${{ inputs.extra-allowed-tools }}
         ISSUE_NUMBER: ${{ github.event.issue.number }}
         ISSUE_TITLE: ${{ github.event.issue.title }}
@@ -159,6 +170,10 @@ runs:
         PR_NUMBER: ${{ github.event.pull_request.number }}
         PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         PR_HEAD: ${{ github.event.pull_request.head.ref }}
+        PR_SHA: ${{ github.event.pull_request.head.sha }}
+        REVIEW_MARKER: "<!-- claude-pr-review -->"
+        REVIEW_MARKER_CHANGES: "Verdict: changes requested"
+        REVIEW_MARKER_OK: "Verdict: ok"
         REVIEW_ID: ${{ github.event.review.id }}
         REVIEW_STATE: ${{ github.event.review.state }}
         REVIEW_BODY: ${{ github.event.review.body }}
@@ -166,7 +181,31 @@ runs:
         # A new issue that doesn't mention the trigger phrase or have the label, the action's tag mode handles the rest,
         # comments, reviews, labels and assignments, and starts with a tracking comment
         prompt=""
-        if [[ "${GITHUB_EVENT_NAME}" == "issues" && "$(jq -r .action "${GITHUB_EVENT_PATH}")" == "opened" &&
+        if [[ "${MODE}" == "review" ]]; then
+          # A second opinion on a pull request, by a different model than the agent's, see the reusable workflow.
+          # The marker lets the workflow count the rounds and find the verdict
+          prompt="You are a code reviewer, not the author. Review pull request #${PR_NUMBER} in ${GITHUB_REPOSITORY}, head
+        commit ${PR_SHA}. Read the description and conversation with gh pr view ${PR_NUMBER} --comments, the earlier reviews
+        and inline comments with pr-review-comments ${PR_NUMBER}, and the change with gh pr diff ${PR_NUMBER}. Read the
+        surrounding code and the repository's README and CLAUDE.md, and gh pr checks ${PR_NUMBER} for failing checks.
+        Look for bugs, security problems, secrets or tokens that could leak, workflow changes that weaken permissions or
+        send data to hosts the task doesn't need, missing or failing tests, and departures from the repository's conventions.
+        Check the pull request does what its description and linked issue say. If an earlier review of yours raised a
+        point, check whether this commit fixed it, and don't repeat what is fixed.
+        Do not change any file in the repository, do not commit or push. Write your review to a file outside the repository
+        with the Write tool, then post it with gh pr comment ${PR_NUMBER} --body-file <file>. The first line of the comment must be
+        exactly ${REVIEW_MARKER}. Then give the findings, most serious first, each with its file and line and a concrete
+        fix, or say there are none. Keep it short, nits last. The last line must be exactly one of
+        ${REVIEW_MARKER_CHANGES} or ${REVIEW_MARKER_OK}, changes if anything needs fixing before a human approves, ok if not."
+        elif [[ "${MODE}" == "respond" ]]; then
+          prompt="Your pull request #${PR_NUMBER} in ${GITHUB_REPOSITORY} has been reviewed by another reviewer, a different
+        model, whose latest comment starts with ${REVIEW_MARKER}. Read it with gh pr view ${PR_NUMBER} --comments, and the
+        inline comments with pr-review-comments ${PR_NUMBER}. Follow the policy in your user instructions. Re-assess the
+        pull request against it: for each finding, check it is right, then fix it on the pull request's branch,
+        ${PR_HEAD}: check it out, build and test, commit and push to it. Then reply with gh pr comment ${PR_NUMBER}
+        --body-file, saying what you changed for each finding by file and line. If you disagree with a finding, or it is
+        unclear, say why in the reply rather than changing the code. A human still reviews and approves the pull request."
+        elif [[ "${GITHUB_EVENT_NAME}" == "issues" && "$(jq -r .action "${GITHUB_EVENT_PATH}")" == "opened" &&
               ( "${AUTO_RESPOND}" == "true" || "${SENDER}" == "${AGENT_BOT}" ) &&
               "${ISSUE_TITLE}${ISSUE_BODY}" != *"${TRIGGER}"* &&
               ",${ISSUE_LABELS}," != *",${LABEL},"* ]]; then
@@ -237,6 +276,16 @@ runs:
         allowed+=",Bash(mv:*),Bash(rm:*),Bash(ln:*),Bash(touch:*),Bash(which:*),Bash(sed:*),Bash(awk:*),Bash(xargs:*)"
         allowed+=",Bash(cd:*),Bash(echo:*),Bash(pwd:*),Bash(uniq:*),Bash(cut:*),Bash(tr:*),Bash(sha256sum:*)"
         [[ -n "${EXTRA_TOOLS}" ]] && allowed+=",${EXTRA_TOOLS}"
+        if [[ "${MODE}" == "review" ]]; then
+          # The reviewer reads and comments, it can't change the repository. Write is for the comment's file, the
+          # prompt keeps it out of the repository
+          allowed="Read,Glob,Grep,LS,Write,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git blame:*)"
+          allowed+=",Bash(git status:*),Bash(git ls-files:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*)"
+          allowed+=",Bash(gh pr comment:*),Bash(gh issue view:*),Bash(gh run view:*),Bash(gh run list:*)"
+          allowed+=",Bash(pr-review-comments:*),Bash(ls:*),Bash(cat:*),Bash(grep:*),Bash(find:*),Bash(head:*)"
+          allowed+=",Bash(tail:*),Bash(wc:*),Bash(sort:*),Bash(diff:*),Bash(yq:*),Bash(jq:*),Bash(helm template:*)"
+          allowed+=",Bash(helm lint:*),Bash(pwd:*)"
+        fi
         disallowed="Bash(gh pr merge:*),Bash(gh pr review:*),Bash(gh pr close:*),Bash(gh pr ready:*),Bash(gh api:*)"
         disallowed+=",Bash(gh auth:*),Bash(gh secret:*),Bash(gh variable:*),Bash(gh workflow:*),Bash(gh repo:*)"
         disallowed+=",Bash(gh release:*),Bash(kubectl apply:*),Bash(kubectl create:*),Bash(kubectl delete:*)"
@@ -244,6 +293,7 @@ runs:
         disallowed+=",Bash(kubectl rollout:*),Bash(flux reconcile:*),Bash(flux suspend:*),Bash(flux resume:*)"
         disallowed+=",Bash(helm install:*),Bash(helm upgrade:*),Bash(helm uninstall:*),Bash(helm rollback:*)"
         disallowed+=",Bash(env:*),Bash(printenv:*),Bash(sudo:*),Bash(su:*)"
+        [[ "${MODE}" == "review" ]] && disallowed+=",Edit,MultiEdit,NotebookEdit"
         {
           echo "claude-args<<CLAUDE_AGENT_EOF"
           echo "--max-turns ${MAX_TURNS}"
@@ -295,3 +345,27 @@ runs:
           echo "::warning::Claude Code denied $(grep -vc '^  reason: ' <<< "${denials}") tool calls, see the log"
           echo "${denials}"
         fi
+
+    # In review mode, the verdict on the last line of the newest review comment on this pull request, for the workflow
+    # to decide whether to start the agent
+    - name: Get the review's verdict
+      id: verdict
+      if: always() && inputs.mode == 'review'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        BOT: ${{ steps.bot.outputs.login }}
+      run: |
+        verdict=none
+        filter='[.comments[] | select((.author.login | sub("\\[bot\\]$"; "")) == ($bot | sub("\\[bot\\]$"; "")) and (.body | startswith("<!-- claude-pr-review -->")))] | last | .body // ""'
+        body="$(gh pr view "${PR_NUMBER}" --repo "${GITHUB_REPOSITORY}" --json comments | jq -r --arg bot "${BOT}" "${filter}")"
+        if [[ -n "${body}" ]]; then
+          last="$(tail -n 1 <<< "${body}")"
+          case "${last}" in
+            "Verdict: changes requested"*) verdict=changes ;;
+            "Verdict: ok"*) verdict=ok ;;
+          esac
+        fi
+        echo "verdict: ${verdict}"
+        echo "verdict=${verdict}" >> "${GITHUB_OUTPUT}"

@@ -1,0 +1,17 @@
+# Reviews the Claude agent's pull requests, and pull requests labelled claude, on every commit, with a different model
+# from the agent's. See the Claude agent section of pc-dae-gitops/mac-k8s's README.
+name: Claude review
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    uses: pc-dae-gitops/mac-k8s/.github/workflows/claude-pr-review.yaml@main
+    secrets:
+      CLAUDE_AGENT_APP_ID: ${{ secrets.CLAUDE_AGENT_APP_ID }}
+      CLAUDE_AGENT_APP_PRIVATE_KEY: ${{ secrets.CLAUDE_AGENT_APP_PRIVATE_KEY }}
