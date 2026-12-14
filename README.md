@@ -159,6 +159,18 @@ How it works:
   starts the `merge` job, not Claude, which squash-merges the approved commit. The agent can't merge, approve or push
   to the default branch: its tools deny it, and the default branch's ruleset requires a pull request approved by
   someone other than the last pusher.
+- A second model reviews every commit to the agent's pull requests, and to any same-repository pull request labelled
+  `claude`, so a human reviews a change that has already had a second opinion. `.github/workflows/claude-review.yaml`,
+  in each repository, calls `claude-pr-review.yaml`, whose `review` job runs the composite action in `review` mode with
+  `review-model`, `claude-opus-5-5` by default, not the agent's model. The reviewer is read-only: it comments on the
+  pull request, starting with `<!-- claude-pr-review -->` and ending with `Verdict: ok` or
+  `Verdict: changes requested`, and can't approve, merge or change files. When it asks for changes to one of the agent's
+  own pull requests, the `respond` job runs the agent in `respond` mode, which re-assesses the pull request, fixes the
+  findings, or says why it disagrees, and pushes. That commit starts the next review. The reviewer's comments are by the
+  same App as the agent's, which the `agent` job ignores, hence the direct job. `max-rounds`, 3 by default, limits the
+  reviews of a pull request so the loop ends, and the agent never pushes to other people's branches. A human still
+  approves the pull request. The reviewer uses the runner and OAuth token the agent does, in the same workflow run
+  rather than a separate one.
 - The agent's GitHub App token for its own repository has contents, pull request and issue write. For the other
   repositories, `cross-repo-targets`, it only gets an issue token. When another repository needs a change, the agent
   raises an issue there with `raise-issue`, and that repository's agent makes it. It can also raise issues on its own
@@ -206,7 +218,8 @@ repository's workflow runs on it whichever cluster runs it. Only one cluster may
    `target-cluster` for EKS, with `CLAUDE_CODE_OAUTH_TOKEN` set. It writes the token to the cluster's Vault, at
    `apps/<app>/claude-code-oauth-token`, from which External Secrets creates the runner's `claude-code-oauth-token`
    secret. Run it again when the token changes.
-6. Add `.github/workflows/claude.yaml` to each repository, see the top of `.github/workflows/claude-agent.yaml`.
+6. Add `.github/workflows/claude.yaml` to each repository, see the top of `.github/workflows/claude-agent.yaml`, and
+   `.github/workflows/claude-review.yaml` for the reviews, see the top of `.github/workflows/claude-pr-review.yaml`.
 
 A repository whose agent needs more tools, e.g. to build and test Go code, adds them with the workflow's
 `extra-allowed-tools` input, e.g. `Bash(go test:*),Bash(make:*)`, and the tools to the runner image.
