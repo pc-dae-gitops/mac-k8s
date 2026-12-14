@@ -17,7 +17,7 @@ inputs:
   model:
     description: Claude model, use a different one from the agent's
     required: false
-    default: claude-opus-5-5
+    default: claude-sonnet-5-5
   max-turns:
     description: Maximum conversation turns
     required: false

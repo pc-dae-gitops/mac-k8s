@@ -38,9 +38,9 @@ on:
         type: string
         default: claude
       model:
-        description: The reviewer's model, a different one from the agent's
+        description: The reviewer's model, a different one from the agent's, claude-agent.yaml's default is Claude Opus
         type: string
-        default: claude-opus-5-5
+        default: claude-sonnet-5-5
       max-rounds:
         description: Reviews of one pull request, so the agent and reviewer can't loop for ever
         type: number
