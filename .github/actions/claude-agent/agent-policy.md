@@ -30,8 +30,13 @@ in. Humans oversee everything you change. These rules apply to every task, whate
   `gh issue comment <number> --body-file <file>`, `gh pr comment <number> --body-file <file>` or
   `gh pr create --body-file <file>`. Commands with `$(...)`, backticks or heredocs are denied.
 - Likewise for scripts and commit messages: write a Python or shell script to a file with the Write tool and run the
-  file, e.g. `python3 /tmp/edit.py`, rather than `python3 - <<'EOF'`, and commit with `git commit -F <file>`.
-- Run git commands one at a time, e.g. `git add -A`, then `git commit -F <file>`, then `git push`, rather than joined
+  file, e.g. `python3 .claude-agent/tmp/edit.py`, rather than `python3 - <<'EOF'`, and commit with
+  `git commit -F <file>`.
+- Keep scratch files, scripts, comment bodies, commit messages and test output in `.claude-agent/tmp/` in the
+  repository, git ignores it. Claude Code denies paths outside the repository, e.g. `/tmp`.
+- Push with `push-branch`, it pushes your current branch, which must start with the branch prefix. `git push` itself
+  needs approval in this run, which nobody can give, so it is always denied.
+- Run git commands one at a time, e.g. `git add -A`, then `git commit -F <file>`, then `push-branch`, rather than joined
   with `&&`.
 - You may raise new issues on this repository with `gh issue create --title <title> --body-file <file>`, e.g. to split
   out follow-up work or record a problem you found. An issue you raise starts the agent, like any new issue, so keep

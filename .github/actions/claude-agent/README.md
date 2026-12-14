@@ -14,4 +14,5 @@ of the repository's README.
 | `pr-review-comments` | Lets the agent read a pull request's reviews and inline comments, read-only, it is denied `gh api` |
 | `read-repo` | Lets the agent clone another repository, read-only, into an ignored directory in its workspace |
 | `repo-gh` | Lets the agent read another repository's issues and pull requests |
+| `push-branch` | Pushes the agent's current branch, if it starts with the branch prefix, Claude Code denies `git push` itself |
 | `raise-issue` | Lets the agent raise an issue on another repository, for that repository's agent |

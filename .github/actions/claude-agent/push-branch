@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+
+# Pushes the agent's current branch to origin. Claude Code requires approval for git push in a headless run whatever
+# the allow rules say, so the agent pushes with this instead.
+# usage: push-branch
+# Only a branch whose name starts with the branch prefix, never the default branch, and never a force push. The
+# default branch's ruleset rejects a push to it anyway.
+
+set -euo pipefail
+
+if [[ $# -ne 0 ]]; then
+  echo "usage: push-branch, it pushes the current branch" >&2
+  exit 2
+fi
+prefix="${CLAUDE_AGENT_BRANCH_PREFIX:?CLAUDE_AGENT_BRANCH_PREFIX is not set}"
+default="${CLAUDE_AGENT_DEFAULT_BRANCH:-main}"
+
+branch="$(git symbolic-ref --quiet --short HEAD || true)"
+if [[ -z "${branch}" ]]; then
+  echo "push-branch: not on a branch, create or switch to one whose name starts with ${prefix}" >&2
+  exit 1
+fi
+if [[ "${branch}" == "${default}" || "${branch}" != "${prefix}"* ]]; then
+  echo "push-branch: ${branch} doesn't start with ${prefix}, push only your own branches" >&2
+  exit 1
+fi
+
+git push --set-upstream origin "HEAD:refs/heads/${branch}"

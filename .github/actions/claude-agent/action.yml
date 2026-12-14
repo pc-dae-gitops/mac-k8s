@@ -112,9 +112,12 @@ runs:
         install -m 755 "${GITHUB_ACTION_PATH}/pr-review-comments" "${HOME}/.local/bin/pr-review-comments"
         install -m 755 "${GITHUB_ACTION_PATH}/read-repo" "${HOME}/.local/bin/read-repo"
         install -m 755 "${GITHUB_ACTION_PATH}/repo-gh" "${HOME}/.local/bin/repo-gh"
+        install -m 755 "${GITHUB_ACTION_PATH}/push-branch" "${HOME}/.local/bin/push-branch"
         {
           echo "CLAUDE_AGENT_ISSUE_TOKEN_DIR=${RUNNER_TEMP}/claude-agent/issue-tokens"
           echo "CLAUDE_AGENT_ISSUE_TARGETS=${ISSUE_TARGETS}"
+          echo "CLAUDE_AGENT_BRANCH_PREFIX=${BRANCH_PREFIX}"
+          echo "CLAUDE_AGENT_DEFAULT_BRANCH=${DEFAULT_BRANCH}"
         } >> "${GITHUB_ENV}"
         # User level instructions, Claude Code reads them as well as the repository's CLAUDE.md
         {
@@ -134,6 +137,14 @@ runs:
       with:
         token: ${{ steps.app-token.outputs.token }}
         fetch-depth: 0
+
+    # The agent's scratch directory, in the workspace because Claude Code denies paths outside it, e.g. /tmp, and
+    # ignored by git so it is never committed
+    - name: Make the agent's scratch directory
+      shell: bash
+      run: |
+        mkdir -p .claude-agent/tmp
+        grep -qxF '/.claude-agent/' .git/info/exclude || echo '/.claude-agent/' >> .git/info/exclude
 
     - name: Set up the prompt and Claude Code arguments
       id: args
@@ -224,7 +235,7 @@ runs:
         allowed+=",Bash(gh issue create:*)"
         allowed+=",Bash(gh pr create:*),Bash(gh pr view:*),Bash(gh pr list:*),Bash(gh pr diff:*),Bash(gh pr comment:*)"
         allowed+=",Bash(gh pr checks:*),Bash(gh run list:*),Bash(gh run view:*),Bash(gh search:*),Bash(raise-issue:*)"
-        allowed+=",Bash(pr-review-comments:*),Bash(read-repo:*),Bash(repo-gh:*)"
+        allowed+=",Bash(pr-review-comments:*),Bash(read-repo:*),Bash(repo-gh:*),Bash(push-branch:*)"
         allowed+=",Bash(kubectl get:*),Bash(kubectl describe:*),Bash(kubectl logs:*),Bash(kubectl events:*)"
         allowed+=",Bash(kubectl top:*),Bash(kubectl api-resources:*),Bash(kubectl api-versions:*),Bash(kubectl explain:*)"
         allowed+=",Bash(kubectl auth can-i:*),Bash(kubectl version:*),Bash(flux get:*),Bash(flux tree:*)"
