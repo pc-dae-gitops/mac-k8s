@@ -155,7 +155,9 @@ How it works:
   someone other than the last pusher.
 - The agent's GitHub App token for its own repository has contents, pull request and issue write. For the other
   repositories, `cross-repo-targets`, it only gets an issue token. When another repository needs a change, the agent
-  raises an issue there with `raise-issue`, and that repository's agent makes it.
+  raises an issue there with `raise-issue`, and that repository's agent makes it. It can also raise issues on its own
+  repository with `gh issue create`, which start the agent like any new issue, the gate is a human approving the pull
+  request that results.
 - The runner's `claude-runner-sa` can get, list and watch everything in the cluster except Secrets and `pods/exec`, see
   `clusterReader` in the chart's values. It isn't in the namespace's Vault role, so the agent can't read Vault, unlike
   `arc-runner-sa`.

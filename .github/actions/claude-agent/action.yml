@@ -172,6 +172,7 @@ runs:
         # ServiceAccount's RBAC and the branch ruleset are what stop changes
         allowed="Edit,MultiEdit,Write,Read,Glob,Grep,LS,WebFetch,TodoWrite"
         allowed+=",Bash(git:*),Bash(gh issue view:*),Bash(gh issue list:*),Bash(gh issue comment:*)"
+        allowed+=",Bash(gh issue create:*)"
         allowed+=",Bash(gh pr create:*),Bash(gh pr view:*),Bash(gh pr list:*),Bash(gh pr diff:*),Bash(gh pr comment:*)"
         allowed+=",Bash(gh pr checks:*),Bash(gh run list:*),Bash(gh run view:*),Bash(gh search:*),Bash(raise-issue:*)"
         allowed+=",Bash(kubectl get:*),Bash(kubectl describe:*),Bash(kubectl logs:*),Bash(kubectl events:*)"
