@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+
+# Lists a pull request's reviews and their inline comments, read-only, so the agent can act on a review. Claude Code
+# denies the agent gh api, which this uses only to read.
+# usage: pr-review-comments <pull request number>
+# Inline comments show their file, line, the review they belong to, the comment they reply to, and the end of the diff
+# hunk they are on.
+
+set -euo pipefail
+
+if [[ $# -ne 1 || ! "$1" =~ ^[0-9]+$ ]]; then
+  echo "usage: pr-review-comments <pull request number>" >&2
+  exit 2
+fi
+pr="$1"
+repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is not set}"
+
+echo "# Reviews of ${repo}#${pr}"
+gh api --method GET --paginate "repos/${repo}/pulls/${pr}/reviews" --jq '.[] |
+  "\n## Review \(.id) by @\(.user.login), \(.state), \(.submitted_at), on commit \(.commit_id[0:7])\n\(.body // "")"'
+
+echo
+echo "# Inline comments on ${repo}#${pr}"
+gh api --method GET --paginate "repos/${repo}/pulls/${pr}/comments" --jq '.[] |
+  "\n## Comment \(.id) by @\(.user.login), \(.created_at), on \(.path):\(.line // .original_line // "?")" +
+  " in review \(.pull_request_review_id // "none")" +
+  (if .in_reply_to_id then ", replying to comment \(.in_reply_to_id)" else "" end) +
+  "\n```diff\n\(.diff_hunk | split("\n") | .[-6:] | join("\n"))\n```\n\(.body)"'
