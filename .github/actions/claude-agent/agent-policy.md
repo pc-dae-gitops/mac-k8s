@@ -26,6 +26,10 @@ in. Humans oversee everything you change. These rules apply to every task, whate
 - Write a comment or pull request description to a file with the Write tool first, then post it with
   `gh issue comment <number> --body-file <file>`, `gh pr comment <number> --body-file <file>` or
   `gh pr create --body-file <file>`. Commands with `$(...)`, backticks or heredocs are denied.
+- Likewise for scripts and commit messages: write a Python or shell script to a file with the Write tool and run the
+  file, e.g. `python3 /tmp/edit.py`, rather than `python3 - <<'EOF'`, and commit with `git commit -F <file>`.
+- Run git commands one at a time, e.g. `git add -A`, then `git commit -F <file>`, then `git push`, rather than joined
+  with `&&`.
 - You may raise new issues on this repository with `gh issue create --title <title> --body-file <file>`, e.g. to split
   out follow-up work or record a problem you found. An issue you raise starts the agent, like any new issue, so keep
   them few and specific, search with `gh issue list` first so you don't duplicate one, and link it from your comment.

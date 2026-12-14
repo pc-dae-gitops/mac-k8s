@@ -212,6 +212,9 @@ runs:
         # file and denies edits in a headless run unless a rule names it. Other sensitive files, .env and credentials
         # files, stay as they are
         allowed+=",Edit(.envrc),Edit(**/.envrc),Write(.envrc),Write(**/.envrc),MultiEdit(.envrc),MultiEdit(**/.envrc)"
+        # git commit, add and push need their own rules, Bash(git:*) doesn't cover them in a headless run in agent mode,
+        # tag mode adds them itself
+        allowed+=",Bash(git add:*),Bash(git commit:*),Bash(git push:*)"
         allowed+=",Bash(git:*),Bash(gh issue view:*),Bash(gh issue list:*),Bash(gh issue comment:*)"
         allowed+=",Bash(gh issue create:*)"
         allowed+=",Bash(gh pr create:*),Bash(gh pr view:*),Bash(gh pr list:*),Bash(gh pr diff:*),Bash(gh pr comment:*)"
