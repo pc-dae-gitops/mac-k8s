@@ -181,6 +181,10 @@ runs:
         # Read-only cluster commands, issues and pull requests, git on the agent's branches. Defence in depth, the
         # ServiceAccount's RBAC and the branch ruleset are what stop changes
         allowed="Edit,MultiEdit,Write,Read,Glob,Grep,LS,WebFetch,TodoWrite"
+        # .envrc holds configuration, not credentials, so allow it explicitly: Claude Code treats it as a sensitive
+        # file and denies edits in a headless run unless a rule names it. Other sensitive files, .env and credentials
+        # files, stay as they are
+        allowed+=",Edit(.envrc),Edit(**/.envrc),Write(.envrc),Write(**/.envrc),MultiEdit(.envrc),MultiEdit(**/.envrc)"
         allowed+=",Bash(git:*),Bash(gh issue view:*),Bash(gh issue list:*),Bash(gh issue comment:*)"
         allowed+=",Bash(gh issue create:*)"
         allowed+=",Bash(gh pr create:*),Bash(gh pr view:*),Bash(gh pr list:*),Bash(gh pr diff:*),Bash(gh pr comment:*)"
