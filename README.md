@@ -143,8 +143,11 @@ runner in the cluster, so it can diagnose the cluster's problems.
 
 How it works:
 
-- A new issue from someone who can write to the repository, or one raised by another repository's agent, starts the
-  agent. So does a comment or review mentioning `@claude`, or the `claude` label on an issue. The `authorise` job, on a
+- An issue labelled `claude`, or mentioning `@claude`, from someone who can write to the repository starts the agent,
+  as does one raised by another repository's agent. Other issues are ignored until the label is added or a comment
+  mentions `@claude`. While an issue has the `claude` label, every comment on it is processed without `@claude`. Once
+  the label is removed, only comments mentioning `@claude` are. A comment or review mentioning `@claude` always starts
+  the agent. The `authorise` job, on a
   GitHub-hosted runner, asks the API for the person's permission, the events' `author_association` says `CONTRIBUTOR`
   for organisation members whose membership is private. Anyone else's issues and comments are ignored, the
   repositories are public and the agent can read the cluster.

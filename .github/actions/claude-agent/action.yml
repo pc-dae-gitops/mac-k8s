@@ -29,9 +29,9 @@ inputs:
     required: false
     default: claude/
   auto-respond:
-    description: Respond to every new issue, not only those mentioning the trigger phrase
+    description: Respond to every new issue, not only those mentioning the trigger phrase or labelled
     required: false
-    default: "true"
+    default: "false"
   model:
     description: Claude model, the Claude Code default when empty
     required: false
@@ -147,12 +147,16 @@ runs:
         ISSUE_TITLE: ${{ github.event.issue.title }}
         ISSUE_BODY: ${{ github.event.issue.body }}
         ISSUE_LABELS: ${{ join(github.event.issue.labels.*.name, ',') }}
+        COMMENT_BODY: ${{ github.event.comment.body }}
+        SENDER: ${{ github.event.sender.login }}
+        AGENT_BOT: ${{ steps.bot.outputs.login }}
       run: |
         # A new issue that doesn't mention the trigger phrase or have the label, the action's tag mode handles the rest,
         # comments, reviews, labels and assignments, and starts with a tracking comment
         prompt=""
         if [[ "${GITHUB_EVENT_NAME}" == "issues" && "$(jq -r .action "${GITHUB_EVENT_PATH}")" == "opened" &&
-              "${AUTO_RESPOND}" == "true" && "${ISSUE_TITLE}${ISSUE_BODY}" != *"${TRIGGER}"* &&
+              ( "${AUTO_RESPOND}" == "true" || "${SENDER}" == "${AGENT_BOT}" ) &&
+              "${ISSUE_TITLE}${ISSUE_BODY}" != *"${TRIGGER}"* &&
               ",${ISSUE_LABELS}," != *",${LABEL},"* ]]; then
           prompt="A new issue, #${ISSUE_NUMBER}, has been opened in ${GITHUB_REPOSITORY}. Read it, and its comments, with
         gh issue view ${ISSUE_NUMBER} --comments. Follow the policy in your user instructions.
@@ -161,6 +165,12 @@ runs:
         push it, open a pull request with gh pr create that says Closes #${ISSUE_NUMBER}, then comment on the issue with its link.
         If it needs a change to another repository, raise an issue there with raise-issue and comment with its link.
         If it is unclear, comment with the questions you need answered, a human replies mentioning ${TRIGGER}."
+        elif [[ "${GITHUB_EVENT_NAME}" == "issue_comment" && "${COMMENT_BODY}" != *"${TRIGGER}"* &&
+                ",${ISSUE_LABELS}," == *",${LABEL},"* ]]; then
+          # A comment on an issue with the label, no trigger phrase needed while the label is on it
+          prompt="A new comment has been added to issue #${ISSUE_NUMBER} in ${GITHUB_REPOSITORY}, which has the ${LABEL} label. Read the
+        issue and its comments with gh issue view ${ISSUE_NUMBER} --comments, and act on the latest comment from a human.
+        Follow the policy in your user instructions, and reply with a comment on the issue, or a pull request if it asks for a change."
         fi
         {
           echo "prompt<<CLAUDE_AGENT_EOF"
