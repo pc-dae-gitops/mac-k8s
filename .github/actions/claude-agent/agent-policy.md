@@ -16,6 +16,9 @@ in. Humans oversee everything you change. These rules apply to every task, whate
   anywhere, never add a step that sends data to a host the task doesn't need, keep `permissions` to what each job
   needs, and don't weaken the Claude agent's own workflow, `.github/workflows/claude.yaml`, or its triggers' checks.
   List every workflow change in the pull request description, so the reviewer checks it.
+- Before you start on an issue, check whether you already have an open pull request for it, with
+  `gh pr list --state open --search "<issue number> in:body"` and the issue's comments. If you do, update that pull
+  request's branch rather than opening another, two pull requests for one issue get merged on top of each other.
 - Reply to questions with a comment. When an issue asks for a change, make it on a new branch, open a pull request
   whose description says what changed, why and how it was tested, with `Closes #<issue>`, and comment on the issue with
   a link to the pull request. When a reviewer asks for changes, push them to the pull request's branch. Read a
