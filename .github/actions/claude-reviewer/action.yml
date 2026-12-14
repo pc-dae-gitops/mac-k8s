@@ -1,0 +1,99 @@
+name: Claude reviewer
+description: >-
+  Runs Claude Code as a pull request reviewer, on a Claude agent ARC runner, see the Claude reviewer section of
+  pc-dae-gitops/mac-k8s's README. Reads the pull request and posts one review with submit-review, it can't change the
+  repository or approve. Used by the reusable workflow .github/workflows/claude-reviewer.yaml.
+
+inputs:
+  app-id:
+    description: The Claude agent GitHub App's ID
+    required: true
+  app-private-key:
+    description: The Claude agent GitHub App's private key
+    required: true
+  pr-number:
+    description: The pull request to review
+    required: true
+  model:
+    description: Claude model, use a different one from the agent's
+    required: false
+    default: claude-opus-5-5
+  max-turns:
+    description: Maximum conversation turns
+    required: false
+    default: "40"
+
+outputs:
+  conclusion:
+    description: success or failure
+    value: ${{ steps.claude.outputs.conclusion }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check the Claude Code OAuth token
+      id: oauth
+      shell: bash
+      run: |
+        if [[ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]]; then
+          echo "::error::CLAUDE_CODE_OAUTH_TOKEN isn't set, is this a Claude agent runner?"
+          exit 1
+        fi
+        echo "::add-mask::${CLAUDE_CODE_OAUTH_TOKEN}"
+        echo "token=${CLAUDE_CODE_OAUTH_TOKEN}" >> "${GITHUB_OUTPUT}"
+
+    # The App's token, so the review is the bot's and its event starts the agent, GITHUB_TOKEN's reviews don't
+    - name: Get the agent's token for this repository
+      id: app-token
+      uses: actions/create-github-app-token@v2
+      with:
+        app-id: ${{ inputs.app-id }}
+        private-key: ${{ inputs.app-private-key }}
+        repositories: ${{ github.event.repository.name }}
+
+    - name: Get the agent's identity
+      id: bot
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+      run: |
+        echo "login=${APP_SLUG}[bot]" >> "${GITHUB_OUTPUT}"
+        echo "id=$(gh api "users/${APP_SLUG}%5Bbot%5D" --jq .id)" >> "${GITHUB_OUTPUT}"
+
+    - name: Install the reviewer's policy and tools
+      shell: bash
+      run: |
+        mkdir -p "${HOME}/.local/bin" "${HOME}/.claude"
+        install -m 755 "${GITHUB_ACTION_PATH}/submit-review" "${HOME}/.local/bin/submit-review"
+        install -m 755 "${GITHUB_ACTION_PATH}/../claude-agent/pr-review-comments" "${HOME}/.local/bin/pr-review-comments"
+        cp "${GITHUB_ACTION_PATH}/reviewer-policy.md" "${HOME}/.claude/CLAUDE.md"
+
+    - name: Check out the pull request
+      uses: actions/checkout@v4
+      with:
+        ref: ${{ github.event.pull_request.head.sha }}
+        token: ${{ steps.app-token.outputs.token }}
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Run Claude
+      id: claude
+      uses: anthropics/claude-code-action@v1
+      env:
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
+      with:
+        claude_code_oauth_token: ${{ steps.oauth.outputs.token }}
+        github_token: ${{ steps.app-token.outputs.token }}
+        bot_name: ${{ steps.bot.outputs.login }}
+        bot_id: ${{ steps.bot.outputs.id }}
+        allowed_bots: ${{ steps.bot.outputs.login }}
+        prompt: |
+          Review pull request #${{ inputs.pr-number }} in ${{ github.repository }}, following the policy in your user
+          instructions, and post your review with submit-review.
+        # Read-only: the repository's files, the pull request, and the review file. No cluster, no edits, no gh api
+        claude_args: >-
+          --max-turns ${{ inputs.max-turns }}
+          --model ${{ inputs.model }}
+          --allowedTools "Read,Glob,Grep,LS,TodoWrite,Write(/tmp/review.json),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(gh issue view:*),Bash(pr-review-comments:*),Bash(submit-review:*),Bash(git log:*),Bash(git show:*),Bash(git diff:*),Bash(git status:*),Bash(jq:*),Bash(yq:*),Bash(cat:*),Bash(ls:*),Bash(grep:*),Bash(head:*),Bash(tail:*),Bash(wc:*),Bash(helm lint:*),Bash(helm template:*)"
+          --disallowedTools "Bash(gh api:*),Bash(gh pr review:*),Bash(gh pr merge:*),Bash(gh pr comment:*),Bash(env:*),Bash(printenv:*)"

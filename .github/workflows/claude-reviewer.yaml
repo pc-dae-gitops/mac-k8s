@@ -1,0 +1,130 @@
+# Reusable workflow running the Claude reviewer on a repository's pull requests, see the Claude reviewer section of the
+# README. Call it from the repository's workflow:
+#
+#   name: Claude reviewer
+#   on:
+#     pull_request:
+#       types: [opened, reopened, synchronize, labeled]
+#   permissions:
+#     contents: read
+#     pull-requests: read
+#   jobs:
+#     review:
+#       uses: pc-dae-gitops/mac-k8s/.github/workflows/claude-reviewer.yaml@main
+#       secrets:
+#         CLAUDE_AGENT_APP_ID: ${{ secrets.CLAUDE_AGENT_APP_ID }}
+#         CLAUDE_AGENT_APP_PRIVATE_KEY: ${{ secrets.CLAUDE_AGENT_APP_PRIVATE_KEY }}
+#
+# Every commit to a pull request labelled claude, or opened by the agent, is reviewed by a different model from the
+# agent's. The review is posted as the agent's GitHub App, so on the agent's own pull requests it starts the agent,
+# claude-agent.yaml, to reassess and push fixes, which are reviewed in turn, up to max-rounds reviews. It never
+# approves, so a human still approves, and only reviews pull requests from branches of the repository itself, a
+# fork's can't use the secrets or the runners.
+name: Claude reviewer
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: The runner scale set, claude-<owner>-<repository> when empty
+        type: string
+        default: ""
+      app-slug:
+        description: The Claude agent GitHub App's slug
+        type: string
+        default: pc-dae-claude-agent
+      label-trigger:
+        description: The label that has a pull request reviewed, as well as the agent's own pull requests
+        type: string
+        default: claude
+      model:
+        description: The reviewer's model, a different one from the agent's
+        type: string
+        default: claude-opus-5-5
+      max-rounds:
+        description: Reviews of one pull request, so the agent and reviewer can't loop for ever
+        type: number
+        default: 4
+      max-turns:
+        type: number
+        default: 40
+      timeout-minutes:
+        type: number
+        default: 30
+    secrets:
+      CLAUDE_AGENT_APP_ID:
+        required: true
+      CLAUDE_AGENT_APP_PRIVATE_KEY:
+        required: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  # On a GitHub-hosted runner, so other people's pull requests never start the cluster's runners: only the repository's
+  # own branches, from someone who can write to it or the agent, labelled or by the agent, not over the round limit
+  authorise:
+    if: >-
+      github.event_name == 'pull_request' &&
+      (github.event.action != 'labeled' || github.event.label.name == inputs.label-trigger) &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (contains(github.event.pull_request.labels.*.name, inputs.label-trigger) ||
+        github.event.pull_request.user.login == format('{0}[bot]', inputs.app-slug))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      allowed: ${{ steps.check.outputs.allowed }}
+    steps:
+      - name: Check the triggering user can write to the repository and the round limit
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.triggering_actor }}
+          AGENT_BOT: ${{ format('{0}[bot]', inputs.app-slug) }}
+          PR: ${{ github.event.pull_request.number }}
+          MAX_ROUNDS: ${{ inputs.max-rounds }}
+        run: |
+          allowed=false
+          if [[ "${ACTOR}" == "${AGENT_BOT}" ]]; then
+            ok=true
+          elif permission="$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${ACTOR}/permission" --jq .permission)"; then
+            case "${permission}" in
+              admin|maintain|write) ok=true ;;
+              *) ok=false ;;
+            esac
+          else
+            echo "::warning::Could not get ${ACTOR}'s permission on ${GITHUB_REPOSITORY}"
+            ok=false
+          fi
+          if [[ "${ok}" == "true" ]]; then
+            # The reviews and clean-review comments the reviewer has posted, they carry its marker
+            rounds="$({
+              gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR}/reviews" --jq '.[].body // ""'
+              gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" --jq '.[].body // ""'
+            } | grep -c '<!-- claude-reviewer -->' || true)"
+            echo "${ACTOR}: allowed, ${rounds} of ${MAX_ROUNDS} reviews so far"
+            [[ "${rounds}" -lt "${MAX_ROUNDS}" ]] && allowed=true
+          else
+            echo "${ACTOR}: not allowed"
+          fi
+          echo "allowed=${allowed}" >> "${GITHUB_OUTPUT}"
+
+  review:
+    needs: authorise
+    if: needs.authorise.outputs.allowed == 'true'
+    runs-on: ${{ inputs.runner != '' && inputs.runner || format('claude-{0}-{1}', github.repository_owner, github.event.repository.name) }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    # A newer commit supersedes a review in progress
+    concurrency:
+      group: claude-reviewer-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - name: Run the Claude reviewer
+        uses: pc-dae-gitops/mac-k8s/.github/actions/claude-reviewer@main
+        with:
+          app-id: ${{ secrets.CLAUDE_AGENT_APP_ID }}
+          app-private-key: ${{ secrets.CLAUDE_AGENT_APP_PRIVATE_KEY }}
+          pr-number: ${{ github.event.pull_request.number }}
+          model: ${{ inputs.model }}
+          max-turns: ${{ inputs.max-turns }}

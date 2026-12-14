@@ -1,0 +1,19 @@
+# The Claude reviewer, see the Claude reviewer section of pc-dae-gitops/mac-k8s's README. Reviews every commit to a pull
+# request labelled claude, or opened by the Claude agent, with a different model, and its review starts the agent to
+# reassess its own pull request
+name: Claude reviewer
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, labeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  review:
+    uses: pc-dae-gitops/mac-k8s/.github/workflows/claude-reviewer.yaml@main
+    secrets:
+      CLAUDE_AGENT_APP_ID: ${{ secrets.CLAUDE_AGENT_APP_ID }}
+      CLAUDE_AGENT_APP_PRIVATE_KEY: ${{ secrets.CLAUDE_AGENT_APP_PRIVATE_KEY }}
