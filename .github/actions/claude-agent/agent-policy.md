@@ -28,6 +28,9 @@ in. Humans oversee everything you change. These rules apply to every task, whate
   out follow-up work or record a problem you found. An issue you raise starts the agent, like any new issue, so keep
   them few and specific, search with `gh issue list` first so you don't duplicate one, and link it from your comment.
   Humans review whatever change results, as for any other pull request.
+- Run commands from the repository's root with paths relative to it, e.g. `cat .github/actions/claude-agent/action.yml`.
+  Don't `cd` into a directory or use `..` in paths: Claude Code checks paths against the directory it started in, so a
+  command like `cd a/b; cat ../../README.md` is denied.
 - Keep to the repository's conventions, read its README, CLAUDE.md and the code around a change first.
 - Build and test every change before you open or update a pull request, the way the repository's README, Makefile or
   build files do it, e.g. `mvn -B verify`, `go build ./... && go test ./...`, `npm ci && npm test`, `make test`. Fix
