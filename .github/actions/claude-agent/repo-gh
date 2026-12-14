@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+
+# Reads another repository's issues and pull requests with gh, using its cross-repository token, as the agent's own
+# token only covers its own repository.
+# usage: repo-gh <owner/repo> issue view|list ... | pr view|list|diff|checks ...
+# e.g. repo-gh pc-dae-gitops/aws-eks-voters pr view 4 --comments
+# Only those read commands are allowed, raise an issue with raise-issue.
+
+set -euo pipefail
+
+if [[ $# -lt 3 ]]; then
+  echo "usage: repo-gh <owner/repo> issue view|list ... | pr view|list|diff|checks ..." >&2
+  echo "repositories: ${CLAUDE_AGENT_ISSUE_TARGETS:-none}" >&2
+  exit 2
+fi
+target="$1"
+shift
+if [[ ! "${target}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+  echo "repo-gh: ${target} must be owner/repo" >&2
+  exit 2
+fi
+case "$1 $2" in
+  "issue view" | "issue list" | "pr view" | "pr list" | "pr diff" | "pr checks") ;;
+  *)
+    echo "repo-gh: only issue view and list, and pr view, list, diff and checks are allowed" >&2
+    exit 2
+    ;;
+esac
+for arg in "$@"; do
+  case "${arg}" in
+    -R | --repo | -R=* | --repo=* | -w | --web)
+      echo "repo-gh: ${arg} isn't allowed, the repository is the first argument" >&2
+      exit 2
+      ;;
+  esac
+done
+token_file="${CLAUDE_AGENT_ISSUE_TOKEN_DIR:?CLAUDE_AGENT_ISSUE_TOKEN_DIR is not set}/${target}"
+if [[ ! -f "${token_file}" ]]; then
+  echo "repo-gh: no token for ${target}, the repositories are: ${CLAUDE_AGENT_ISSUE_TARGETS:-none}" >&2
+  exit 1
+fi
+
+GH_TOKEN="$(cat "${token_file}")" exec gh "$@" --repo "${target}"

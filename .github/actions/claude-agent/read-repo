@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+
+# Clones another repository, read-only, so the agent can read and search it with its usual tools, e.g. to check a
+# configuration before raising an issue there.
+# usage: read-repo <owner/repo> [ref]
+# Clones, or updates, the default branch or ref into .claude-agent/repos/<owner>/<repo> in the agent's workspace, which
+# git ignores, and prints that path. Uses the repository's cross-repository token, minted by mint-issue-tokens.sh,
+# which can read its contents and pull requests and raise issues, not push. The token isn't stored in the clone.
+
+set -euo pipefail
+
+if [[ $# -lt 1 || $# -gt 2 ]]; then
+  echo "usage: read-repo <owner/repo> [ref]" >&2
+  echo "repositories: ${CLAUDE_AGENT_ISSUE_TARGETS:-none}" >&2
+  exit 2
+fi
+target="$1"
+ref="${2:-}"
+
+if [[ ! "${target}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+  echo "read-repo: ${target} must be owner/repo" >&2
+  exit 2
+fi
+if [[ -n "${ref}" && ! "${ref}" =~ ^[A-Za-z0-9_./-]+$ ]]; then
+  echo "read-repo: ${ref} isn't a branch, tag or commit" >&2
+  exit 2
+fi
+token_file="${CLAUDE_AGENT_ISSUE_TOKEN_DIR:?CLAUDE_AGENT_ISSUE_TOKEN_DIR is not set}/${target}"
+if [[ ! -f "${token_file}" ]]; then
+  echo "read-repo: no token for ${target}, the repositories are: ${CLAUDE_AGENT_ISSUE_TARGETS:-none}" >&2
+  exit 1
+fi
+
+workspace="${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is not set}"
+dir="${workspace}/.claude-agent/repos/${target}"
+# Never commit the clones to the agent's own repository
+exclude="${workspace}/.git/info/exclude"
+if [[ -f "${exclude}" ]] && ! grep -qxF '/.claude-agent/' "${exclude}"; then
+  echo '/.claude-agent/' >> "${exclude}"
+fi
+
+# The token goes in a header for each command, not in the clone's configuration or remote URL
+auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$(cat "${token_file}")" | base64 | tr -d '\n')"
+url="${GITHUB_SERVER_URL:-https://github.com}/${target}.git"
+
+if [[ ! -d "${dir}/.git" ]]; then
+  mkdir -p "$(dirname "${dir}")"
+  git -c http.extraheader="${auth}" clone --quiet --depth 1 ${ref:+--no-checkout} "${url}" "${dir}" >&2
+fi
+if [[ -n "${ref}" ]]; then
+  git -C "${dir}" -c http.extraheader="${auth}" fetch --quiet --depth 1 origin "${ref}" >&2
+else
+  git -C "${dir}" -c http.extraheader="${auth}" fetch --quiet --depth 1 origin HEAD >&2
+fi
+git -C "${dir}" checkout --quiet --detach FETCH_HEAD >&2
+echo "${dir}"

@@ -62,9 +62,11 @@ on:
         description: Merge the agent's pull requests once a human with write access approves them
         type: boolean
         default: true
+      # Claude Opus, for multi-file changes, workflows and cluster diagnosis. A caller can pass another, or "" for
+      # Claude Code's default for the OAuth token's account
       model:
         type: string
-        default: ""
+        default: claude-opus-5-5
       max-turns:
         type: number
         default: 80
