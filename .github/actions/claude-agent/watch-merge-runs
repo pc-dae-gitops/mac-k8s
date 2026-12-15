@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+
+# Watches the workflow runs a merged pull request started on the default branch, for the merge job in
+# .github/workflows/claude-agent.yaml, and when one fails raises an issue for the Claude agent to fix it, with
+# raise-issue, and comments on the pull request with its link. Waits for the pull request's merge commit, then for its
+# push and workflow_run runs, e.g. CD, to complete. A run that is cancelled, e.g. by a newer run's concurrency group,
+# isn't a failure.
+# usage: watch-merge-runs <pull request number>
+# Exit status: 0 the runs passed, or there were none, 1 a run failed, or the runs were still running after
+# WATCH_MINUTES, 2 a usage error.
+# Environment: GITHUB_REPOSITORY, GH_TOKEN, a token that can read actions and write issues and pull request comments,
+# WATCH_MINUTES (60), POLL_SECONDS (30), SETTLE_POLLS (4), the polls to wait for the merge commit and its first runs,
+# and RAISE_ISSUE, raise-issue's path, raise-issue on PATH when unset.
+# Version: 1.0
+
+set -euo pipefail
+
+if [[ $# -ne 1 || ! "$1" =~ ^[0-9]+$ ]]; then
+    echo "usage: watch-merge-runs <pull request number>" >&2
+    exit 2
+fi
+pr="$1"
+repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is not set}"
+watch_minutes="${WATCH_MINUTES:-60}"
+poll_seconds="${POLL_SECONDS:-30}"
+settle_polls="${SETTLE_POLLS:-4}"
+raise_issue="${RAISE_ISSUE:-raise-issue}"
+deadline=$(($(date +%s) + watch_minutes * 60))
+
+function comment() {
+    gh pr comment "${pr}" --repo "${repo}" --body-file - > /dev/null ||
+        echo "watch-merge-runs: couldn't comment on #${pr}" >&2
+}
+
+# The merge commit, a merge can take a moment to land
+sha=""
+for ((poll = 0; poll <= settle_polls; poll++)); do
+    sha="$(gh pr view "${pr}" --repo "${repo}" --json state,mergeCommit |
+        jq -r 'select(.state == "MERGED") | .mergeCommit.oid // empty')"
+    [[ -n "${sha}" ]] && break
+    sleep "${poll_seconds}"
+done
+if [[ -z "${sha}" ]]; then
+    echo "watch-merge-runs: #${pr} isn't merged, there are no runs to watch" >&2
+    exit 1
+fi
+echo "Watching the runs for #${pr}'s merge commit ${sha}"
+
+# Polls until every run is complete on two polls in a row, a completed run can start another, e.g. by workflow_run
+runs="[]"
+empty_polls=0
+settled=false
+while true; do
+    runs="$(gh run list --repo "${repo}" --commit "${sha}" --limit 100 \
+        --json databaseId,name,event,status,conclusion,url,attempt |
+        jq -c '[.[] | select(.event == "push" or .event == "workflow_run")]')"
+    count="$(jq length <<< "${runs}")"
+    pending="$(jq '[.[] | select(.status != "completed")] | length' <<< "${runs}")"
+    if [[ "${count}" -eq 0 ]]; then
+        empty_polls=$((empty_polls + 1))
+        if [[ "${empty_polls}" -gt "${settle_polls}" ]]; then
+            echo "No push or workflow_run runs for ${sha}, nothing to watch"
+            exit 0
+        fi
+    elif [[ "${pending}" -eq 0 ]]; then
+        [[ "${settled}" == "true" ]] && break
+        settled=true
+    else
+        settled=false
+    fi
+    if [[ "$(date +%s)" -ge "${deadline}" ]]; then
+        break
+    fi
+    echo "${count} runs, ${pending} still running"
+    sleep "${poll_seconds}"
+done
+
+jq -r '.[] | "  \(.name): \(.status) \(.conclusion // "") \(.url)"' <<< "${runs}"
+list="$(jq -r '.[] | "- [\(.name)](\(.url)), \(.event), attempt \(.attempt): \(if .status == "completed" then .conclusion else .status end)"' <<< "${runs}")"
+failed="$(jq -c '[.[] | select(.status == "completed" and
+    (.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "startup_failure"))]' <<< "${runs}")"
+pending="$(jq '[.[] | select(.status != "completed")] | length' <<< "${runs}")"
+
+if [[ "$(jq length <<< "${failed}")" -gt 0 ]]; then
+    names="$(jq -r 'map(.name) | unique | join(", ")' <<< "${failed}")"
+    title="${names} failed after merging #${pr}"
+    # A rerun of this job doesn't raise the issue again
+    existing="$(gh issue list --repo "${repo}" --state open --search "${sha} in:body" --json url --limit 1 |
+        jq -r '.[0].url // empty')"
+    if [[ -n "${existing}" ]]; then
+        url="${existing}"
+        echo "An issue for ${sha} is already open: ${url}"
+    else
+        body="$(cat <<EOF
+Workflow runs failed on the default branch after the merge of #${pr}, commit ${sha}:
+
+${list}
+
+Read the failed jobs' logs with \`gh run view <run id> --log-failed\`, and the change with \`gh pr diff ${pr}\`. If the
+failure is in the change, or something it needs, fix it with a pull request, adding the CI check that would have caught
+it on the pull request. If it is transient, e.g. a lost runner or a network or registry timeout, say so in a comment
+and ask a human to rerun the failed jobs. For a fix needed in the cluster or another repository, follow your policy.
+
+<!-- claude-merge-watch: ${sha} -->
+EOF
+)"
+        if ! url="$(printf '%s\n' "${body}" | "${raise_issue}" "${repo}" "${title}" -)"; then
+            echo "watch-merge-runs: couldn't raise an issue for the failed runs" >&2
+            printf 'Workflow runs failed after this merge, and an issue for the Claude agent could not be raised, a human needs to look:\n\n%s\n' \
+                "${list}" | comment
+            exit 1
+        fi
+        echo "Raised ${url}"
+    fi
+    printf 'Workflow runs failed after this merge, %s is for the Claude agent to fix them:\n\n%s\n' "${url}" "${list}" |
+        comment
+    echo "::error::${names} failed after merging #${pr}, see ${url}"
+    exit 1
+fi
+
+if [[ "${pending}" -gt 0 ]]; then
+    printf 'Workflow runs were still running %s minutes after this merge, a human needs to check them:\n\n%s\n' \
+        "${watch_minutes}" "${list}" | comment
+    echo "::warning::${pending} runs still running after ${watch_minutes} minutes"
+    exit 1
+fi
+echo "Every run for #${pr}'s merge passed"

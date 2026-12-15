@@ -1,18 +1,17 @@
 #!/usr/bin/env bash
 
 # Checks the Claude actions' scripts, .github/actions/*/: shellcheck on every bash script, then tests the Claude
-# monitor's scripts with a stub gh, which logs its calls and answers from files: find-failed-runs' filtering,
-# rerun-run's attempt limit, monitor-comment's hand-off limit and marker, monitor-issue's de-duplication and open issue
-# limit, and record-runs' log issue and handled markers, and the Claude agent's raise-issue, which labels the issues it
-# raises with the agent's label. Needs jq, installs shellcheck with bin/ci-tools.sh.
+# agent's scripts with a stub gh, which logs its calls and answers from files: raise-issue, which labels the issues it
+# raises with the agent's label, and watch-merge-runs, which watches a merge's workflow runs and raises an issue when
+# one fails. Needs jq, installs shellcheck with bin/ci-tools.sh.
 # Usage: bin/ci-claude-actions.sh
-# Version: 1.0
+# Version: 2.0
 
 set -euo pipefail
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." &>/dev/null && pwd)"
 ACTIONS="${ROOT_DIR}/.github/actions"
-MONITOR="${ACTIONS}/claude-monitor"
+AGENT="${ACTIONS}/claude-agent"
 
 "${ROOT_DIR}/bin/ci-tools.sh" shellcheck
 PATH="${HOME}/.local/bin:${PATH}"
@@ -39,16 +38,20 @@ key="${1}_${2:-}"
 [[ "$1" == "api" ]] && key=api
 { echo "gh $*"; echo "token ${GH_TOKEN:-none}"; [[ " $* " == *" --body-file - "* ]] && cat; echo "--- end"; } >> "${STUB}/log"
 [[ -f "${STUB}/${key}_fails" ]] && exit 1
+# <key>.1, <key>.2, ... answer successive calls, the last one answers the rest
+next="$(find "${STUB}" -maxdepth 1 -name "${key}.*" -printf '%f\n' | sort -t. -k2 -n | head -1)"
+if [[ -n "${next}" ]]; then
+    cat "${STUB}/${next}"
+    [[ "$(find "${STUB}" -maxdepth 1 -name "${key}.*" | wc -l)" -gt 1 ]] && rm "${STUB}/${next}"
+    exit 0
+fi
 case "${key}" in
     issue_create) echo "https://github.com/example/repository/issues/42" ;;
-    issue_comment | issue_edit | label_create | run_rerun) ;;
+    issue_comment | issue_edit | label_create | pr_comment) ;;
     *) if [[ -f "${STUB}/${key}" ]]; then cat "${STUB}/${key}"; fi ;;
 esac
 STUB
 chmod +x "${work}/bin/gh"
-for tool in monitor-comment monitor-issue; do
-    ln -s "${MONITOR}/${tool}" "${work}/bin/${tool}"
-done
 export PATH="${work}/bin:${PATH}" STUB="${work}/stub" GITHUB_REPOSITORY=example/repository GITHUB_RUN_ID=7
 function reset_stub() {
     rm -rf "${STUB}"
@@ -59,104 +62,8 @@ function logged() {
     grep -qF -- "$1" "${STUB}/log"
 }
 
-echo "--- find-failed-runs"
-# run <id> <run number> <workflow id> <branch> <event> <status> <conclusion> <attempt> <updated> [path] [head repository]
-function run() {
-    jq -n --argjson id "$1" --argjson number "$2" --argjson workflow "$3" --arg branch "$4" --arg event "$5" \
-        --arg status "$6" --arg conclusion "$7" --argjson attempt "$8" --arg updated "$9" \
-        --arg path "${10:-.github/workflows/ci.yaml}" --arg head "${11:-example/repository}" \
-        '{id: $id, run_number: $number, workflow_id: $workflow, name: "W\($workflow)", path: $path, head_branch: $branch,
-          head_sha: "abc", event: $event, status: $status, conclusion: $conclusion, run_attempt: $attempt,
-          updated_at: $updated, html_url: "https://example.com/\($id)", display_title: "t", actor: {login: "a"},
-          head_repository: {full_name: $head}, pull_requests: []}'
-}
-{
-    run 1 5 10 main push completed failure 1 2026-01-01T01:00:00Z      # superseded by 2
-    run 2 6 10 main push completed success 1 2026-01-01T02:00:00Z
-    run 3 7 10 feature pull_request completed failure 1 2026-01-01T03:00:00Z
-    run 4 1 20 main issues completed failure 2 2026-01-01T04:00:00Z   # attempt 1 handled, not attempt 2
-    run 5 2 20 main issues completed failure 1 2026-01-01T00:30:00Z   # handled
-    run 6 3 30 main schedule completed failure 1 2026-01-01T05:00:00Z .github/workflows/monitor.yaml
-    run 7 8 10 fork-branch pull_request completed failure 1 2026-01-01T06:00:00Z .github/workflows/ci.yaml Someone/repository
-    run 8 9 10 other push completed cancelled 1 2026-01-01T07:00:00Z
-    run 9 10 10 busy push in_progress "" 1 2026-01-01T08:00:00Z
-    run 11 11 10 slow push completed timed_out 1 2026-01-01T00:10:00Z
-} | jq -s . > "${work}/runs.json"
-printf '4/1\n5/1\n' > "${work}/handled.txt"
-export REPO=Example/Repository SELF_PATH=.github/workflows/monitor.yaml
-MAX_RUNS=10 "${MONITOR}/find-failed-runs" --filter "${work}/runs.json" "${work}/handled.txt" > "${work}/found.json"
-got="$(jq -c '[.[].id]' "${work}/found.json")"
-[[ "${got}" == "[11,3,4]" ]] || fail "find-failed-runs: expected runs [11,3,4], oldest first, got ${got}"
-got="$(MAX_RUNS=2 "${MONITOR}/find-failed-runs" --filter "${work}/runs.json" "${work}/handled.txt" | jq -c '[.[].id]')"
-[[ "${got}" == "[11,3]" ]] || fail "find-failed-runs: MAX_RUNS=2, expected [11,3], got ${got}"
-got="$(jq -c '.[] | select(.id == 4) | [.attempt, .workflow, .branch, .event, .conclusion, .url]' "${work}/found.json")"
-[[ "${got}" == '[2,"W20","main","issues","failure","https://example.com/4"]' ]] ||
-    fail "find-failed-runs: run 4's fields, got ${got}"
-unset REPO SELF_PATH
-
-echo "--- rerun-run"
-printf 'secret' > "${work}/token"
-export CLAUDE_MONITOR_RERUN_TOKEN_FILE="${work}/token" CLAUDE_MONITOR_MAX_ATTEMPTS=3
-reset_stub
-echo "1 completed" > "${STUB}/run_view"
-"${MONITOR}/rerun-run" 123 > /dev/null || fail "rerun-run: refused attempt 1"
-logged "gh run rerun 123 --repo example/repository --failed" || fail "rerun-run: didn't rerun the failed jobs"
-reset_stub
-echo "1 completed" > "${STUB}/run_view"
-"${MONITOR}/rerun-run" 123 --all > /dev/null || fail "rerun-run --all: refused"
-if ! logged "gh run rerun 123 --repo example/repository" || logged "--failed"; then
-    fail "rerun-run --all: didn't rerun every job"
-fi
-reset_stub
-echo "3 completed" > "${STUB}/run_view"
-"${MONITOR}/rerun-run" 123 2> /dev/null && fail "rerun-run: reran a run with 3 attempts"
-logged "gh run rerun" && fail "rerun-run: called rerun at the attempt limit"
-echo "1 in_progress" > "${STUB}/run_view"
-"${MONITOR}/rerun-run" 123 2> /dev/null && fail "rerun-run: reran a run in progress"
-rc=0; "${MONITOR}/rerun-run" abc 2> /dev/null || rc=$?
-[[ "${rc}" -eq 2 ]] || fail "rerun-run: accepted a run id that isn't a number"
-rc=0; "${MONITOR}/rerun-run" 123 --everything 2> /dev/null || rc=$?
-[[ "${rc}" -eq 2 ]] || fail "rerun-run: accepted an unknown option"
-
-echo "--- monitor-comment"
-export CLAUDE_MONITOR_MAX_HANDOFFS=3
-reset_stub
-printf 'x <!-- claude-monitor -->\ny\n' > "${STUB}/api"
-echo "The cause" | monitor-comment 12 - --agent > /dev/null || fail "monitor-comment --agent: refused at 1 hand-off"
-logged "<!-- claude-monitor -->" || fail "monitor-comment --agent: no marker"
-reset_stub
-printf '<!-- claude-monitor -->\n<!-- claude-monitor -->\n<!-- claude-monitor -->\n' > "${STUB}/api"
-echo "The cause" | monitor-comment 12 - --agent 2> /dev/null && fail "monitor-comment --agent: handed off past the limit"
-logged "gh issue comment" && fail "monitor-comment --agent: commented past the limit"
-reset_stub
-echo "For a human <!-- claude-monitor -->" | monitor-comment 12 - > /dev/null || fail "monitor-comment: refused"
-logged "gh issue comment 12" || fail "monitor-comment: didn't comment"
-logged "<!-- claude-monitor -->" && fail "monitor-comment without --agent: kept the marker, it would start the agent"
-rc=0; monitor-comment 12x - < /dev/null 2> /dev/null || rc=$?
-[[ "${rc}" -eq 2 ]] || fail "monitor-comment: accepted a bad number"
-
-echo "--- monitor-issue"
-export CLAUDE_MONITOR_MAX_OPEN_ISSUES=2
-reset_stub
-echo '[{"number": 5, "title": "CI: other"}]' > "${STUB}/issue_list"
-echo "Body" | monitor-issue "CI: fails" - > /dev/null || fail "monitor-issue: refused a new issue"
-logged "gh issue create --repo example/repository --title CI: fails --label claude-monitor --body-file -" ||
-    fail "monitor-issue: didn't open the issue with only the claude-monitor label"
-logged "gh issue edit https://github.com/example/repository/issues/42 --repo example/repository --add-label claude" ||
-    fail "monitor-issue: didn't add the agent's label after"
-logged "<!-- claude-monitor -->" || fail "monitor-issue: no marker in the issue"
-reset_stub
-echo '[{"number": 5, "title": "CI: fails"}]' > "${STUB}/issue_list"
-echo "Body" | monitor-issue "CI: fails" - > /dev/null || fail "monitor-issue: refused a repeat"
-logged "gh issue comment 5" || fail "monitor-issue: a repeat didn't comment on the open issue"
-logged "gh issue create" && fail "monitor-issue: a repeat opened another issue"
-reset_stub
-echo '[{"number": 5, "title": "a"}, {"number": 6, "title": "b"}]' > "${STUB}/issue_list"
-echo "Body" | monitor-issue "CI: fails" - 2> /dev/null && fail "monitor-issue: opened past the open issue limit"
-logged "gh issue create" && fail "monitor-issue: called create past the limit"
-
 echo "--- raise-issue"
-RAISE="${ROOT_DIR}/.github/actions/claude-agent/raise-issue"
+RAISE="${AGENT}/raise-issue"
 mkdir -p "${work}/tokens/other"
 printf 'other-token' > "${work}/tokens/other/repository"
 export CLAUDE_AGENT_ISSUE_TOKEN_DIR="${work}/tokens" CLAUDE_AGENT_ISSUE_TARGETS=other/repository GH_TOKEN=own-token
@@ -194,21 +101,76 @@ rc=0; echo "Body" | "${RAISE}" not-a-repo "Fix it" - 2> /dev/null || rc=$?
 [[ "${rc}" -eq 2 ]] || fail "raise-issue: accepted a target that isn't owner/repo"
 unset CLAUDE_AGENT_ISSUE_TOKEN_DIR CLAUDE_AGENT_ISSUE_TARGETS GH_TOKEN
 
-echo "--- record-runs"
+echo "--- watch-merge-runs"
+WATCH="${AGENT}/watch-merge-runs"
+export POLL_SECONDS=0 SETTLE_POLLS=2 WATCH_MINUTES=5 RAISE_ISSUE="${RAISE}" GH_TOKEN=own-token
+merged='{"state": "MERGED", "mergeCommit": {"oid": "abc123"}}'
+# runs <status>:<conclusion>:<event>..., named R1, R2, ...
+function runs() {
+    local i=0 spec status conclusion event
+    for spec in "$@"; do
+        i=$((i + 1))
+        IFS=: read -r status conclusion event <<< "${spec}"
+        jq -n --argjson id "${i}" --arg status "${status}" --arg conclusion "${conclusion}" --arg event "${event:-push}" \
+            '{databaseId: $id, name: "R\($id)", event: $event, status: $status, conclusion: $conclusion,
+              url: "https://example.com/runs/\($id)", attempt: 1}'
+    done | jq -s .
+}
 reset_stub
-echo "Handled 3" > "${work}/outcomes.md"
-"${MONITOR}/record-runs" "${work}/found.json" "${work}/outcomes.md" success > /dev/null || fail "record-runs: failed"
-logged "gh label create claude-monitor-log" || fail "record-runs: didn't create the log label"
-logged "gh issue create --repo example/repository --title Claude monitor log" || fail "record-runs: didn't open the log issue"
-logged "gh issue comment 42" || fail "record-runs: didn't comment on the new log issue"
-logged "<!-- claude-monitor-handled: 4/2 -->" || fail "record-runs: no handled marker for run 4 attempt 2"
-logged "Handled 3" || fail "record-runs: the outcomes aren't in the comment"
+echo "${merged}" > "${STUB}/pr_view"
+runs in_progress: completed:success > "${STUB}/run_list.1"
+runs completed:success completed:success completed:failure:issues > "${STUB}/run_list.2"
+"${WATCH}" 12 > /dev/null || fail "watch-merge-runs: failed when the merge's runs passed"
+logged "gh run list --repo example/repository --commit abc123" || fail "watch-merge-runs: didn't list the merge commit's runs"
+logged "gh issue create" && fail "watch-merge-runs: raised an issue when the runs passed, or for an issues run"
+logged "gh pr comment" && fail "watch-merge-runs: commented when the runs passed"
 reset_stub
-echo "9" > "${STUB}/issue_list"
-"${MONITOR}/record-runs" "${work}/found.json" /nonexistent failure > /dev/null || fail "record-runs: failed with no outcomes"
-logged "gh issue comment 9" || fail "record-runs: didn't comment on the open log issue"
-logged "gh issue create" && fail "record-runs: opened a log issue when one is open"
-logged "The monitor wrote no outcomes" || fail "record-runs: didn't say there were no outcomes"
+echo '{"state": "OPEN", "mergeCommit": null}' > "${STUB}/pr_view.1"
+echo "${merged}" > "${STUB}/pr_view.2"
+runs completed:success completed:failure completed:cancelled > "${STUB}/run_list"
+echo '[]' > "${STUB}/issue_list"
+rc=0; "${WATCH}" 12 > /dev/null 2> "${work}/err" || rc=$?
+[[ "${rc}" -eq 1 ]] || fail "watch-merge-runs: exit ${rc} when a run failed, not 1"
+logged "gh issue create --repo example/repository --title R2 failed after merging #12 --body-file -" ||
+    fail "watch-merge-runs: didn't raise an issue named for the failed run, after waiting for the merge"
+logged "--add-label claude" || fail "watch-merge-runs: the issue doesn't have the agent's label"
+logged "https://example.com/runs/2" || fail "watch-merge-runs: the issue doesn't link the failed run"
+logged "<!-- claude-merge-watch: abc123 -->" || fail "watch-merge-runs: no marker for the merge commit"
+logged "gh pr comment 12" || fail "watch-merge-runs: didn't comment on the pull request"
+logged "R3 failed" && fail "watch-merge-runs: counted a cancelled run as failed"
+reset_stub
+echo "${merged}" > "${STUB}/pr_view"
+runs completed:success > "${STUB}/run_list.1"
+runs completed:success completed:failure:workflow_run > "${STUB}/run_list.2"
+echo '[]' > "${STUB}/issue_list"
+"${WATCH}" 12 > /dev/null 2>&1 && fail "watch-merge-runs: passed before a run started by a completed one had finished"
+logged "gh issue create --repo example/repository --title R2 failed" ||
+    fail "watch-merge-runs: didn't raise an issue for a failed workflow_run run"
+reset_stub
+echo "${merged}" > "${STUB}/pr_view"
+runs completed:timed_out > "${STUB}/run_list"
+echo '[{"url": "https://github.com/example/repository/issues/9"}]' > "${STUB}/issue_list"
+"${WATCH}" 12 > /dev/null 2>&1 && fail "watch-merge-runs: passed when a run timed out"
+logged "gh issue create" && fail "watch-merge-runs: raised a second issue for the same merge commit"
+logged "issues/9 is for the Claude agent" || fail "watch-merge-runs: didn't link the open issue on the pull request"
+reset_stub
+echo "${merged}" > "${STUB}/pr_view"
+runs in_progress: > "${STUB}/run_list"
+rc=0; WATCH_MINUTES=0 "${WATCH}" 12 > /dev/null 2>&1 || rc=$?
+[[ "${rc}" -eq 1 ]] || fail "watch-merge-runs: exit ${rc} when runs were still running at the deadline, not 1"
+logged "still running" || fail "watch-merge-runs: didn't say on the pull request the runs were still running"
+logged "gh issue create" && fail "watch-merge-runs: raised an issue for runs still running"
+reset_stub
+echo "${merged}" > "${STUB}/pr_view"
+echo '[]' > "${STUB}/run_list"
+"${WATCH}" 12 > /dev/null || fail "watch-merge-runs: failed when the merge started no runs"
+reset_stub
+echo '{"state": "OPEN", "mergeCommit": null}' > "${STUB}/pr_view"
+"${WATCH}" 12 > /dev/null 2>&1 && fail "watch-merge-runs: passed for a pull request that isn't merged"
+logged "gh run list" && fail "watch-merge-runs: watched runs for a pull request that isn't merged"
+rc=0; "${WATCH}" 12x 2> /dev/null || rc=$?
+[[ "${rc}" -eq 2 ]] || fail "watch-merge-runs: accepted a bad pull request number"
+unset POLL_SECONDS SETTLE_POLLS WATCH_MINUTES RAISE_ISSUE GH_TOKEN
 
 if [[ "${failures}" -gt 0 ]]; then
     echo "${failures} check(s) failed" >&2

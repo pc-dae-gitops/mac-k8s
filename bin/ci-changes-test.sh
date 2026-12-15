@@ -75,7 +75,7 @@ head="$(commit .github/workflows/claude.yaml)"
 expect "${base}" "${head}" "$(outputs false false false true false false)"
 
 base="${head}"
-head="$(commit .github/actions/claude-monitor/rerun-run)"
+head="$(commit .github/actions/claude-agent/watch-merge-runs)"
 expect "${base}" "${head}" "$(outputs false false false true true false)"
 
 base="${head}"
