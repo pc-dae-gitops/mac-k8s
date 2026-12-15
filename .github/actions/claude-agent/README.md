@@ -15,4 +15,4 @@ of the repository's README.
 | `read-repo` | Lets the agent clone another repository, read-only, into an ignored directory in its workspace |
 | `repo-gh` | Lets the agent read another repository's issues and pull requests |
 | `push-branch` | Pushes the agent's current branch, if it starts with the branch prefix |
-| `raise-issue` | Lets the agent raise an issue on another repository, for that repository's agent |
+| `raise-issue` | Lets the agent raise an issue on another repository, for that repository's agent, or on this one, labelled with the agent's label so the agent acts on every later comment |
