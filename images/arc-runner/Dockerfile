@@ -113,6 +113,7 @@ RUN apt-get update -y \
       python3 \
       python3-pip \
       python3-venv \
+      sudo \
       tar \
       unzip \
       wget \
@@ -132,12 +133,17 @@ COPY --from=build /opt/node/ /opt/node/
 RUN ln -sf /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-bundle.crt \
     && useradd --uid "${RUNNER_UID}" --gid 0 --home-dir /home/runner --no-create-home \
       --shell /bin/bash runner \
+    && echo 'runner ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/runner \
+    && chmod 440 /etc/sudoers.d/runner \
     && mkdir -p /home/runner/.local/bin /home/runner/_work \
     && chown -R "${RUNNER_UID}":0 /home/runner \
     && chmod -R g+rwX /home/runner
 
 WORKDIR /home/runner
 
+# sudo works only where the runner container allows privilege escalation and keeps its capabilities, the Claude agent's
+# runners, so it can install packages. The other runner scale sets keep allowPrivilegeEscalation false and drop all
+# capabilities, the chart's default, so sudo can't elevate there.
 # The ARC scale set invokes /home/runner/run.sh and pins UID 1001, so this
 # image needs neither an entrypoint nor nss-wrapper handling for random UIDs.
 USER ${RUNNER_UID}:0

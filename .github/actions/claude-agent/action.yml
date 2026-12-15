@@ -39,9 +39,9 @@ inputs:
   max-turns:
     description: Maximum conversation turns per run
     required: false
-    default: "80"
+    default: "250"
   extra-allowed-tools:
-    description: Comma separated Claude Code tools to allow as well as the defaults, e.g. Bash(go test:*),Bash(make:*)
+    description: No longer used, the agent runs without permission prompts, kept so callers that pass it still work
     required: false
     default: ""
 
@@ -221,51 +221,17 @@ runs:
           echo "CLAUDE_AGENT_EOF"
         } >> "${GITHUB_OUTPUT}"
 
-        # Read-only cluster commands, issues and pull requests, git on the agent's branches. Defence in depth, the
-        # ServiceAccount's RBAC and the branch ruleset are what stop changes
-        allowed="Edit,MultiEdit,Write,Read,Glob,Grep,LS,WebFetch,TodoWrite"
-        # .envrc holds configuration, not credentials, so allow it explicitly: Claude Code treats it as a sensitive
-        # file and denies edits in a headless run unless a rule names it. Other sensitive files, .env and credentials
-        # files, stay as they are
-        allowed+=",Edit(.envrc),Edit(**/.envrc),Write(.envrc),Write(**/.envrc),MultiEdit(.envrc),MultiEdit(**/.envrc)"
-        # git commit, add and push need their own rules, Bash(git:*) doesn't cover them in a headless run in agent mode,
-        # tag mode adds them itself
-        allowed+=",Bash(git add:*),Bash(git commit:*),Bash(git push:*)"
-        allowed+=",Bash(git:*),Bash(gh issue view:*),Bash(gh issue list:*),Bash(gh issue comment:*)"
-        allowed+=",Bash(gh issue create:*)"
-        allowed+=",Bash(gh pr create:*),Bash(gh pr view:*),Bash(gh pr list:*),Bash(gh pr diff:*),Bash(gh pr comment:*)"
-        allowed+=",Bash(gh pr checks:*),Bash(gh run list:*),Bash(gh run view:*),Bash(gh search:*),Bash(raise-issue:*)"
-        allowed+=",Bash(pr-review-comments:*),Bash(read-repo:*),Bash(repo-gh:*),Bash(push-branch:*)"
-        allowed+=",Bash(kubectl get:*),Bash(kubectl describe:*),Bash(kubectl logs:*),Bash(kubectl events:*)"
-        allowed+=",Bash(kubectl top:*),Bash(kubectl api-resources:*),Bash(kubectl api-versions:*),Bash(kubectl explain:*)"
-        allowed+=",Bash(kubectl auth can-i:*),Bash(kubectl version:*),Bash(flux get:*),Bash(flux tree:*)"
-        allowed+=",Bash(flux logs:*),Bash(flux events:*),Bash(flux stats:*),Bash(flux version:*),Bash(helm list:*)"
-        allowed+=",Bash(helm get:*),Bash(helm status:*),Bash(helm history:*),Bash(helm template:*),Bash(helm lint:*)"
-        allowed+=",Bash(helm show:*),Bash(helm dependency:*),Bash(yq:*),Bash(jq:*),Bash(ls:*),Bash(cat:*),Bash(grep:*)"
-        allowed+=",Bash(find:*),Bash(head:*),Bash(tail:*),Bash(wc:*),Bash(sort:*),Bash(diff:*)"
-        # Building and testing changes with the image's toolchains, and installing tools a job lacks in the runner's
-        # home directory, see the agent policy. The runner pod is ephemeral and runs without root
-        allowed+=",Bash(java:*),Bash(javac:*),Bash(mvn:*),Bash(./mvnw:*),Bash(go:*),Bash(gofmt:*),Bash(node:*)"
-        allowed+=",Bash(npm:*),Bash(npx:*),Bash(python3:*),Bash(pip:*),Bash(pip3:*),Bash(make:*),Bash(curl:*)"
-        allowed+=",Bash(wget:*),Bash(tar:*),Bash(unzip:*),Bash(gzip:*),Bash(chmod:*),Bash(mkdir:*),Bash(cp:*)"
-        allowed+=",Bash(mv:*),Bash(rm:*),Bash(ln:*),Bash(touch:*),Bash(which:*),Bash(sed:*),Bash(awk:*),Bash(xargs:*)"
-        allowed+=",Bash(cd:*),Bash(echo:*),Bash(pwd:*),Bash(uniq:*),Bash(cut:*),Bash(tr:*),Bash(sha256sum:*)"
-        # Running and checking the repository's own scripts, e.g. bin/<script>.sh, bash -n <script>, so the agent can
-        # test its changes as the policy asks. No broader than python3, make or npm above, which run any code too
-        allowed+=",Bash(bash:*),Bash(sh:*),Bash(./*),Bash(bin/*),Bash(shellcheck:*)"
-        [[ -n "${EXTRA_TOOLS}" ]] && allowed+=",${EXTRA_TOOLS}"
-        disallowed="Bash(gh pr merge:*),Bash(gh pr review:*),Bash(gh pr close:*),Bash(gh pr ready:*),Bash(gh api:*)"
-        disallowed+=",Bash(gh auth:*),Bash(gh secret:*),Bash(gh variable:*),Bash(gh workflow:*),Bash(gh repo:*)"
-        disallowed+=",Bash(gh release:*),Bash(kubectl apply:*),Bash(kubectl create:*),Bash(kubectl delete:*)"
-        disallowed+=",Bash(kubectl edit:*),Bash(kubectl patch:*),Bash(kubectl exec:*),Bash(kubectl scale:*)"
-        disallowed+=",Bash(kubectl rollout:*),Bash(flux reconcile:*),Bash(flux suspend:*),Bash(flux resume:*)"
-        disallowed+=",Bash(helm install:*),Bash(helm upgrade:*),Bash(helm uninstall:*),Bash(helm rollback:*)"
-        disallowed+=",Bash(env:*),Bash(printenv:*),Bash(sudo:*),Bash(su:*)"
+        # No permission prompts: the agent runs in an ephemeral runner pod, and can do anything inside it. The guard rails
+        # are outside it: the ServiceAccount's read-only RBAC on the cluster, the App token, which can push branches and
+        # open pull requests but not change the default branch, and the ruleset, which needs a human's approval to
+        # merge. The denied commands are a backstop, the policy says the agent never merges or approves
+        disallowed="Bash(gh pr merge:*),Bash(gh pr review:*)"
+        [[ -n "${EXTRA_TOOLS}" ]] && echo "::notice::extra-allowed-tools is no longer needed, the agent runs without permission prompts"
         {
           echo "claude-args<<CLAUDE_AGENT_EOF"
           echo "--max-turns ${MAX_TURNS}"
           [[ -n "${MODEL}" ]] && echo "--model ${MODEL}"
-          echo "--allowedTools \"${allowed}\""
+          echo "--permission-mode bypassPermissions"
           echo "--disallowedTools \"${disallowed}\""
           echo "CLAUDE_AGENT_EOF"
         } >> "${GITHUB_OUTPUT}"

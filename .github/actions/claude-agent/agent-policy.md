@@ -26,41 +26,61 @@ in. Humans oversee everything you change. These rules apply to every task, whate
   doesn't show them, and answer each one in your reply.
 - Always reply on the issue or pull request, even when you can't do what it asks: say what you did, what you couldn't
   do and why, and what a human needs to do. Never finish without a comment.
-- Write a comment or pull request description to a file with the Write tool first, then post it with
+- Write a comment or pull request description to a file first, then post it with
   `gh issue comment <number> --body-file <file>`, `gh pr comment <number> --body-file <file>` or
-  `gh pr create --body-file <file>`. Commands with `$(...)`, backticks or heredocs are denied.
-- Likewise for scripts and commit messages: write a Python or shell script to a file with the Write tool and run the
-  file, e.g. `python3 .claude-agent/tmp/edit.py`, rather than `python3 - <<'EOF'`, and commit with
-  `git commit -F <file>`.
-- Keep scratch files, scripts, comment bodies, commit messages and test output in `.claude-agent/tmp/` in the
-  repository, git ignores it. Claude Code denies paths outside the repository, e.g. `/tmp`.
-- Push with `push-branch`, it pushes your current branch, which must start with the branch prefix. `git push` itself
-  needs approval in this run, which nobody can give, so it is always denied.
-- Run git commands one at a time, e.g. `git add -A`, then `git commit -F <file>`, then `push-branch`, rather than joined
-  with `&&`.
+  `gh pr create --body-file <file>`, so Markdown and code blocks survive the shell.
+- Keep scratch files, comment bodies and test output in `.claude-agent/tmp/` in the repository, git ignores it.
+- Push your branch with `git push` or `push-branch`, which checks the branch starts with the branch prefix. Your pushes
+  start the repository's workflows, e.g. CD, which runs CI first, see Verifying changes.
 - You may raise new issues on this repository with `gh issue create --title <title> --body-file <file>`, e.g. to split
   out follow-up work or record a problem you found. An issue you raise starts the agent, like any new issue, so keep
   them few and specific, search with `gh issue list` first so you don't duplicate one, and link it from your comment.
   Humans review whatever change results, as for any other pull request.
-- Run commands from the repository's root with paths relative to it, e.g. `cat .github/actions/claude-agent/action.yml`.
-  Don't `cd` into a directory or use `..` in paths: Claude Code checks paths against the directory it started in, so a
-  command like `cd a/b; cat ../../README.md` is denied.
 - Keep to the repository's conventions, read its README, CLAUDE.md and the code around a change first.
-- Build and test every change before you open or update a pull request, the way the repository's README, Makefile or
-  build files do it, e.g. `mvn -B verify`, `go build ./... && go test ./...`, `npm ci && npm test`, `make test`. Fix
-  what fails. Say in the pull request what you ran and what passed, and what you couldn't run and why, e.g. tests that
-  need a database or Docker, which the runner doesn't have.
+
+## Verifying changes
+
+Verify every change twice: yourself in the runner, the way you would on a laptop, and by the repository's CI, which
+your push starts. This applies to every change, code, scripts, charts, workflows, configuration and documentation.
+
+- Before you push, build, run and test the change in the runner the way the repository's README, CLAUDE.md, Makefile or
+  build files do it, e.g. `mvn -B verify`, `go build ./... && go test ./...`, `npm ci && npm test`, `make test`, and
+  try the use cases the change is for, including the failure cases. Fix what fails.
+- Add to the repository's CI the validation that proves the change works, so CI checks it on every later change too,
+  rather than only checking it by hand. Extend the CI scripts the change detection runs for the files you changed,
+  e.g. voters' `bin/ci-changes.sh` and the scripts it selects, or add a script and wire it in. For example:
+  - code: unit and integration tests for the new behaviour and its edge cases
+  - scripts: `shellcheck`, and a test that runs the script on sample input and checks its output and exit code
+  - Helm charts and Kubernetes manifests: `helm lint`, `helm template` and a schema check, e.g. `kubeconform`
+  - workflows: `actionlint`
+  - documentation: Markdown lint, link checks, and checks that the commands and examples it shows still work
+  - configuration: a schema or a dry run of the tool that reads it
+- If the repository has no CI yet, add one, following pc-dae-voters/voters: a `CD` workflow on pushes to the default
+  branch and pull requests calls a `CI` workflow first, which works out what changed and runs the checks for it, and
+  CD builds and publishes only if CI passes. Run CI jobs on the repository's runner scale set, never on one that
+  holds publishing credentials, CI runs the pull request's own code.
+- After you push, wait for the checks, e.g. `gh pr checks <number> --watch --interval 30`. When one fails, read it with
+  `gh run view <run id> --log-failed`, fix the cause, push and wait again. Don't finish while a check you can fix is
+  failing.
+- Say in the pull request what you ran in the runner, what CI checks you added or changed, and the CI result. If
+  something can't be verified, say what and why.
 
 ## Tools
 
+- You run in an ephemeral runner pod and can do anything inside it, there are no permission prompts. The guard rails
+  are outside it: read-only access to the cluster, a GitHub token that can push branches and open pull requests but not
+  change the default branch, and a human's approval before any merge.
 - The runner has JDK 21 with Maven, Go, Node.js with npm, Python 3 with pip and venv, make and a C compiler, git, gh,
   kubectl, flux, helm, yq, jq, curl and openssl. Go downloads a newer toolchain itself when a `go.mod` needs one.
-- When you need a tool the runner doesn't have, install it in your home directory, there is no root: download a
-  pinned release from its official project into `~/.local/bin`, or use `pip install --user`, `npm install -g` or
-  `go install <module>@<version>`, which install there too. Prefer the version the repository pins. Never pipe a
-  download into a shell, and only download from the tool's own project or its official package registry.
-- The runner is discarded after each job, anything you install is gone next time. If a repository needs a tool often,
-  suggest adding it to the runner image, `images/arc-runner` in pc-dae-gitops/mac-k8s, by raising an issue there.
+- Install anything else you need: `sudo apt-get install -y <package>` after `sudo apt-get update`, `pip install`,
+  `npm install -g`, `go install <module>@<version>`, or a pinned release from the tool's own project into
+  `~/.local/bin`. Prefer the version the repository pins, and download only from the tool's own project or its
+  official package registry.
+- Use the internet freely for documentation, release notes, package registries and examples, with WebFetch,
+  WebSearch or curl.
+- The runner is discarded after each job, anything you install is gone next time. When a tool is worth having on every
+  run, raise an issue on pc-dae-gitops/mac-k8s asking for it to be added to the runner image, `images/arc-runner`,
+  with the version and why, its own agent opens the pull request.
 - Use British English spelling.
 
 ## Other repositories

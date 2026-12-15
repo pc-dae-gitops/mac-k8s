@@ -67,16 +67,17 @@ on:
       model:
         type: string
         default: claude-opus-5-5
+      # Enough for a change, its tests and CI scripts, waiting for CI and fixing what it finds
       max-turns:
         type: number
-        default: 80
+        default: 250
       extra-allowed-tools:
-        description: Comma separated Claude Code tools to allow, e.g. Bash(go test:*),Bash(make:*)
+        description: No longer used, the agent runs without permission prompts
         type: string
         default: ""
       timeout-minutes:
         type: number
-        default: 60
+        default: 120
     secrets:
       CLAUDE_AGENT_APP_ID:
         required: true
