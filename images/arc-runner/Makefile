@@ -1,7 +1,7 @@
 REGISTRY    ?= docker.io
 IMAGE_REPO  ?= paulcarltondae/arc-runner
 IMAGE       ?= $(REGISTRY)/$(IMAGE_REPO)
-TAG         ?= 0.3.0
+TAG         ?= 0.4.0
 KIND_REGISTRY_PORT ?= 5001
 KIND_IMAGE ?= localhost:$(KIND_REGISTRY_PORT)/arc-runner:$(TAG)
 PLATFORMS   ?= linux/amd64

@@ -138,7 +138,7 @@ runner in the cluster, so it can diagnose the cluster's problems.
 | `.github/workflows/claude-agent.yaml` | The reusable workflow. The `agent` job runs the agent, the `merge` job merges the agent's pull requests once a human approves them |
 | `.github/actions/claude-agent` | The composite action the `agent` job runs: gets the agent's GitHub tokens, installs its policy, `agent-policy.md`, as `~/.claude/CLAUDE.md`, and runs claude-code-action |
 | `local-cluster/apps/arc-runners` | The `claude-<owner>-<repository>` runner scale sets, with `clusterReader`, `runner.envFromSecrets` and `runner.serviceAccountName: claude-runner-sa` |
-| `images/arc-runner` | The runner image, with kubectl, flux, helm, gh and openssl, and JDK 21, Maven, Go, Node.js and a C compiler to build and test changes. The agent installs other tools it needs in the runner's home directory |
+| `images/arc-runner` | The runner image, with kubectl, flux, helm, gh and openssl, and JDK 21, Maven, Go, Node.js and a C compiler to build and test changes. and `sudo`, which works only on the Claude runners, so the agent installs other tools it needs |
 | `bin/claude-agent-github.sh` | Adds the GitHub App's secrets, the default branch ruleset and the pull request restrictions to the repositories |
 
 How it works:
@@ -156,9 +156,15 @@ How it works:
   comment, goes to the agent without `@claude`: it reads the review's inline comments with `pr-review-comments`, pushes
   the changes to the pull request's branch and replies. Inline comments start it once, with their review, not one by
   one. On other pull requests a comment or review needs `@claude`. An approval
-  starts the `merge` job, not Claude, which squash-merges the approved commit. The agent can't merge, approve or push
-  to the default branch: its tools deny it, and the default branch's ruleset requires a pull request approved by
-  someone other than the last pusher.
+  starts the `merge` job, not Claude, which squash-merges the approved commit. The agent can't merge or push to the
+  default branch: the default branch's ruleset requires a pull request approved by someone other than the last pusher,
+  and `gh pr merge` and `gh pr review` are denied as a backstop.
+- The agent runs Claude Code with `--permission-mode bypassPermissions`: no permission prompts, it can do anything in
+  its ephemeral runner pod, including installing packages with `sudo`, which the Claude runners' container security
+  context allows (`allowPrivilegeEscalation: true`, default capabilities), and using the internet. The guard rails are
+  outside the pod: the ServiceAccount's read-only RBAC, the App token's permissions and the ruleset's human approval.
+- The agent verifies a change in the runner, adds the CI checks that prove it, pushes, which starts CD and so CI, and
+  fixes what CI finds, see Verifying changes in `.github/actions/claude-agent/agent-policy.md`.
 - The agent's GitHub App token for its own repository has contents, pull request and issue write. For the other
   repositories, `cross-repo-targets`, it gets a token that reads their contents and pull requests and raises issues,
   with `read-repo` and `repo-gh` to use it, it can't push to them. When another repository needs a change, the agent
@@ -237,8 +243,10 @@ repository's workflow runs on it whichever cluster runs it. Only one cluster may
    secret. Run it again when the token changes.
 6. Add `.github/workflows/claude.yaml` to each repository, see the top of `.github/workflows/claude-agent.yaml`.
 
-A repository whose agent needs more tools, e.g. to build and test Go code, adds them with the workflow's
-`extra-allowed-tools` input, e.g. `Bash(go test:*),Bash(make:*)`, and the tools to the runner image.
+The agent installs tools it lacks while it runs. Tools it needs often go in the runner image, `images/arc-runner`,
+the agent raises an issue here for them. The Claude runners need the runner image 0.4.0 or later, for `sudo`, and
+`runner.containerSecurityContext` with `allowPrivilegeEscalation: true` and no dropped capabilities, see
+aws-eks-voters's Claude apps.
 
 ## Cluster repository branch
 
