@@ -14,13 +14,13 @@ HEAD="${2:-HEAD}"
 
 # A new branch's push has an all zero base, or a base that isn't in the clone: check everything
 if [[ "${BASE}" =~ ^0+$ ]] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
-    files="$(git ls-files)"
+  files="$(git ls-files)"
 else
-    files="$(git diff --name-only "${BASE}" "${HEAD}")"
+  files="$(git diff --name-only "${BASE}" "${HEAD}")"
 fi
 
 function changed() {
-    if grep -Eq "$1" <<<"${files}"; then echo true; else echo false; fi
+  if grep -Eq "$1" <<<"${files}"; then echo true; else echo false; fi
 }
 
 ci="$(changed '^(bin/ci-[^/]*\.sh|\.github/workflows/ci\.yaml)$')"

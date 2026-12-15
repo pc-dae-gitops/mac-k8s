@@ -1,27 +1,24 @@
-# CI: runs the checks for what a change touches, see bin/ci-changes.sh, on pull requests and pushes to main.
-# Its jobs run on the repository's runner scale set, pc-dae-gitops-mac-k8s-runners, which has no registry credentials:
-# they run the change's own code.
+# CI: runs the checks for what a change touches, see bin/ci-changes.sh, on a push to any branch, main or a pull
+# request's branch, and on a pull request. A push checks what it changed, a pull request what it changes against its
+# base, so a branch is checked before it has a pull request, and a pull request's whole change is checked too.
+# This repository publishes nothing from GitHub Actions, so there is no CD workflow.
+# Its jobs run on the repository's runner scale set, pc-dae-gitops-mac-k8s-runners, which has no publishing
+# credentials: they run the change's own code.
 name: CI
 
 on:
-  pull_request:
   push:
-    branches:
-      - main
+    branches: ['**']
+  pull_request:
 
 permissions:
   contents: read
-
-concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
 
 jobs:
   changes:
     runs-on: pc-dae-gitops-mac-k8s-runners
     outputs:
-      arc_runners_chart: ${{ steps.changes.outputs.arc_runners_chart }}
-      arc_runner_image: ${{ steps.changes.outputs.arc_runner_image }}
+      kind: ${{ steps.changes.outputs.kind }}
       workflows: ${{ steps.changes.outputs.workflows }}
       claude_actions: ${{ steps.changes.outputs.claude_actions }}
       ci_scripts: ${{ steps.changes.outputs.ci_scripts }}
@@ -34,21 +31,24 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: bin/ci-changes.sh "${BASE}" "${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
 
-  arc-runners-chart:
+  kind:
     needs: changes
-    if: needs.changes.outputs.arc_runners_chart == 'true'
+    if: needs.changes.outputs.kind == 'true'
     runs-on: pc-dae-gitops-mac-k8s-runners
     steps:
       - uses: actions/checkout@v4
-      - run: bin/ci-arc-runners-chart.sh
-
-  arc-runner-image:
-    needs: changes
-    if: needs.changes.outputs.arc_runner_image == 'true'
-    runs-on: pc-dae-gitops-mac-k8s-runners
-    steps:
-      - uses: actions/checkout@v4
-      - run: bin/ci-arc-runner-image.sh
+      - name: Install tools
+        run: |
+          bin/test/install-ci-tools.sh envsubst shellcheck
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+      - name: shellcheck
+        run: |
+          shellcheck bin/ci-changes.sh bin/test/*.sh
+          shellcheck -s bash resources/kind-extras/host-data.sh
+          # The older scripts have warnings, so only errors fail them
+          shellcheck -S error -s bash bin/kind-cluster.sh resources/kind-extras/*.sh
+      - name: Render the kind configuration
+        run: bin/test/kind-cluster-test.sh
 
   workflows:
     needs: changes
@@ -56,7 +56,10 @@ jobs:
     runs-on: pc-dae-gitops-mac-k8s-runners
     steps:
       - uses: actions/checkout@v4
-      - run: bin/ci-tools.sh actionlint shellcheck
+      - name: Install tools
+        run: |
+          bin/test/install-ci-tools.sh shellcheck actionlint
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
       - name: actionlint
         run: PATH="${HOME}/.local/bin:${PATH}" actionlint
 
