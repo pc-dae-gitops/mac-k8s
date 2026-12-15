@@ -83,6 +83,39 @@ Check the charts without a cluster, for each combination above, rendering them w
 bin/check-registries.sh
 ```
 
+#### Zot on kind
+
+On a kind cluster, the `zot` kind extra runs [Zot](https://zotregistry.dev) as both `CORP_MIRROR` and `CORP_REGISTRY`. It is one container beside kind, `kind-zot`, which is kept when clusters are deleted, as is its storage, the `kind-zot-data` Docker volume. It replaces the `mirror` extra's `registry:2` pull-through caches, one per upstream registry. Zot fetches an image it doesn't have from the upstream registries when it is pulled, trying `docker.io`, `ghcr.io`, `quay.io`, `registry.k8s.io` and `mcr.microsoft.com` in that order (`KIND_ZOT_UPSTREAMS`). You can also push your own images and charts to it.
+
+Set up, once:
+
+1. Create the CA, if you haven't, with `bin/ca-cert.sh`. Zot serves HTTPS with a certificate signed by it, which the Mac (and Docker Desktop) trust once `ca-cert.sh` has added the CA to the keychain.
+2. Add `127.0.0.1 kind-zot` to `/etc/hosts`, so `kind-zot:5002` works on the Mac as it does on the kind nodes and in pods.
+3. Set these in your bash profile:
+
+   ```bash
+   export KIND_EXTRAS="ca metrics registry zot"  # zot instead of mirror, keep registry for the splunk extra
+   export CORP_MIRROR=kind-zot:5002
+   export CORP_REGISTRY=kind-zot:5002
+   export CORP_REGISTRY_USER=admin               # the user that can push to Zot, anyone can pull
+   export CORP_REGISTRY_TOKEN=<a password>
+   export CORP_REGISTRY_CA=resources/CA.cer      # added to the custom-ca ConfigMap, so Flux trusts Zot
+   export CERTS=true                             # mounts custom-ca into the Flux controllers and addons
+   export IMAGE_PULL_SECRET_NAME=corp-registry   # if not already set
+   ```
+
+   Then set `mirrorRegistry: kind-zot:5002`, `registry: kind-zot:5002` and `imagePullSecretName` in the cluster's `cluster-config`, as for any corporate registry.
+4. Create the cluster with `bin/setup.sh --kind`, or `bin/kind-cluster.sh`. If the cluster exists, `kind-cluster.sh` starts Zot and applies any changed settings, but the nodes only use Zot if the cluster was created with the `mirror`, `registry` or `zot` extra, which mount the containerd `certs.d` directory.
+5. Push your own images, e.g. `make -C images/arc-runner login docker-push PLATFORMS=linux/arm64`, which builds the image with the Zot copy of its base image and pushes `kind-zot:5002/paulcarltondae/arc-runner`. Use `docker-push` rather than `push`: `push` builds in a buildx builder container, which can't resolve `kind-zot` or trust the CA.
+
+The nodes pull `kind-zot:5002/...` images from Zot, and also pull `docker.io` images through it when an image name doesn't use the mirror (`KIND_ZOT_MIRRORS`), falling back to Docker Hub if Zot fails. Set `DOCKERHUB_USER` and `DOCKERHUB_TOKEN` for Zot to use a higher Docker Hub rate limit. Other settings, e.g. the port and Zot version, are described in `resources/kind-extras/zot.sh`. Zot's configuration, certificate and `htpasswd` file are in `~/.kind/zot`, and `docker logs kind-zot` shows what it fetches.
+
+Limits:
+
+- An image path that exists on more than one upstream registry comes from the first of them, e.g. `kind-zot:5002/coredns/coredns` is Docker Hub's, not `registry.k8s.io`'s. Docker Hub official images need the `library/` prefix, e.g. `kind-zot:5002/library/nginx`.
+- Once Zot has an image, it serves its copy, so a tag that is moved upstream, e.g. `latest`, can be out of date. Use fixed tags, or delete the tag from Zot, e.g. `curl -u "${CORP_REGISTRY_USER}:${CORP_REGISTRY_TOKEN}" -X DELETE https://kind-zot:5002/v2/<repository>/manifests/<digest>`, so the next pull fetches it again.
+- `setup.sh` installs the flux-operator chart from `oci://kind-zot:5002/controlplaneio-fluxcd/charts/flux-operator`, before the cluster's Flux exists, so Helm on the Mac must trust the CA and resolve `kind-zot`, steps 1 and 2.
+
 Release values can use the cluster-config settings, e.g. `${dnsSuffix}`, `${clusterName}`, `${clusterType}` and `${ingressClassName}`, `nginx`, or `openshift-default` on crc, and the app's `config` settings. The otel app's `config` takes:
 
 | Setting | Default | Purpose |

@@ -24,7 +24,8 @@ function usage()
     echo "  KIND_LISTEN_ADDRESS: host address for ingress ports, default 127.0.0.1" >&2
     echo "  KIND_DATA_DIR: host directory for persistent volumes and audit logs, default \$HOME/.kind/<cluster name>" >&2
     echo "  KIND_EXTRAS: space separated list of extras in resources/kind-extras, default \"ca metrics registry mirror\"" >&2
-    echo "               available extras: ca, audit, metrics, registry, mirror, splunk" >&2
+    echo "               available extras: ca, audit, metrics, registry, mirror, zot, splunk" >&2
+    echo "               zot is a corporate mirror and registry, use it instead of registry and mirror, see README.md" >&2
     echo "If the cluster already exists, only the extras' ensure hooks are run, e.g. to push images to the local registry" >&2
 }
 

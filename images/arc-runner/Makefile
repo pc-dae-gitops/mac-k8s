@@ -17,7 +17,7 @@ BUILDER     ?= arc-runner-builder
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build push kind-push builder login clean
+.PHONY: help build push docker-push kind-push builder login clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | \
@@ -43,6 +43,10 @@ login: ## Log in to $(REGISTRY) (uses CORP_REGISTRY_USER/TOKEN, or NEXUS_USER/NE
 push: builder ## Build for $(PLATFORMS) and push to $(REGISTRY)
 	docker buildx build --builder $(BUILDER) --platform $(PLATFORMS) $(BUILD_ARGS) --push \
 		-t $(IMAGE):$(TAG) -t $(IMAGE):latest .
+
+docker-push: build ## Build into Docker and push with docker push, e.g. to Zot on kind, which the buildx builder can't reach
+	docker push $(IMAGE):$(TAG)
+	docker push $(IMAGE):latest
 
 kind-push: ## Build and push the image to the local kind registry (localhost:$(KIND_REGISTRY_PORT))
 	docker buildx build --load --provenance=false $(BUILD_ARGS) -t $(KIND_IMAGE) .
