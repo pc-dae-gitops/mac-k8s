@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+
+# Raises an issue on this repository for the Claude agent to fix a failure, labelled claude and claude-monitor. The
+# agent starts on the new issue, it was opened by its own GitHub App. If an open claude-monitor issue already has the
+# same title, the failure is added to it as a comment, which starts the agent on it again, instead of a new issue.
+# Refuses when CLAUDE_MONITOR_MAX_OPEN_ISSUES claude-monitor issues are already open, so a broken run can't flood the
+# repository: say so in the outcome, a human looks at the open ones.
+# usage: monitor-issue <title> <body file, - for stdin>
+# Version: 1.0
+
+set -euo pipefail
+
+if [[ $# -ne 2 ]]; then
+    echo "usage: monitor-issue <title> <body file, - for stdin>" >&2
+    exit 2
+fi
+title="$1"
+body="$(cat "$2")"
+label="${CLAUDE_MONITOR_LABEL:-claude-monitor}"
+agent_label="${CLAUDE_AGENT_LABEL:-claude}"
+max_open="${CLAUDE_MONITOR_MAX_OPEN_ISSUES:-5}"
+repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is not set}"
+run_url="${GITHUB_SERVER_URL:-https://github.com}/${repo}/actions/runs/${GITHUB_RUN_ID:-0}"
+
+open="$(gh issue list --repo "${repo}" --label "${label}" --state open --limit 100 --json number,title)"
+existing="$(jq -r --arg title "${title}" 'map(select(.title == $title)) | .[0].number // empty' <<<"${open}")"
+if [[ -n "${existing}" ]]; then
+    printf '%s\n\n---\nAnother failure, found by the Claude monitor, %s\n<!-- claude-monitor -->\n' "${body}" "${run_url}" |
+        monitor-comment "${existing}" - --agent
+    exit 0
+fi
+if [[ "$(jq length <<<"${open}")" -ge "${max_open}" ]]; then
+    echo "monitor-issue: ${max_open} ${label} issues are already open, the most allowed. Raise no more, say so in the" >&2
+    echo "outcome, so a human looks at them." >&2
+    exit 1
+fi
+
+# Opened without the agent's label and labelled after, so the agent starts once, on the issue being opened: the
+# workflow ignores its own App adding a label
+url="$(printf '%s\n\n---\nRaised by the Claude monitor, %s\n<!-- claude-monitor -->\n' "${body}" "${run_url}" |
+    gh issue create --repo "${repo}" --title "${title}" --label "${label}" --body-file -)"
+gh issue edit "${url}" --repo "${repo}" --add-label "${agent_label}" >/dev/null
+echo "${url}"

@@ -23,6 +23,7 @@ jobs:
       arc_runners_chart: ${{ steps.changes.outputs.arc_runners_chart }}
       arc_runner_image: ${{ steps.changes.outputs.arc_runner_image }}
       workflows: ${{ steps.changes.outputs.workflows }}
+      claude_actions: ${{ steps.changes.outputs.claude_actions }}
       ci_scripts: ${{ steps.changes.outputs.ci_scripts }}
     steps:
       - uses: actions/checkout@v4
@@ -58,6 +59,14 @@ jobs:
       - run: bin/ci-tools.sh actionlint shellcheck
       - name: actionlint
         run: PATH="${HOME}/.local/bin:${PATH}" actionlint
+
+  claude-actions:
+    needs: changes
+    if: needs.changes.outputs.claude_actions == 'true'
+    runs-on: pc-dae-gitops-mac-k8s-runners
+    steps:
+      - uses: actions/checkout@v4
+      - run: bin/ci-claude-actions.sh
 
   ci-scripts:
     needs: changes

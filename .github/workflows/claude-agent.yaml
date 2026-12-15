@@ -22,8 +22,9 @@
 #
 # The agent answers questions with comments and makes changes with pull requests from claude/ branches. It never
 # merges, the merge job merges the agent's pull requests once a human with write access has approved them, the default
-# branch's ruleset requires the approval. Only people who can write to the repository, and the agents of the other
-# repositories, can start it, the authorise job checks, it can read the cluster its runner is in.
+# branch's ruleset requires the approval. Only people who can write to the repository, the agents of the other
+# repositories, the Claude reviewer and the Claude monitor can start it, the authorise job checks, it can read the
+# cluster its runner is in.
 name: Claude agent
 
 on:
@@ -104,6 +105,12 @@ jobs:
           (github.event.action == 'labeled' && github.event.label.name == inputs.label-trigger)
         )
       ) || (
+        github.event_name == 'issue_comment' &&
+        github.event.comment.user.login == format('{0}[bot]', inputs.app-slug) &&
+        contains(github.event.comment.body, '<!-- claude-monitor -->') &&
+        (contains(github.event.issue.labels.*.name, inputs.label-trigger) ||
+          (github.event.issue.pull_request && github.event.issue.user.login == format('{0}[bot]', inputs.app-slug)))
+      ) || (
         (github.event_name == 'issue_comment' || github.event_name == 'pull_request_review_comment') &&
         github.event.comment.user.login != format('{0}[bot]', inputs.app-slug) &&
         (
@@ -135,12 +142,14 @@ jobs:
           EVENT: ${{ github.event_name }}
           ACTION: ${{ github.event.action }}
           REVIEW_BODY: ${{ github.event.review.body }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
         run: |
-          # Issues the other repositories' agents raise, and the reviews claude-reviewer.yaml posts, marked in their
-          # body, the bot has no repository permission to check
+          # Issues the other repositories' agents and the Claude monitor raise, the reviews claude-reviewer.yaml posts
+          # and the monitor's hand-off comments, marked in their body, the bot has no repository permission to check
           if [[ "${ACTOR}" == "${AGENT_BOT}" ]]; then
             if [[ "${EVENT}" == "issues" && "${ACTION}" == "opened" ]] ||
-               [[ "${EVENT}" == "pull_request_review" && "${REVIEW_BODY}" == *"<!-- claude-reviewer -->"* ]]; then
+               [[ "${EVENT}" == "pull_request_review" && "${REVIEW_BODY}" == *"<!-- claude-reviewer -->"* ]] ||
+               [[ "${EVENT}" == "issue_comment" && "${COMMENT_BODY}" == *"<!-- claude-monitor -->"* ]]; then
               allowed=true
             else
               allowed=false
