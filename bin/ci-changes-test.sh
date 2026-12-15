@@ -2,7 +2,7 @@
 
 # Tests bin/ci-changes.sh on commits in a scratch git repository, checking its output for each kind of change.
 # Usage: bin/ci-changes-test.sh
-# Version: 1.0
+# Version: 1.1
 
 set -euo pipefail
 
@@ -39,41 +39,45 @@ function expect() {
 }
 
 function outputs() {
-    printf 'arc_runners_chart=%s\narc_runner_image=%s\nworkflows=%s\nci_scripts=%s' "$@"
+    printf 'arc_runners_chart=%s\narc_runner_image=%s\nworkflows=%s\nclaude_actions=%s\nci_scripts=%s' "$@"
 }
 
 base="$(commit README.md)"
 head="$(commit README.md)"
-expect "${base}" "${head}" "$(outputs false false false false)"
+expect "${base}" "${head}" "$(outputs false false false false false)"
 
 base="${head}"
 head="$(commit local-cluster/apps/arc-runners/chart/values.yaml)"
-expect "${base}" "${head}" "$(outputs true false false false)"
+expect "${base}" "${head}" "$(outputs true false false false false)"
 
 base="${head}"
 head="$(commit images/arc-runner/Dockerfile)"
-expect "${base}" "${head}" "$(outputs false true false false)"
+expect "${base}" "${head}" "$(outputs false true false false false)"
 
 base="${head}"
 head="$(commit .github/workflows/claude.yaml)"
-expect "${base}" "${head}" "$(outputs false false true false)"
+expect "${base}" "${head}" "$(outputs false false true false false)"
+
+base="${head}"
+head="$(commit .github/actions/claude-monitor/rerun-run)"
+expect "${base}" "${head}" "$(outputs false false true true false)"
 
 base="${head}"
 head="$(commit .github/actionlint.yaml)"
-expect "${base}" "${head}" "$(outputs false false true false)"
+expect "${base}" "${head}" "$(outputs false false true false false)"
 
 base="${head}"
 head="$(commit bin/ci-changes.sh)"
-expect "${base}" "${head}" "$(outputs true true true true)"
+expect "${base}" "${head}" "$(outputs true true true true true)"
 
 # Other scripts in bin aren't the CI scripts
 base="${head}"
 head="$(commit bin/deploy-apps.sh)"
-expect "${base}" "${head}" "$(outputs false false false false)"
+expect "${base}" "${head}" "$(outputs false false false false false)"
 
 # A new branch's push, with no base, checks everything in the repository
-expect 0000000000000000000000000000000000000000 "${head}" "$(outputs true true true true)"
-expect 1111111111111111111111111111111111111111 "${head}" "$(outputs true true true true)"
+expect 0000000000000000000000000000000000000000 "${head}" "$(outputs true true true true true)"
+expect 1111111111111111111111111111111111111111 "${head}" "$(outputs true true true true true)"
 
 if [[ "${failures}" -gt 0 ]]; then
     echo "${failures} test(s) failed" >&2

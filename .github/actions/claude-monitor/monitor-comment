@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+
+# Comments on an issue or pull request of this repository, to explain a failure.
+# usage: monitor-comment <number> <body file, - for stdin> [--agent]
+# --agent hands the failure to the Claude agent: the comment carries the monitor's marker, <!-- claude-monitor -->,
+# which starts the agent on its own pull requests and on issues labelled claude. Refused once the issue or pull request
+# has CLAUDE_MONITOR_MAX_HANDOFFS of the monitor's comments, so the agent and the monitor can't loop: comment without
+# --agent instead, for a human.
+# Version: 1.0
+
+set -euo pipefail
+
+if [[ $# -lt 2 || $# -gt 3 || ! "$1" =~ ^[0-9]+$ || ( $# -eq 3 && "$3" != "--agent" ) ]]; then
+    echo "usage: monitor-comment <number> <body file, - for stdin> [--agent]" >&2
+    exit 2
+fi
+number="$1"
+body="$(cat "$2")"
+repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is not set}"
+max_handoffs="${CLAUDE_MONITOR_MAX_HANDOFFS:-3}"
+marker='<!-- claude-monitor -->'
+
+if [[ "${3:-}" == "--agent" ]]; then
+    handoffs="$(gh api --paginate "repos/${repo}/issues/${number}/comments?per_page=100" --jq '.[].body' |
+        grep -cF "${marker}" || true)"
+    if [[ "${handoffs}" -ge "${max_handoffs}" ]]; then
+        echo "monitor-comment: #${number} already has ${handoffs} of the monitor's hand-offs, the most is ${max_handoffs}." >&2
+        echo "Comment without --agent, for a human." >&2
+        exit 1
+    fi
+    [[ "${body}" == *"${marker}"* ]] || body="${body}
+
+${marker}"
+else
+    # Without the marker, so it doesn't start the agent
+    body="${body//${marker}/}"
+fi
+gh issue comment "${number}" --repo "${repo}" --body "${body}"

@@ -205,14 +205,16 @@ runs:
                 "${ISSUE_IS_PR}" == "true" && "${ISSUE_AUTHOR}" == "${AGENT_BOT}" ]]; then
           # A comment on the agent's own pull request, it's for the agent, no trigger phrase needed
           prompt="A new comment has been added to your pull request #${ISSUE_NUMBER} in ${GITHUB_REPOSITORY}. Read the conversation with
-        gh pr view ${ISSUE_NUMBER} --comments, and its reviews with pr-review-comments ${ISSUE_NUMBER}, and act on the latest comment from a human.
+        gh pr view ${ISSUE_NUMBER} --comments, and its reviews with pr-review-comments ${ISSUE_NUMBER}, and act on the latest comment from a human,
+        or from the Claude monitor, its comments end with <!-- claude-monitor --> and report a failed workflow run.
         Follow the policy in your user instructions. If it asks for a change, make it on the pull request's branch, commit and
         push to it, then reply with gh pr comment ${ISSUE_NUMBER} --body-file."
         elif [[ "${GITHUB_EVENT_NAME}" == "issue_comment" && "${COMMENT_BODY}" != *"${TRIGGER}"* &&
                 ",${ISSUE_LABELS}," == *",${LABEL},"* ]]; then
           # A comment on an issue with the label, no trigger phrase needed while the label is on it
           prompt="A new comment has been added to issue #${ISSUE_NUMBER} in ${GITHUB_REPOSITORY}, which has the ${LABEL} label. Read the
-        issue and its comments with gh issue view ${ISSUE_NUMBER} --comments, and act on the latest comment from a human.
+        issue and its comments with gh issue view ${ISSUE_NUMBER} --comments, and act on the latest comment from a human,
+        or from the Claude monitor, its comments end with <!-- claude-monitor --> and report a failed workflow run.
         Follow the policy in your user instructions, and reply with a comment on the issue, or a pull request if it asks for a change."
         fi
         {

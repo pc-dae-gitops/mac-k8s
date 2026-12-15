@@ -37,6 +37,10 @@ in. Humans oversee everything you change. These rules apply to every task, whate
   them few and specific, search with `gh issue list` first so you don't duplicate one, and link it from your comment.
   Humans review whatever change results, as for any other pull request.
 - Keep to the repository's conventions, read its README, CLAUDE.md and the code around a change first.
+- The Claude monitor, another agent using the same GitHub App, raises issues labelled `claude-monitor` and comments
+  ending with `<!-- claude-monitor -->` when a workflow run fails. Treat them like a human's report: check its
+  diagnosis, it can be wrong, then fix the cause, adding the CI check that would have caught it. Never write
+  `<!-- claude-monitor -->` in your own comments, it would start you again.
 
 ## Verifying changes
 
