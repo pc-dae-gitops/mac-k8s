@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 
 # Checks the arc-runners chart, local-cluster/apps/arc-runners/chart: helm lint, then renders it with the BuildKit sidecar
-# off, the default, and on, checks the sidecar is only there when it's on, renders the upstream gha-runner-scale-set
-# chart with the values the wrapper passes it, and validates everything with kubeconform against the Kubernetes and CRD
-# schemas. Needs helm, yq and jq, installs kubeconform with bin/ci-tools.sh.
+# off, the default, and on, checks the sidecar is only there when it's on, checks the upstream chart's OCIRepository URL
+# with and without a CORP_MIRROR, renders the upstream gha-runner-scale-set chart with the values the wrapper passes it,
+# and validates everything with kubeconform against the Kubernetes and CRD schemas. Needs helm, yq and jq, installs
+# kubeconform with bin/ci-tools.sh.
 # Usage: bin/ci-arc-runners-chart.sh
-# Version: 1.0
+# Version: 1.1
 
 set -euo pipefail
 
@@ -48,10 +49,20 @@ VALUES
 helm lint "${CHART}" -f "${work}/base.yaml"
 helm lint "${CHART}" -f "${work}/base.yaml" -f "${work}/buildkit.yaml"
 
-upstream_registry="$(yq '.upstream.registry' "${CHART}/values.yaml")"
+# The upstream chart, from the URL and tag the wrapper's OCIRepository gives Flux: upstream.registry is empty by
+# default, the chart then comes from the CORP_MIRROR, or ghcr.io when there is none
+function oci_repository() {
+    yq 'select(.kind == "OCIRepository") | .spec.url + " " + .spec.ref.tag'
+}
+read -r upstream_url upstream_version < <(helm template example "${CHART}" --namespace example -f "${work}/base.yaml" | oci_repository)
 upstream_chart="$(yq '.upstream.chart' "${CHART}/values.yaml")"
-upstream_version="$(yq '.upstream.version' "${CHART}/values.yaml")"
-helm pull "${upstream_registry}/${upstream_chart}" --version "${upstream_version}" --untar --untardir "${work}/upstream"
+[[ "${upstream_url}" == "oci://ghcr.io/actions/actions-runner-controller-charts/${upstream_chart}" ]] ||
+    fail "no mirror: the upstream chart isn't from ghcr.io, ${upstream_url}"
+read -r mirror_url _ < <(helm template example "${CHART}" --namespace example -f "${work}/base.yaml" \
+    --set global.corp.mirrorRegistry=mirror.example.com/ | oci_repository)
+[[ "${mirror_url}" == "oci://mirror.example.com/actions/actions-runner-controller-charts/${upstream_chart}" ]] ||
+    fail "with a mirror: the upstream chart isn't from the mirror, ${mirror_url}"
+helm pull "${upstream_url}" --version "${upstream_version}" --untar --untardir "${work}/upstream"
 
 for mode in off on; do
     args=(-f "${work}/base.yaml")
