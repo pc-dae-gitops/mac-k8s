@@ -55,7 +55,9 @@ helm template --debug debug-pod "${chart_path}" \
   --set namespace="${NAMESPACE:-default}" \
   --set serviceAccount="${SA:-default}" \
   --set node="${NODE_NAME:-}" \
-  --set secContext="${SEC_CONTEXT:-}" > /tmp/debug-$$.yaml
+  --set secContext="${SEC_CONTEXT:-}" \
+  --set registry="${CORP_REGISTRY:-${CORP_MIRROR:-}}" \
+  --set imagePullSecretName="${IMAGE_PULL_SECRET_NAME:-}" > /tmp/debug-$$.yaml
 
 if [ -n "${apply:-}" ];then
   kubectl delete deployment -n "${NAMESPACE:-default}" debug-pod --ignore-not-found=true

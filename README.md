@@ -50,6 +50,39 @@ The ResourceSet creates the `<app>` GitRepository in `flux-system`, which the `T
 
 The app releases get the same corporate environment settings as the core addons, see `local-cluster/core/charts/lib/addon-lib`. The `local-cluster/templates/helm-release` HelmRelease passes `cluster-config`'s `mirrorRegistry`, `imagePullSecretName`, `proxy` and `certs` to every release as `global.corp` values. `deploy-apps.sh` creates the image pull secret and the `proxy-config` and `custom-ca` ConfigMaps in each app namespace, as `setup.sh` does for the core addon namespaces. Run it again after changing `proxy.yaml` or `root-ca.crt`. The observability charts use the settings as described in the observability repository's [obs-lib](https://github.com/pc-dae/observability/tree/develop/lib/obs-lib/README.md). Charts that don't use them ignore them.
 
+### Registries
+
+Two settings, in your bash profile, say where images and OCI charts come from. Both may name the same host.
+
+| Variable | Meaning |
+| --- | --- |
+| `CORP_MIRROR`, `CORP_MIRROR_USER`, `CORP_MIRROR_TOKEN` | A single pull-through mirror for public images and charts. It keeps the upstream image path, so a pull of `<mirror>/paulcarltondae/debug-pod` makes the mirror fetch `docker.io/paulcarltondae/debug-pod`, and `<mirror>/actions/gha-runner-scale-set-controller` is `ghcr.io/actions/...` |
+| `CORP_REGISTRY`, `CORP_REGISTRY_USER`, `CORP_REGISTRY_TOKEN` | The organisation's own registry, for the images this repository builds, `paulcarltondae/arc-runner` and `paulcarltondae/debug-pod` |
+
+| Set | Public images and OCI charts | Own images (arc-runner, debug-pod) |
+| --- | --- | --- |
+| neither | upstream (Docker Hub, `ghcr.io`, ...) | Docker Hub |
+| `CORP_MIRROR` | `<mirror>/...` | `<mirror>/paulcarltondae/...`, the mirror fetches them from Docker Hub |
+| `CORP_REGISTRY` | upstream | `<registry>/paulcarltondae/...` |
+| both, or the same host | `<mirror>/...` | `<registry>/paulcarltondae/...` |
+
+Credentials: `setup.sh` and `deploy-apps.sh` create one pull secret, `IMAGE_PULL_SECRET_NAME`, in every addon and app namespace, with an `auths` entry for each host set (or Docker Hub, with `DOCKERHUB_USER` and `DOCKERHUB_TOKEN`, if neither). The same secret authenticates the Flux `OCIRepository` objects that fetch the ARC charts from the mirror, is the `imagePullSecrets` of the ARC controller, listener and runner pods, and of the consul, debug and addon pods. `setup.sh` also runs `helm registry login` for each host, for the flux-operator chart. The cluster's `cluster-config` ConfigMap, in the configuration repository, needs `mirrorRegistry`, `imagePullSecretName` and, new, `registry` (the `CORP_REGISTRY` host). The HelmRelease templates pass them to the charts as `global.corp.mirrorRegistry`, `.imagePullSecretName` and `.registry`.
+
+How the pieces use them:
+
+- `arc-runners`: the runner image is `runnerImage` if set, else `<registry or mirror>/<runnerImageRepository>:<runnerImageTag>`. The upstream chart's `OCIRepository` follows the mirror unless `upstream.registry` is set, with `upstream.secretRef`, or the pull secret, as its credentials.
+- `arc-runners-controller`: the same, and the controller image, which it also uses for the listener pods, follows the mirror unless `image.repository` is set.
+- `images/arc-runner`: `make push` pushes to `CORP_REGISTRY` and `make login` uses `CORP_REGISTRY_USER`/`CORP_REGISTRY_TOKEN`. The Dockerfile's base image is the mirror's copy when `CORP_MIRROR` is set, override with `BASE_IMAGE`. The tool downloads (GitHub, go.dev, nodejs.org, Maven Central, dl.k8s.io) are still direct, a network that blocks them can't build the image yet.
+- `bin/debug.sh` sets the debug chart's `registry` and `imagePullSecretName` from `CORP_REGISTRY` (else `CORP_MIRROR`) and `IMAGE_PULL_SECRET_NAME`.
+
+Known gaps: the core addons' and consul's Helm chart repositories (`https://` `HelmRepository` objects) are not mirrored, only OCI charts are.
+
+Check the charts without a cluster, for each combination above, rendering them with `helm template` and checking every image, OCI chart URL and pod spec:
+
+```bash
+bin/check-registries.sh
+```
+
 Release values can use the cluster-config settings, e.g. `${dnsSuffix}`, `${clusterName}`, `${clusterType}` and `${ingressClassName}`, `nginx`, or `openshift-default` on crc, and the app's `config` settings. The otel app's `config` takes:
 
 | Setting | Default | Purpose |

@@ -1,7 +1,21 @@
-# Upstream OCI chart source. Override the registry to use a corporate mirror.
+# Values automatically supplied by the shared HelmRelease path, global.corp.mirrorRegistry (CORP_MIRROR) and
+# global.corp.imagePullSecretName.
+global: {}
+# Optional pull secret. If empty, global.corp.imagePullSecretName is used.
+imagePullSecretName: ""
+
+# The controller image, which the controller also uses for the listener pods. Empty means
+# <global.corp.mirrorRegistry, or ghcr.io>/actions/gha-runner-scale-set-controller. The tag is the chart's appVersion.
+image:
+  repository: ""
+
+# Upstream OCI chart source. By default the registry follows the corporate mirror.
 upstream:
-  # OCI registry containing the Actions Runner Controller charts.
-  registry: oci://ghcr.io/actions/actions-runner-controller-charts
+  # OCI registry containing the Actions Runner Controller charts. Empty means
+  # oci://<global.corp.mirrorRegistry, or ghcr.io>/actions/actions-runner-controller-charts
+  registry: ""
+  # Secret for the OCIRepository, defaults to the image pull secret when there is a mirror
+  secretRef: ""
   # Upstream controller chart name.
   chart: gha-runner-scale-set-controller
   # Upstream chart version/tag.

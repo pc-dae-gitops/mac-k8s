@@ -48,6 +48,11 @@ spec:
       optional: true
     - kind: ConfigMap
       name: cluster-config
+      valuesKey: registry
+      targetPath: global.corp.registry
+      optional: true
+    - kind: ConfigMap
+      name: cluster-config
       valuesKey: imagePullSecretName
       targetPath: global.corp.imagePullSecretName
       optional: true
