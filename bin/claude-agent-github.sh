@@ -7,12 +7,14 @@
 # - the "Default branch: reviewed pull requests" ruleset, changes to the default branch only by pull request, with an
 #   approval from someone other than the last pusher, so the agent can't change it or merge its own pull requests.
 #   Repository admins can bypass it, so setup.sh and deploy-apps.sh can still push the cluster's generated files to a
-#   configuration repository
+#   configuration repository. It requires a code owner's approval, so only the humans named in the repository's
+#   .github/CODEOWNERS can approve, not the agent's GitHub App, which could otherwise approve someone else's pull
+#   request. The script warns when a repository has no CODEOWNERS, add one naming the humans, e.g. * @paul-carlton
 # - pull requests only from collaborators, people with write access, so a fork's pull request can't change a workflow to
 #   run its code on the repository's self-hosted runners. Anyone can still open issues, the agent ignores those from
 #   people who aren't owners, members or collaborators
 # - approval for the workflows of all external contributors' pull requests, as well
-# Version: 1.1
+# Version: 1.2
 # Author: Paul Carlton (mailto:paul.carlton@dae.mn)
 
 set -euo pipefail
@@ -73,7 +75,7 @@ function ruleset()
       {type: "pull_request", parameters: {
         required_approving_review_count: 1,
         dismiss_stale_reviews_on_push: true,
-        require_code_owner_review: false,
+        require_code_owner_review: true,
         require_last_push_approval: true,
         required_review_thread_resolution: false
       }}
@@ -95,6 +97,16 @@ function add_ruleset()
     return
   else
     echo "Add ruleset: ${repo}, ${ruleset_name}"
+  fi
+}
+
+function check_codeowners()
+{
+  local repo="$1"
+  if ! gh api "repos/${repo}/contents/.github/CODEOWNERS" --jq .path >/dev/null 2>&1 &&
+     ! gh api "repos/${repo}/contents/CODEOWNERS" --jq .path >/dev/null 2>&1; then
+    echo "Warning: ${repo} has no CODEOWNERS on its default branch, the ruleset's code owner review has no owners to" \
+      "require, so any approval counts, including the agent's App's. Add .github/CODEOWNERS naming the humans" >&2
   fi
 }
 
@@ -128,5 +140,6 @@ for repo in "${repos[@]}"; do
     add_secrets "${repo}"
   fi
   add_ruleset "${repo}"
+  check_codeowners "${repo}"
   restrict_pull_requests "${repo}"
 done
