@@ -92,7 +92,7 @@ jobs:
     if: >-
       github.event_name != 'workflow_run' ||
       contains(fromJSON('["failure", "timed_out", "startup_failure"]'), github.event.workflow_run.conclusion)
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner != '' && inputs.runner || format('claude-{0}-{1}', github.repository_owner, github.event.repository.name) }}
     timeout-minutes: 5
     outputs:
       count: ${{ steps.find.outputs.count }}
