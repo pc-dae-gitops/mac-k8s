@@ -84,6 +84,42 @@ spec:
           runAsNonRoot: true
           runAsUser: {{ .Values.runner.uid }}
           fsGroup: {{ .Values.runner.fsGroup }}
+{{- with .Values.runner.buildkit }}
+{{- if .enabled }}
+        initContainers:
+          # Native sidecar, see runner.buildkit in values.yaml
+          - name: buildkit
+            image: {{ .image | quote }}
+            restartPolicy: Always
+            args:
+              - --addr
+              - {{ printf "tcp://127.0.0.1:%v" .port | quote }}
+              - --oci-worker-no-process-sandbox
+            securityContext:
+              runAsUser: {{ .uid }}
+              runAsGroup: {{ .uid }}
+              seccompProfile:
+                type: Unconfined
+              appArmorProfile:
+                type: Unconfined
+            startupProbe:
+              exec:
+                command:
+                  - buildctl
+                  - --addr
+                  - {{ printf "tcp://127.0.0.1:%v" .port | quote }}
+                  - debug
+                  - workers
+              periodSeconds: 2
+              timeoutSeconds: 10
+              failureThreshold: 60
+            resources:
+{{ toYaml .resources | indent 14 }}
+            volumeMounts:
+              - name: buildkit
+                mountPath: {{ printf "/home/user/.local/share/buildkit" | quote }}
+{{- end }}
+{{- end }}
         containers:
           - name: runner
             image: {{ .Values.runnerImage | quote }}
@@ -114,6 +150,10 @@ spec:
                 value: {{ .Values.runner.env.printLogToStdout | quote }}
               - name: ACTIONS_RUNNER_REGION
                 value: {{ .Values.region | quote }}
+{{- if .Values.runner.buildkit.enabled }}
+              - name: BUILDKIT_HOST
+                value: {{ printf "tcp://127.0.0.1:%v" .Values.runner.buildkit.port | quote }}
+{{- end }}
 {{- with .Values.runner.extraEnv }}
 {{ toYaml . | indent 14 }}
 {{- end }}
@@ -170,6 +210,11 @@ spec:
                 readOnly: true
 {{- end }}
         volumes:
+{{- if .Values.runner.buildkit.enabled }}
+          - name: buildkit
+            emptyDir:
+              sizeLimit: {{ .Values.runner.buildkit.cacheSize }}
+{{- end }}
 {{- if .Values.customCA.enabled }}
           - name: custom-ca
             configMap:

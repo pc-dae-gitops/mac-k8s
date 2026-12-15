@@ -126,6 +126,41 @@ it, a kind cluster's isn't. An EKS target cluster always uses its own in-cluster
 `local-cluster/apps/arc-runners-controller` and `local-cluster/apps/arc-runners` deploy GitHub Actions Runner
 Controller and runner scale sets as apps, see `local-cluster/core/charts/lib/addon-lib/README.md` for an example.
 
+### Building images on the CD runners
+
+The runner pods have no Docker daemon, `containerMode.type: none`. The scale sets that publish images, aws-eks-voters's
+`cd-*` apps, turn on `runner.buildkit.enabled` in the arc-runners chart, which adds a rootless BuildKit daemon to the
+runner pod, a native sidecar listening on `127.0.0.1:1234`, and sets `BUILDKIT_HOST` in the runner. It isn't
+privileged, but it has unconfined seccomp and AppArmor profiles, for its user namespace. The other scale sets don't get
+it. They need runner image 0.5.0 or later, which has the docker CLI and the buildx plugin. A job builds and pushes
+multi-platform images with buildx's remote driver:
+
+```bash
+docker buildx create --name buildkit --driver remote "${BUILDKIT_HOST}" --use
+docker login --username "${DOCKERHUB_USERNAME}" --password-stdin <<< "${DOCKERHUB_TOKEN}"
+docker buildx build --platform linux/amd64,linux/arm64 --push -t docker.io/<user>/<image>:<tag> .
+```
+
+`docker login` works without a daemon, it writes `~/.docker/config.json`, which buildx uses for the push. Don't use
+`docker/setup-qemu-action`, it runs a privileged container, which needs a daemon, nor `docker/setup-buildx-action`'s
+default driver, `docker-container`. BuildKit emulates the other platform with the nodes' kernel's QEMU binfmt handlers:
+Docker Desktop's VM, kind's host on a Mac, registers them. On other nodes, register them with
+`docker run --privileged --rm tonistiigi/binfmt --install all` on each node's host.
+
+`bin/ci-arc-runners-chart.sh` and `bin/ci-arc-runner-image.sh` check the chart and the image, see CI below.
+
+### CI
+
+`.github/workflows/ci.yaml` runs on pull requests and pushes to `main`, on the `pc-dae-gitops-mac-k8s-runners` scale
+set. `bin/ci-changes.sh` works out what a change touches and CI runs the checks for it:
+
+| Change | Check |
+| --- | --- |
+| `local-cluster/apps/arc-runners` | `bin/ci-arc-runners-chart.sh`: `helm lint`, `helm template` with BuildKit off and on, through the upstream chart, `kubeconform`, and checks the sidecar is only there when it's on |
+| `images/arc-runner` | `bin/ci-arc-runner-image.sh`: `hadolint`, the pinned docker CLI and buildx downloads for amd64 and arm64, and a `docker login` without a daemon |
+| `.github/workflows`, `.github/actions` | `actionlint`, with the runner labels in `.github/actionlint.yaml` |
+| `bin/ci-*.sh`, `ci.yaml` | all of the above, `shellcheck` and `bin/ci-changes-test.sh` |
+
 ## Claude agent
 
 A repository's Claude agent answers its issues and makes the changes they ask for, with pull requests that a human
@@ -138,7 +173,7 @@ runner in the cluster, so it can diagnose the cluster's problems.
 | `.github/workflows/claude-agent.yaml` | The reusable workflow. The `agent` job runs the agent, the `merge` job merges the agent's pull requests once a human approves them |
 | `.github/actions/claude-agent` | The composite action the `agent` job runs: gets the agent's GitHub tokens, installs its policy, `agent-policy.md`, as `~/.claude/CLAUDE.md`, and runs claude-code-action |
 | `local-cluster/apps/arc-runners` | The `claude-<owner>-<repository>` runner scale sets, with `clusterReader`, `runner.envFromSecrets` and `runner.serviceAccountName: claude-runner-sa` |
-| `images/arc-runner` | The runner image, with kubectl, flux, helm, gh and openssl, and JDK 21, Maven, Go, Node.js and a C compiler to build and test changes. and `sudo`, which works only on the Claude runners, so the agent installs other tools it needs |
+| `images/arc-runner` | The runner image, with kubectl, flux, helm, gh, openssl and the docker CLI and buildx, and JDK 21, Maven, Go, Node.js and a C compiler to build and test changes. and `sudo`, which works only on the Claude runners, so the agent installs other tools it needs |
 | `bin/claude-agent-github.sh` | Adds the GitHub App's secrets, the default branch ruleset and the pull request restrictions to the repositories |
 
 How it works:

@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+
+# Tests bin/ci-changes.sh on commits in a scratch git repository, checking its output for each kind of change.
+# Usage: bin/ci-changes-test.sh
+# Version: 1.0
+
+set -euo pipefail
+
+ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." &>/dev/null && pwd)"
+CHANGES="${ROOT_DIR}/bin/ci-changes.sh"
+
+work="$(mktemp -d)"
+trap 'rm -rf "${work}"' EXIT
+cd "${work}"
+git init -q
+git config user.email ci@example.com
+git config user.name ci
+
+failures=0
+function commit() {
+    for file in "$@"; do
+        mkdir -p "$(dirname "${file}")"
+        echo "${RANDOM}" >> "${file}"
+    done
+    git add -A
+    git commit -qm change
+    git rev-parse HEAD
+}
+
+# expect <base> <head> <expected output, one line per name=value>
+function expect() {
+    local got
+    got="$("${CHANGES}" "$1" "$2")"
+    if [[ "${got}" != "$3" ]]; then
+        echo "FAIL: ${CHANGES} $1 $2" >&2
+        diff <(echo "$3") <(echo "${got}") >&2 || true
+        failures=$((failures + 1))
+    fi
+}
+
+function outputs() {
+    printf 'arc_runners_chart=%s\narc_runner_image=%s\nworkflows=%s\nci_scripts=%s' "$@"
+}
+
+base="$(commit README.md)"
+head="$(commit README.md)"
+expect "${base}" "${head}" "$(outputs false false false false)"
+
+base="${head}"
+head="$(commit local-cluster/apps/arc-runners/chart/values.yaml)"
+expect "${base}" "${head}" "$(outputs true false false false)"
+
+base="${head}"
+head="$(commit images/arc-runner/Dockerfile)"
+expect "${base}" "${head}" "$(outputs false true false false)"
+
+base="${head}"
+head="$(commit .github/workflows/claude.yaml)"
+expect "${base}" "${head}" "$(outputs false false true false)"
+
+base="${head}"
+head="$(commit .github/actionlint.yaml)"
+expect "${base}" "${head}" "$(outputs false false true false)"
+
+base="${head}"
+head="$(commit bin/ci-changes.sh)"
+expect "${base}" "${head}" "$(outputs true true true true)"
+
+# Other scripts in bin aren't the CI scripts
+base="${head}"
+head="$(commit bin/deploy-apps.sh)"
+expect "${base}" "${head}" "$(outputs false false false false)"
+
+# A new branch's push, with no base, checks everything in the repository
+expect 0000000000000000000000000000000000000000 "${head}" "$(outputs true true true true)"
+expect 1111111111111111111111111111111111111111 "${head}" "$(outputs true true true true)"
+
+if [[ "${failures}" -gt 0 ]]; then
+    echo "${failures} test(s) failed" >&2
+    exit 1
+fi
+echo "bin/ci-changes.sh tests passed"

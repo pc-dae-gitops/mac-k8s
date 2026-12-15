@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+
+# Checks the arc-runner image, images/arc-runner: lints its Dockerfile with hadolint, and checks the pinned docker CLI and
+# buildx plugin it downloads exist for both of its platforms, linux/amd64 and linux/arm64, and run, with a client-side
+# docker login, which needs no Docker daemon, as in the runner pod. The CI runners have no Docker daemon to build the
+# image itself, build it with make in images/arc-runner. Installs hadolint with bin/ci-tools.sh.
+# Usage: bin/ci-arc-runner-image.sh
+# Version: 1.0
+
+set -euo pipefail
+
+ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." &>/dev/null && pwd)"
+DOCKERFILE="${ROOT_DIR}/images/arc-runner/Dockerfile"
+
+"${ROOT_DIR}/bin/ci-tools.sh" hadolint
+PATH="${HOME}/.local/bin:${PATH}"
+
+work="$(mktemp -d)"
+trap 'rm -rf "${work}"' EXIT
+
+echo "--- hadolint"
+hadolint --failure-threshold error "${DOCKERFILE}"
+
+function arg() {
+    sed -n "s/^ARG $1=//p" "${DOCKERFILE}" | head -1
+}
+docker_version="$(arg DOCKER_VERSION)"
+buildx_version="$(arg BUILDX_VERSION)"
+if [[ -z "${docker_version}" || -z "${buildx_version}" ]]; then
+    echo "FAIL: the Dockerfile doesn't pin DOCKER_VERSION and BUILDX_VERSION" >&2
+    exit 1
+fi
+
+echo "--- the docker CLI ${docker_version} and buildx ${buildx_version} downloads"
+for pair in amd64:x86_64 arm64:aarch64; do
+    tool_arch="${pair%%:*}"
+    docker_arch="${pair##*:}"
+    for url in "https://download.docker.com/linux/static/stable/${docker_arch}/docker-${docker_version}.tgz" \
+        "https://github.com/docker/buildx/releases/download/v${buildx_version}/buildx-v${buildx_version}.linux-${tool_arch}"; do
+        if ! curl -fsSLI -o /dev/null "${url}"; then
+            echo "FAIL: ${url} doesn't exist" >&2
+            exit 1
+        fi
+        echo "ok ${url}"
+    done
+done
+
+echo "--- the docker CLI and buildx run, as installed in the image"
+case "$(uname -m)" in
+    x86_64 | amd64) tool_arch=amd64; docker_arch=x86_64 ;;
+    aarch64 | arm64) tool_arch=arm64; docker_arch=aarch64 ;;
+    *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+mkdir -p "${work}/bin" "${work}/cli-plugins" "${work}/config"
+curl -fsSL "https://download.docker.com/linux/static/stable/${docker_arch}/docker-${docker_version}.tgz" |
+    tar -xz -C "${work}" docker/docker
+install -m 755 "${work}/docker/docker" "${work}/bin/docker"
+curl -fsSL -o "${work}/cli-plugins/docker-buildx" \
+    "https://github.com/docker/buildx/releases/download/v${buildx_version}/buildx-v${buildx_version}.linux-${tool_arch}"
+chmod 755 "${work}/cli-plugins/docker-buildx"
+printf '{"cliPluginsExtraDirs": ["%s"]}\n' "${work}/cli-plugins" > "${work}/config/config.json"
+export DOCKER_CONFIG="${work}/config"
+export DOCKER_HOST="unix://${work}/no-daemon.sock"
+"${work}/bin/docker" --version | grep -F "${docker_version}"
+"${work}/bin/docker" buildx version | grep -F "v${buildx_version}"
+# A remote builder needs no daemon
+"${work}/bin/docker" buildx create --name ci-remote --driver remote tcp://127.0.0.1:1 >/dev/null
+grep -q ci-remote <<<"$("${work}/bin/docker" buildx ls 2>/dev/null)"
+# docker login logs in client side when there's no daemon: bad credentials get the registry's answer, not a daemon error
+if login="$(printf 'not-a-token\n' | "${work}/bin/docker" login docker.io --username ci-not-a-user --password-stdin 2>&1)"; then
+    echo "FAIL: docker login succeeded with bad credentials" >&2
+    exit 1
+fi
+if ! grep -qi "unauthorized\|incorrect username or password" <<<"${login}"; then
+    echo "FAIL: docker login without a daemon didn't reach the registry: ${login}" >&2
+    exit 1
+fi
+echo "ok docker login without a daemon reaches the registry"
+
+echo "arc-runner image checks passed"

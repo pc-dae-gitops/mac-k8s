@@ -21,6 +21,11 @@ ARG JDK_VERSION=21.0.13.1+2
 ARG MAVEN_VERSION=3.9.16
 ARG GO_VERSION=1.26.12
 ARG NODE_VERSION=26.15.0
+# The docker CLI and buildx plugin, so CD jobs can log in to a registry and build and push images with the runner's
+# BuildKit sidecar, the arc-runners chart's runner.buildkit, through buildx's remote driver. There's no Docker daemon in
+# the runner pod, docker login works without one
+ARG DOCKER_VERSION=29.10.2
+ARG BUILDX_VERSION=0.39.1
 
 RUN apt-get update -y \
     && apt-get install -y --no-install-recommends ca-certificates curl unzip tar gzip xz-utils \
@@ -33,8 +38,8 @@ RUN case "${TARGETOS}" in \
       *) echo "unsupported operating system: ${TARGETOS}" >&2; exit 1 ;; \
     esac \
     && case "${TARGETARCH}" in \
-      amd64) RUNNER_ARCH=x64; TOOL_ARCH=amd64; JDK_ARCH=x64 ;; \
-      arm64) RUNNER_ARCH=arm64; TOOL_ARCH=arm64; JDK_ARCH=aarch64 ;; \
+      amd64) RUNNER_ARCH=x64; TOOL_ARCH=amd64; JDK_ARCH=x64; DOCKER_ARCH=x86_64 ;; \
+      arm64) RUNNER_ARCH=arm64; TOOL_ARCH=arm64; JDK_ARCH=aarch64; DOCKER_ARCH=aarch64 ;; \
       *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
     esac \
     && mkdir -p /opt/runner /opt/tools \
@@ -63,6 +68,14 @@ RUN case "${TARGETOS}" in \
       "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${TOOL_ARCH}.tar.gz" \
     && tar -xzf gh.tar.gz -C /tmp/downloads \
     && install -m 755 "gh_${GH_VERSION}_linux_${TOOL_ARCH}/bin/gh" /opt/tools/gh \
+    && curl -fsSL -o docker.tgz \
+      "https://download.docker.com/linux/static/stable/${DOCKER_ARCH}/docker-${DOCKER_VERSION}.tgz" \
+    && tar -xzf docker.tgz -C /tmp/downloads docker/docker \
+    && install -m 755 docker/docker /opt/tools/docker \
+    && mkdir -p /opt/cli-plugins \
+    && curl -fsSL -o /opt/cli-plugins/docker-buildx \
+      "https://github.com/docker/buildx/releases/download/v${BUILDX_VERSION}/buildx-v${BUILDX_VERSION}.linux-${TOOL_ARCH}" \
+    && chmod 755 /opt/cli-plugins/docker-buildx \
     && mkdir -p /opt/jdk /opt/maven /opt/go /opt/node \
     && curl -fsSL -o jdk.tar.gz \
       "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-$(echo "${JDK_VERSION}" | sed 's/+/%2B/')/OpenJDK21U-jdk_${JDK_ARCH}_linux_hotspot_$(echo "${JDK_VERSION}" | tr + _).tar.gz" \
@@ -123,7 +136,9 @@ RUN apt-get update -y \
     && git lfs install --system
 
 COPY --from=build /opt/runner/ /home/runner/
-COPY --from=build /opt/tools/helm /opt/tools/yq /opt/tools/kubectl /opt/tools/flux /opt/tools/gh /usr/local/bin/
+COPY --from=build /opt/tools/helm /opt/tools/yq /opt/tools/kubectl /opt/tools/flux /opt/tools/gh /opt/tools/docker \
+  /usr/local/bin/
+COPY --from=build /opt/cli-plugins/docker-buildx /usr/local/lib/docker/cli-plugins/docker-buildx
 COPY --from=build /opt/jdk/ /opt/jdk/
 COPY --from=build /opt/maven/ /opt/maven/
 COPY --from=build /opt/go/ /opt/go/

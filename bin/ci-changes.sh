@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+
+# Works out what a change affects, for the CI workflow, .github/workflows/ci.yaml. Prints name=value lines, true or
+# false, for $GITHUB_OUTPUT: arc_runners_chart (local-cluster/apps/arc-runners), arc_runner_image (images/arc-runner),
+# workflows (.github/workflows, .github/actions and .github/actionlint.yaml) and ci_scripts (bin/ci-*.sh). A change to the CI scripts or workflow
+# runs every check.
+# Usage: bin/ci-changes.sh <base commit> [<head commit>]
+# Version: 1.0
+
+set -euo pipefail
+
+BASE="${1:?usage: ${0} <base commit> [<head commit>]}"
+HEAD="${2:-HEAD}"
+
+# A new branch's push has an all zero base, or a base that isn't in the clone: check everything
+if [[ "${BASE}" =~ ^0+$ ]] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+    files="$(git ls-files)"
+else
+    files="$(git diff --name-only "${BASE}" "${HEAD}")"
+fi
+
+function changed() {
+    if grep -Eq "$1" <<<"${files}"; then echo true; else echo false; fi
+}
+
+ci="$(changed '^(bin/ci-[^/]*\.sh|\.github/workflows/ci\.yaml)$')"
+function check() {
+    if [[ "${ci}" == "true" ]]; then echo true; else changed "$1"; fi
+}
+
+echo "arc_runners_chart=$(check '^local-cluster/apps/arc-runners/')"
+echo "arc_runner_image=$(check '^images/arc-runner/')"
+echo "workflows=$(check '^\.github/(workflows/|actions/|actionlint\.yaml$)')"
+echo "ci_scripts=${ci}"
