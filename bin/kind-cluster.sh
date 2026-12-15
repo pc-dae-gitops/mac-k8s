@@ -24,7 +24,8 @@ function usage()
     echo "  KIND_LISTEN_ADDRESS: host address for ingress ports, default 127.0.0.1" >&2
     echo "  KIND_DATA_DIR: host directory for persistent volumes and audit logs, default \$HOME/.kind/<cluster name>" >&2
     echo "  KIND_EXTRAS: space separated list of extras in resources/kind-extras, default \"ca metrics registry mirror\"" >&2
-    echo "               available extras: ca, audit, metrics, registry, mirror, splunk" >&2
+    echo "               available extras: ca, audit, metrics, registry, mirror, splunk, host-data" >&2
+    echo "  KIND_HOST_DATA_DIR: host folder the host-data extra mounts read only on every node at /var/local-host-data" >&2
     echo "If the cluster already exists, only the extras' ensure hooks are run, e.g. to push images to the local registry" >&2
 }
 
@@ -56,6 +57,8 @@ args "$@"
 
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
 source $SCRIPT_DIR/envs.sh
+# local_or_global, kind-cluster.sh runs as its own process, so it needs it even when setup.sh has sourced it
+source $SCRIPT_DIR/lib.sh
 
 export KIND_CLUSTER_NAME="${KIND_CLUSTER_NAME:-local}"
 export KIND_CNI="${KIND_CNI:-kindnet}"

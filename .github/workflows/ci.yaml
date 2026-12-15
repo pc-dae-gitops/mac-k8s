@@ -1,0 +1,60 @@
+# CI: runs the checks for what a change touches, see bin/ci-changes.sh, on a push to main or a pull request.
+# This repository publishes nothing from GitHub Actions, so there is no CD workflow.
+# Its jobs run on the repository's runner scale set, pc-dae-gitops-mac-k8s-runners, which has no publishing
+# credentials: they run the change's own code.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    runs-on: pc-dae-gitops-mac-k8s-runners
+    outputs:
+      kind: ${{ steps.changes.outputs.kind }}
+      workflows: ${{ steps.changes.outputs.workflows }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: changes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: bin/ci-changes.sh "${BASE}" "${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
+
+  kind:
+    needs: changes
+    if: needs.changes.outputs.kind == 'true'
+    runs-on: pc-dae-gitops-mac-k8s-runners
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          bin/test/install-ci-tools.sh envsubst shellcheck
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+      - name: shellcheck
+        run: |
+          shellcheck bin/ci-changes.sh bin/test/*.sh
+          shellcheck -s bash resources/kind-extras/host-data.sh
+          # The older scripts have warnings, so only errors fail them
+          shellcheck -S error -s bash bin/kind-cluster.sh resources/kind-extras/*.sh
+      - name: Render the kind configuration
+        run: bin/test/kind-cluster-test.sh
+
+  workflows:
+    needs: changes
+    if: needs.changes.outputs.workflows == 'true'
+    runs-on: pc-dae-gitops-mac-k8s-runners
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          bin/test/install-ci-tools.sh shellcheck actionlint
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+      - name: actionlint
+        run: actionlint

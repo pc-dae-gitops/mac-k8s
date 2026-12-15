@@ -1,0 +1,4 @@
+# actionlint configuration, the repository's self-hosted runner scale sets
+self-hosted-runner:
+  labels:
+    - pc-dae-gitops-mac-k8s-runners

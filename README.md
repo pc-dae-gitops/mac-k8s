@@ -109,6 +109,27 @@ The nr-agent and nr-otel apps send to the same New Relic account as the otel app
 
 On Kind and Docker Desktop clusters, `local-cluster/core/charts/k8s/node-exporter` deploys node-exporter in `kube-system`, alongside kube-state-metrics. otel-node scrapes it for the Grafana node dashboards.
 
+## Kind extras
+
+`bin/kind-cluster.sh` creates the kind cluster from `resources/kind.yaml` and the extras in `KIND_EXTRAS`, default
+`ca metrics registry mirror`. Each extra is `resources/kind-extras/<extra>.yaml`, merged into the kind configuration,
+and/or `<extra>.sh`, with hooks run before and after the cluster is created, see `kind-cluster.sh --help`. A cluster
+repository's own `resources/kind-extras` are used before these. kind only reads the configuration when it creates the
+cluster, so delete and recreate the cluster, `kind-cluster.sh --delete`, to change the extras.
+
+| Extra | What it does |
+| --- | --- |
+| `ca` | Uses the CA certificate created by `ca-cert.sh` as the cluster CA |
+| `audit` | Enables API server audit logging, to `$KIND_DATA_DIR/audit` |
+| `metrics` | Exposes the control plane components' metrics and approves the kubelet serving certificates |
+| `registry` | A local image registry at `localhost:5001`, kept when clusters are deleted |
+| `mirror` | Pull through caches for docker.io, registry.k8s.io, ghcr.io and quay.io |
+| `splunk` | Relabels the amd64 only Splunk image as arm64 and pushes it to the local registry, see [Observability apps](#observability-apps) |
+| `host-data` | Mounts `$KIND_HOST_DATA_DIR` read only on every node at `/var/local-host-data`, for hostPath volumes, e.g. the voters app's data folder. `KIND_HOST_DATA_DIR` must be an existing folder. Docker Desktop shares `/Users` by default. Not in the default `KIND_EXTRAS`, add it in the cluster repository's `.envrc` |
+
+`KIND_CNI=cilium` or `calico` adds the `cni-cilium` or `cni-calico` extra. `bin/test/kind-cluster-test.sh` renders the
+kind configuration with stub `kind`, `docker` and `kubectl` commands and checks the extras, CI runs it.
+
 ## External Vault
 
 By default External Secrets uses the in-cluster vault. Set `EXTERNAL_VAULT=true`, `VAULT_ADDR` and `VAULT_NAMESPACE`

@@ -1,0 +1,7 @@
+# Mounts a host folder, KIND_HOST_DATA_DIR, read only on every node at /var/local-host-data, for hostPath volumes,
+# e.g. the voters app's data folder. All nodes, so pods using it can be scheduled on any node
+allNodes:
+  extraMounts:
+  - hostPath: ${KIND_HOST_DATA_DIR}
+    containerPath: /var/local-host-data
+    readOnly: true
