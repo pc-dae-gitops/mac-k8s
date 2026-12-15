@@ -20,6 +20,8 @@ jobs:
     outputs:
       kind: ${{ steps.changes.outputs.kind }}
       workflows: ${{ steps.changes.outputs.workflows }}
+      claude_actions: ${{ steps.changes.outputs.claude_actions }}
+      ci_scripts: ${{ steps.changes.outputs.ci_scripts }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -59,4 +61,26 @@ jobs:
           bin/test/install-ci-tools.sh shellcheck actionlint
           echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
       - name: actionlint
-        run: actionlint
+        run: PATH="${HOME}/.local/bin:${PATH}" actionlint
+
+  claude-actions:
+    needs: changes
+    if: needs.changes.outputs.claude_actions == 'true'
+    runs-on: pc-dae-gitops-mac-k8s-runners
+    steps:
+      - uses: actions/checkout@v4
+      - run: bin/ci-claude-actions.sh
+
+  ci-scripts:
+    needs: changes
+    if: needs.changes.outputs.ci_scripts == 'true'
+    runs-on: pc-dae-gitops-mac-k8s-runners
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: bin/ci-tools.sh shellcheck
+      - name: shellcheck
+        run: PATH="${HOME}/.local/bin:${PATH}" shellcheck bin/ci-*.sh
+      - name: Test bin/ci-changes.sh
+        run: bin/ci-changes-test.sh

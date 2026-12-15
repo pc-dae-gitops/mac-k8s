@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+
+# Records the runs a monitor run handled, on the repository's monitor log issue, so find-failed-runs doesn't hand them
+# to the monitor again. Every run is recorded, whatever happened, so a run the monitor can't handle isn't retried for
+# ever: the comment says so, with what the monitor wrote in its outcomes file. Opens the log issue if there isn't one.
+# usage: record-runs <runs.json> <outcomes.md> <conclusion of the monitor's Claude step>
+# Environment: GH_TOKEN, a token that can write issues, GITHUB_REPOSITORY, GITHUB_SERVER_URL, GITHUB_RUN_ID
+#   LOG_LABEL   the monitor log issue's label, default claude-monitor-log
+# Version: 1.0
+
+set -euo pipefail
+
+if [[ $# -ne 3 ]]; then
+    echo "usage: record-runs <runs.json> <outcomes.md> <conclusion>" >&2
+    exit 2
+fi
+runs="$1"
+outcomes="$2"
+conclusion="${3:-unknown}"
+repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is not set}"
+label="${LOG_LABEL:-claude-monitor-log}"
+run_url="${GITHUB_SERVER_URL:-https://github.com}/${repo}/actions/runs/${GITHUB_RUN_ID:-0}"
+
+[[ "$(jq length "${runs}")" -gt 0 ]] || exit 0
+
+log_issue="$(gh issue list --repo "${repo}" --label "${label}" --state open --limit 1 --json number --jq '.[0].number // empty')"
+if [[ -z "${log_issue}" ]]; then
+    gh label create "${label}" --repo "${repo}" --color BFD4F2 \
+        --description "The Claude monitor's record of the failed runs it has handled" 2>/dev/null || true
+    log_issue="$(gh issue create --repo "${repo}" --title "Claude monitor log" --label "${label}" --body \
+"The Claude monitor's record of the failed workflow runs it has handled, one comment per monitor run, see the Claude
+monitor section of pc-dae-gitops/mac-k8s's README. The monitor reads this issue to skip runs it has already handled:
+keep it open, close it to start a new log, and it is opened again. It isn't labelled claude, so the agent ignores it." |
+        grep -oE '[0-9]+$')"
+fi
+
+{
+    echo "### [Monitor run](${run_url}): ${conclusion}"
+    echo
+    echo "| Run | Workflow | Branch | Event | Conclusion |"
+    echo "| --- | -------- | ------ | ----- | ---------- |"
+    jq -r '.[] | "| [\(.id)](\(.url)) attempt \(.attempt) | \(.workflow) | `\(.branch)` | \(.event) | \(.conclusion) |"' "${runs}"
+    echo
+    if [[ -s "${outcomes}" ]]; then
+        cat "${outcomes}"
+    else
+        echo "The monitor wrote no outcomes: check its run's log, these runs won't be handed to it again."
+    fi
+    echo
+    jq -r '.[] | "<!-- claude-monitor-handled: \(.id)/\(.attempt) -->"' "${runs}"
+} | gh issue comment "${log_issue}" --repo "${repo}" --body-file - >/dev/null
+echo "Recorded $(jq length "${runs}") runs on #${log_issue}"

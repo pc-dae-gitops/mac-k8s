@@ -1,0 +1,230 @@
+name: Claude monitor
+description: >-
+  Runs Claude Code as the Claude monitor, on a Claude agent ARC runner, see the Claude monitor section of
+  pc-dae-gitops/mac-k8s's README. Finds the repository's failed workflow runs it hasn't handled, works out why each
+  failed and retries it, raises an issue for the Claude agent to fix it, or explains it, then records them as handled.
+  Used by the reusable workflow .github/workflows/claude-monitor.yaml.
+
+inputs:
+  app-id:
+    description: The Claude agent GitHub App's ID
+    required: true
+  app-private-key:
+    description: The Claude agent GitHub App's private key
+    required: true
+  rerun-token:
+    description: A token with actions write on this repository, for rerun-run, the workflow's GITHUB_TOKEN
+    required: true
+  self-path:
+    description: The monitor workflow's path, its own runs are skipped
+    required: true
+  cross-repo-targets:
+    description: owner/repo repositories the monitor can read and raise issues on, separated by spaces or newlines
+    required: false
+    default: ""
+  lookback-hours:
+    description: How far back to look for failed runs
+    required: false
+    default: "6"
+  max-runs:
+    description: The most runs one monitor run handles, the rest wait for the next
+    required: false
+    default: "10"
+  max-attempts:
+    description: The most attempts rerun-run lets a run have
+    required: false
+    default: "3"
+  max-open-issues:
+    description: The most open claude-monitor issues monitor-issue lets there be
+    required: false
+    default: "5"
+  max-handoffs:
+    description: The most hand-offs to the agent monitor-comment makes on one issue or pull request
+    required: false
+    default: "3"
+  label-trigger:
+    description: The Claude agent's label
+    required: false
+    default: claude
+  model:
+    description: Claude model, the Claude Code default when empty
+    required: false
+    default: claude-sonnet-5-5
+  max-turns:
+    description: Maximum conversation turns
+    required: false
+    default: "100"
+
+outputs:
+  conclusion:
+    description: success or failure
+    value: ${{ steps.claude.outputs.conclusion }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check the Claude Code OAuth token
+      id: oauth
+      shell: bash
+      run: |
+        if [[ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]]; then
+          echo "::error::CLAUDE_CODE_OAUTH_TOKEN isn't set, is this a Claude agent runner?"
+          exit 1
+        fi
+        echo "::add-mask::${CLAUDE_CODE_OAUTH_TOKEN}"
+        echo "token=${CLAUDE_CODE_OAUTH_TOKEN}" >> "${GITHUB_OUTPUT}"
+
+    # The App's token, limited to reading code and actions and writing issues and pull request comments: the monitor
+    # can't push. Its issues and comments are the App's, so they start the agent, GITHUB_TOKEN's don't
+    - name: Get the monitor's token for this repository
+      id: app-token
+      uses: actions/create-github-app-token@v2
+      with:
+        app-id: ${{ inputs.app-id }}
+        private-key: ${{ inputs.app-private-key }}
+        repositories: ${{ github.event.repository.name }}
+        permission-contents: read
+        permission-actions: read
+        permission-checks: read
+        permission-issues: write
+        permission-pull-requests: write
+
+    - name: Get the agent's identity
+      id: bot
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+      run: |
+        echo "login=${APP_SLUG}[bot]" >> "${GITHUB_OUTPUT}"
+        echo "id=$(gh api "users/${APP_SLUG}%5Bbot%5D" --jq .id)" >> "${GITHUB_OUTPUT}"
+
+    - name: Check out the repository
+      uses: actions/checkout@v4
+      with:
+        token: ${{ steps.app-token.outputs.token }}
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Make the monitor's scratch directory
+      shell: bash
+      run: |
+        mkdir -p .claude-agent/tmp .claude-agent/monitor
+        grep -qxF '/.claude-agent/' .git/info/exclude || echo '/.claude-agent/' >> .git/info/exclude
+
+    # Again, inside the job's concurrency group, so two monitor runs never handle the same run: the find job's list
+    # can be out of date by now
+    - name: Find the failed runs to handle
+      id: runs
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        REPO: ${{ github.repository }}
+        SELF_PATH: ${{ inputs.self-path }}
+        LOOKBACK_HOURS: ${{ inputs.lookback-hours }}
+        MAX_RUNS: ${{ inputs.max-runs }}
+      run: |
+        runs="${GITHUB_WORKSPACE}/.claude-agent/monitor/runs.json"
+        bash "${GITHUB_ACTION_PATH}/find-failed-runs" > "${runs}"
+        count="$(jq length "${runs}")"
+        echo "${count} failed runs to handle"
+        jq -r '.[] | "  \(.id) attempt \(.attempt): \(.workflow) on \(.branch), \(.event), \(.conclusion)"' "${runs}"
+        echo "file=${runs}" >> "${GITHUB_OUTPUT}"
+        echo "count=${count}" >> "${GITHUB_OUTPUT}"
+
+    - name: Get the monitor's tokens for the other repositories
+      id: issue-tokens
+      if: steps.runs.outputs.count != '0'
+      shell: bash
+      env:
+        APP_ID: ${{ inputs.app-id }}
+        APP_PRIVATE_KEY: ${{ inputs.app-private-key }}
+        TARGETS: ${{ inputs.cross-repo-targets }}
+        OWN_REPO: ${{ github.repository }}
+        TOKEN_DIR: ${{ runner.temp }}/claude-agent/issue-tokens
+      run: bash "${GITHUB_ACTION_PATH}/../claude-agent/mint-issue-tokens.sh"
+
+    - name: Install the monitor's policy and tools
+      if: steps.runs.outputs.count != '0'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        ISSUE_TARGETS: ${{ steps.issue-tokens.outputs.issue-targets }}
+        RERUN_TOKEN: ${{ inputs.rerun-token }}
+        MAX_ATTEMPTS: ${{ inputs.max-attempts }}
+        MAX_OPEN_ISSUES: ${{ inputs.max-open-issues }}
+        MAX_HANDOFFS: ${{ inputs.max-handoffs }}
+        AGENT_LABEL: ${{ inputs.label-trigger }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      run: |
+        mkdir -p "${HOME}/.local/bin" "${HOME}/.claude"
+        for tool in rerun-run monitor-issue monitor-comment; do
+          install -m 755 "${GITHUB_ACTION_PATH}/${tool}" "${HOME}/.local/bin/${tool}"
+        done
+        for tool in raise-issue read-repo repo-gh; do
+          install -m 755 "${GITHUB_ACTION_PATH}/../claude-agent/${tool}" "${HOME}/.local/bin/${tool}"
+        done
+        umask 077
+        token_file="${RUNNER_TEMP}/claude-monitor/rerun-token"
+        mkdir -p "$(dirname "${token_file}")"
+        printf '%s' "${RERUN_TOKEN}" > "${token_file}"
+        {
+          echo "CLAUDE_AGENT_ISSUE_TOKEN_DIR=${RUNNER_TEMP}/claude-agent/issue-tokens"
+          echo "CLAUDE_AGENT_ISSUE_TARGETS=${ISSUE_TARGETS}"
+          echo "CLAUDE_AGENT_LABEL=${AGENT_LABEL}"
+          echo "CLAUDE_MONITOR_RERUN_TOKEN_FILE=${token_file}"
+          echo "CLAUDE_MONITOR_MAX_ATTEMPTS=${MAX_ATTEMPTS}"
+          echo "CLAUDE_MONITOR_MAX_OPEN_ISSUES=${MAX_OPEN_ISSUES}"
+          echo "CLAUDE_MONITOR_MAX_HANDOFFS=${MAX_HANDOFFS}"
+        } >> "${GITHUB_ENV}"
+        # The labels monitor-issue uses
+        for label in claude-monitor "${AGENT_LABEL}"; do
+          gh label create "${label}" --repo "${GITHUB_REPOSITORY}" --color FBCA04 2>/dev/null || true
+        done
+        {
+          cat "${GITHUB_ACTION_PATH}/monitor-policy.md"
+          echo
+          echo "## This run"
+          echo
+          echo "- Repository: ${GITHUB_REPOSITORY}, default branch ${DEFAULT_BRANCH}"
+          echo "- Cluster: ${CLAUDE_AGENT_CLUSTER:-unknown}"
+          echo "- Configuration repository: ${CLAUDE_AGENT_CONFIG_REPO:-unknown}"
+          echo "- Repositories you can read and raise issues on: ${ISSUE_TARGETS:-none}"
+          echo "- Retries: at most ${MAX_ATTEMPTS} attempts per run. Open claude-monitor issues: at most ${MAX_OPEN_ISSUES}."
+          echo "  Hand-offs to the agent: at most ${MAX_HANDOFFS} per issue or pull request"
+          echo "- Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+        } > "${HOME}/.claude/CLAUDE.md"
+
+    - name: Run Claude
+      id: claude
+      if: steps.runs.outputs.count != '0'
+      uses: anthropics/claude-code-action@v1
+      env:
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
+      with:
+        claude_code_oauth_token: ${{ steps.oauth.outputs.token }}
+        github_token: ${{ steps.app-token.outputs.token }}
+        bot_name: ${{ steps.bot.outputs.login }}
+        bot_id: ${{ steps.bot.outputs.id }}
+        # On workflow_run events the action also checks who started the failed run, the agent's pushes included
+        allowed_bots: ${{ steps.bot.outputs.login }}
+        prompt: |
+          ${{ steps.runs.outputs.count }} workflow runs in ${{ github.repository }} failed and haven't been handled.
+          They are listed in ${{ steps.runs.outputs.file }}. Handle each one, following the policy in your user
+          instructions, then write .claude-agent/monitor/outcomes.md.
+        # No permission prompts, like the agent: the guard rails are the App token, which can't push, and the cluster's
+        # read-only RBAC
+        claude_args: >-
+          --max-turns ${{ inputs.max-turns }}
+          ${{ inputs.model != '' && format('--model {0}', inputs.model) || '' }}
+          --permission-mode bypassPermissions
+          --disallowedTools "Bash(gh pr merge:*),Bash(gh pr review:*),Bash(gh pr close:*),Bash(gh issue close:*),Bash(gh run cancel:*),Bash(gh run delete:*)"
+
+    - name: Record the runs as handled
+      if: always() && steps.runs.outputs.count != '0' && steps.runs.outputs.count != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        RUNS: ${{ steps.runs.outputs.file }}
+        CONCLUSION: ${{ steps.claude.outcome }}
+      run: bash "${GITHUB_ACTION_PATH}/record-runs" "${RUNS}" "${GITHUB_WORKSPACE}/.claude-agent/monitor/outcomes.md" "${CONCLUSION}"

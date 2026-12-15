@@ -21,6 +21,8 @@ gh api --method GET --paginate "repos/${repo}/pulls/${pr}/reviews" --jq '.[] |
 
 echo
 echo "# Inline comments on ${repo}#${pr}"
+# The $ in the jq expression is jq's, not the shell's
+# shellcheck disable=SC2016
 gh api --method GET --paginate "repos/${repo}/pulls/${pr}/comments" --jq '.[] |
   "\n## Comment \(.id) by @\(.user.login), \(.created_at), on \(.path):\(.line // .original_line // "?")" +
   " in review \(.pull_request_review_id // "none")" +
