@@ -91,7 +91,7 @@ permissions:
 jobs:
   # Whether the event is one for the agent, and whether the person who triggered it can write to the repository. Asks
   # the API, the events' author_association isn't enough, it says CONTRIBUTOR or NONE for members whose organisation
-  # membership is private. On a GitHub-hosted runner, so other people's events never start the cluster's runners
+  # membership is private. On the Claude runner, like the other jobs: it only asks the API, it checks nothing out
   authorise:
     if: >-
       (
@@ -121,7 +121,7 @@ jobs:
           (github.event.pull_request.user.login == format('{0}[bot]', inputs.app-slug) &&
             github.event.review.state != 'approved'))
       )
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner != '' && inputs.runner || format('claude-{0}-{1}', github.repository_owner, github.event.repository.name) }}
     timeout-minutes: 5
     outputs:
       allowed: ${{ steps.check.outputs.allowed }}

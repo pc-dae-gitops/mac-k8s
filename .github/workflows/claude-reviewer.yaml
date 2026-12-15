@@ -62,8 +62,8 @@ permissions:
   pull-requests: read
 
 jobs:
-  # On a GitHub-hosted runner, so other people's pull requests never start the cluster's runners: only the repository's
-  # own branches, from someone who can write to it or the agent, labelled or by the agent, not over the round limit
+  # On the Claude runner, like the other jobs, it checks nothing out: only the repository's own branches, from someone
+  # who can write to it or the agent, labelled or by the agent, not over the round limit
   authorise:
     if: >-
       github.event_name == 'pull_request' &&
@@ -71,7 +71,7 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       (contains(github.event.pull_request.labels.*.name, inputs.label-trigger) ||
         github.event.pull_request.user.login == format('{0}[bot]', inputs.app-slug))
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner != '' && inputs.runner || format('claude-{0}-{1}', github.repository_owner, github.event.repository.name) }}
     timeout-minutes: 5
     outputs:
       allowed: ${{ steps.check.outputs.allowed }}
