@@ -14,7 +14,9 @@ data:
   dnsSuffix: "${local_dns}"
   clusterIP: "${CLUSTER_IP}"
   scmType: "github"
-  registry: "${REGISTRY}"
+  # The organisation's own registry host, CORP_REGISTRY, empty for Docker Hub. Not ${REGISTRY}, a common shell variable,
+  # e.g. a Docker Hub namespace, that the charts would put in front of their own paulcarltondae/... image paths
+  registry: "${CORP_REGISTRY}"
   GitHubServer: "${GITHUB_SERVER}"
   GitHubOrg: "${GITHUB_MGMT_ORG}"
   GitHubRepo: "${GITHUB_MGMT_REPO}"

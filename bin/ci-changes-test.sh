@@ -51,6 +51,10 @@ head="$(commit local-cluster/apps/arc-runners/chart/values.yaml)"
 expect "${base}" "${head}" "$(outputs true false false false false false)"
 
 base="${head}"
+head="$(commit resources/cluster-config.yaml)"
+expect "${base}" "${head}" "$(outputs true false false false false false)"
+
+base="${head}"
 head="$(commit images/arc-runner/Dockerfile)"
 expect "${base}" "${head}" "$(outputs false true false false false false)"
 

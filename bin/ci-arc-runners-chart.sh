@@ -3,10 +3,12 @@
 # Checks the arc-runners chart, local-cluster/apps/arc-runners/chart: helm lint, then renders it with the BuildKit sidecar
 # off, the default, and on, checks the sidecar is only there when it's on, checks the upstream chart's OCIRepository URL
 # with and without a CORP_MIRROR, renders the upstream gha-runner-scale-set chart with the values the wrapper passes it,
-# and validates everything with kubeconform against the Kubernetes and CRD schemas. Needs helm, yq and jq, installs
-# kubeconform with bin/ci-tools.sh.
+# and validates everything with kubeconform against the Kubernetes and CRD schemas. Also renders the cluster-config
+# ConfigMap, resources/cluster-config.yaml, as setup.sh does, and checks the runner image the chart builds from its
+# registry, with and without a CORP_REGISTRY, and with an unrelated REGISTRY in the environment. Needs helm, yq and jq,
+# installs kubeconform with bin/ci-tools.sh and envsubst with bin/test/install-ci-tools.sh.
 # Usage: bin/ci-arc-runners-chart.sh
-# Version: 1.1
+# Version: 1.2
 
 set -euo pipefail
 
@@ -16,6 +18,7 @@ KUBERNETES_VERSION="${KUBERNETES_VERSION:-1.37.0}"
 CRD_SCHEMAS='https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
 
 "${ROOT_DIR}/bin/ci-tools.sh" kubeconform
+command -v envsubst >/dev/null || "${ROOT_DIR}/bin/test/install-ci-tools.sh" envsubst
 PATH="${HOME}/.local/bin:${PATH}"
 
 work="$(mktemp -d)"
@@ -62,6 +65,26 @@ read -r mirror_url _ < <(helm template example "${CHART}" --namespace example -f
     --set global.corp.mirrorRegistry=mirror.example.com/ | oci_repository)
 [[ "${mirror_url}" == "oci://mirror.example.com/actions/actions-runner-controller-charts/${upstream_chart}" ]] ||
     fail "with a mirror: the upstream chart isn't from the mirror, ${mirror_url}"
+# The runner image, with global.corp.registry from the cluster-config ConfigMap's registry, rendered by envsubst as
+# setup.sh renders it, in an environment with only PATH and the given variables. A REGISTRY in the shell, e.g. a Docker
+# Hub namespace, must not end up in front of the image's own paulcarltondae/... path, issue #40
+runner_repository="$(yq '.runnerImageRepository' "${CHART}/values.yaml")"
+runner_tag="$(yq '.runnerImageTag' "${CHART}/values.yaml")"
+# runner_image_check <expected image> [<VAR=value>...]
+function runner_image_check() {
+    local expected="$1" registry image
+    shift
+    registry="$(env -i PATH="${PATH}" "$@" envsubst < "${ROOT_DIR}/resources/cluster-config.yaml" | yq '.data.registry')"
+    image="$(helm template example "${CHART}" --namespace example -f "${work}/base.yaml" \
+        --set-string global.corp.registry="${registry}" |
+        yq 'select(.kind == "HelmRelease" and .metadata.name == "example-runnerset") | .spec.values.template.spec.containers[] | select(.name == "runner") | .image')"
+    [[ "${image}" == "${expected}" ]] || fail "runner image [$*]: ${image}, expected ${expected}"
+}
+runner_image_check "${runner_repository}:${runner_tag}"
+runner_image_check "${runner_repository}:${runner_tag}" REGISTRY=paulcarltondae
+runner_image_check "registry.example.com/${runner_repository}:${runner_tag}" CORP_REGISTRY=registry.example.com
+runner_image_check "registry.example.com/${runner_repository}:${runner_tag}" CORP_REGISTRY=registry.example.com REGISTRY=paulcarltondae
+
 helm pull "${upstream_url}" --version "${upstream_version}" --untar --untardir "${work}/upstream"
 
 for mode in off on; do
