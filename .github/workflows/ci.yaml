@@ -1,4 +1,6 @@
-# CI: runs the checks for what a change touches, see bin/ci-changes.sh, on a push to main or a pull request.
+# CI: runs the checks for what a change touches, see bin/ci-changes.sh, on a push to any branch, main or a pull
+# request's branch, and on a pull request. A push checks what it changed, a pull request what it changes against its
+# base, so a branch is checked before it has a pull request, and a pull request's whole change is checked too.
 # This repository publishes nothing from GitHub Actions, so there is no CD workflow.
 # Its jobs run on the repository's runner scale set, pc-dae-gitops-mac-k8s-runners, which has no publishing
 # credentials: they run the change's own code.
@@ -6,7 +8,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: ['**']
   pull_request:
 
 permissions:
