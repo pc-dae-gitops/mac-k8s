@@ -3,6 +3,11 @@ serviceAccount: default
 node: ""
 secContext: ""
 
+# Registry prefix for the image, e.g. $CORP_REGISTRY or $CORP_MIRROR, empty means Docker Hub
+registry: ""
+# Pull secret for the registry, e.g. $IMAGE_PULL_SECRET_NAME, which must exist in the namespace
+imagePullSecretName: ""
+
 image:
   repository: paulcarltondae/debug-pod
   tag: 0.2.0

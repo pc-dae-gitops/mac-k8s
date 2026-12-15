@@ -303,6 +303,10 @@ if [[ "${CLUSTER_TYPE}" != "crc" && "${CLUSTER_TYPE}" != "osc" ]]; then
   if [[ -n "${CORP_MIRROR:-}" && -n "${CORP_MIRROR_USER:-}" ]]; then
     echo -n "${CORP_MIRROR_TOKEN:-}" | helm registry login ${CORP_MIRROR} --username ${CORP_MIRROR_USER} --password-stdin
   fi
+  # A CORP_REGISTRY that serves charts, if it is not the same host as the mirror, which is logged in to above
+  if [[ -n "${CORP_REGISTRY:-}" && "${CORP_REGISTRY}" != "${CORP_MIRROR:-}" && -n "${CORP_REGISTRY_USER:-}" ]]; then
+    echo -n "${CORP_REGISTRY_TOKEN:-}" | helm registry login ${CORP_REGISTRY} --username ${CORP_REGISTRY_USER} --password-stdin
+  fi
   helm upgrade --install flux-operator oci://${CORP_MIRROR:-ghcr.io}/controlplaneio-fluxcd/charts/flux-operator --namespace flux-system \
     --values "$(flux_operator_values /tmp/flux-operator-values.yaml)"
 fi

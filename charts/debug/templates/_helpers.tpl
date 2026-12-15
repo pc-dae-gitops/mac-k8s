@@ -2,6 +2,15 @@
 debug-pod
 {{- end }}
 
+{{- /* The image, with the registry prefix (CORP_REGISTRY, or CORP_MIRROR for a mirrored Docker Hub image) if set */ -}}
+{{- define "debug-pod.image" -}}
+{{- if .Values.registry -}}
+{{- printf "%s/%s:%s" (trimSuffix "/" .Values.registry) .Values.image.repository .Values.image.tag -}}
+{{- else -}}
+{{- printf "%s:%s" .Values.image.repository .Values.image.tag -}}
+{{- end -}}
+{{- end }}
+
 {{- define "debug-pod.securityContext" -}}
 {{- if eq .Values.secContext "ROOT" }}
 securityContext:
