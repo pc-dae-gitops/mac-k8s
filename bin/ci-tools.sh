@@ -2,7 +2,7 @@
 
 # Installs the pinned tools the CI scripts use into ~/.local/bin, from each tool's own releases, if they aren't there.
 # Usage: bin/ci-tools.sh <tool>... (kubeconform, hadolint, actionlint, shellcheck)
-# Version: 1.0
+# Version: 1.1
 
 set -euo pipefail
 
@@ -41,8 +41,8 @@ for tool in "$@"; do
                 | tar -xz -C "${tmp}" actionlint
             install -m 755 "${tmp}/actionlint" "${BIN_DIR}/actionlint" ;;
         shellcheck)
-            curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.${shellcheck_arch}.tar.xz" \
-                | tar -xJ -C "${tmp}"
+            curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.${shellcheck_arch}.tar.gz" \
+                | tar -xz -C "${tmp}"
             install -m 755 "${tmp}/shellcheck-v${SHELLCHECK_VERSION}/shellcheck" "${BIN_DIR}/shellcheck" ;;
         *) echo "unknown tool: ${tool}" >&2; exit 1 ;;
     esac
