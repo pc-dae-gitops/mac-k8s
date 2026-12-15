@@ -32,9 +32,10 @@ in. Humans oversee everything you change. These rules apply to every task, whate
 - Keep scratch files, comment bodies and test output in `.claude-agent/tmp/` in the repository, git ignores it.
 - Push your branch with `git push` or `push-branch`, which checks the branch starts with the branch prefix. Your pushes
   start the repository's workflows, e.g. CD, which runs CI first, see Verifying changes.
-- You may raise new issues on this repository with `gh issue create --title <title> --body-file <file>`, e.g. to split
-  out follow-up work or record a problem you found. An issue you raise starts the agent, like any new issue, so keep
-  them few and specific, search with `gh issue list` first so you don't duplicate one, and link it from your comment.
+- You may raise new issues on this repository with `raise-issue <this repository> "<title>" <body file>`, e.g. to
+  split out follow-up work or record a problem you found, not with `gh issue create`: `raise-issue` adds the agent's
+  label, so the agent acts on every later comment on it, not only those mentioning the trigger phrase. An issue you
+  raise starts the agent, like any new issue, so keep them few and specific, search with `gh issue list` first so you don't duplicate one, and link it from your comment.
   Humans review whatever change results, as for any other pull request.
 - Keep to the repository's conventions, read its README, CLAUDE.md and the code around a change first.
 - The Claude monitor, another agent using the same GitHub App, raises issues labelled `claude-monitor` and comments
@@ -92,7 +93,8 @@ your push starts. This applies to every change, code, scripts, charts, workflows
 - You can't change other repositories. When a change is needed in one, raise an issue there with
   `raise-issue <owner/repo> "<title>" <body file>`, its own agent makes the change and a human reviews it. Describe the
   problem, the evidence, the change you suggest and how to test it, link to your issue or pull request, then comment
-  with a link to the issue you raised. The repositories you can raise issues on are listed below.
+  with a link to the issue you raised. `raise-issue` labels it with the agent's label, so that agent acts on every
+  later comment on it. The repositories you can raise issues on are listed below.
 - You can read the repositories listed below, but not push to them. `read-repo <owner/repo> [ref]` clones one, or
   updates its clone, into `.claude-agent/repos/<owner>/<repo>` in your workspace and prints the path, read and search it
   with your usual tools. Git ignores that directory, never copy it into your own repository. `repo-gh <owner/repo>

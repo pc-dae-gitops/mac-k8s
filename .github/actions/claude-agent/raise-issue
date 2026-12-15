@@ -1,36 +1,54 @@
 #!/usr/bin/env bash
 
-# Raises an issue on another repository, for its own Claude agent to act on, the agent can't change other repositories.
+# Raises an issue for a repository's Claude agent to act on, on another repository, the agent can't change other
+# repositories, or on this one, e.g. to split out follow-up work.
 # usage: raise-issue <owner/repo> <title> <body file, - for stdin>
-# The issue is raised by the Claude agent GitHub App, with a token limited to issues on that repository, minted by
-# mint-issue-tokens.sh. Its body says which repository and workflow run raised it.
+# On another repository the issue is raised by the Claude agent GitHub App, with a token limited to issues on that
+# repository, minted by mint-issue-tokens.sh, on this one with the agent's own token, GH_TOKEN. Its body says which
+# repository and workflow run raised it.
+# The issue is labelled with the agent's label, CLAUDE_AGENT_LABEL, default claude, so its agent acts on every later
+# comment, not only those mentioning @claude. It is opened without the label and labelled after, so the agent starts
+# once, on the issue being opened: the agent's workflow ignores its own App adding a label.
 
 set -euo pipefail
 
 if [[ $# -ne 3 ]]; then
   echo "usage: raise-issue <owner/repo> <title> <body file, - for stdin>" >&2
-  echo "targets: ${CLAUDE_AGENT_ISSUE_TARGETS:-none}" >&2
+  echo "targets: ${GITHUB_REPOSITORY:-} ${CLAUDE_AGENT_ISSUE_TARGETS:-}" >&2
   exit 2
 fi
 target="$1"
 title="$2"
 body_file="$3"
+label="${CLAUDE_AGENT_LABEL:-claude}"
 
 if [[ ! "${target}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
   echo "raise-issue: ${target} must be owner/repo" >&2
   exit 2
 fi
-token_file="${CLAUDE_AGENT_ISSUE_TOKEN_DIR}/${target}"
-if [[ ! -f "${token_file}" ]]; then
-  echo "raise-issue: no token for ${target}, the targets are: ${CLAUDE_AGENT_ISSUE_TARGETS:-none}." >&2
-  echo "Ask a human, in a comment, to raise the issue instead." >&2
-  exit 1
+if [[ "${target,,}" != "${GITHUB_REPOSITORY,,}" ]]; then
+  token_file="${CLAUDE_AGENT_ISSUE_TOKEN_DIR:-}/${target}"
+  if [[ -z "${CLAUDE_AGENT_ISSUE_TOKEN_DIR:-}" || ! -f "${token_file}" ]]; then
+    echo "raise-issue: no token for ${target}, the targets are: ${GITHUB_REPOSITORY} ${CLAUDE_AGENT_ISSUE_TARGETS:-}" >&2
+    echo "Ask a human, in a comment, to raise the issue instead." >&2
+    exit 1
+  fi
+  GH_TOKEN="$(cat "${token_file}")"
+  export GH_TOKEN
 fi
 
 body="$(cat "${body_file}")"
 body="${body}
 
 ---
-Raised by the Claude agent in ${GITHUB_REPOSITORY}, ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+Raised by the Claude agent in ${GITHUB_REPOSITORY}, ${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID:-0}"
 
-GH_TOKEN="$(cat "${token_file}")" gh issue create --repo "${target}" --title "${title}" --body "${body}"
+url="$(printf '%s\n' "${body}" | gh issue create --repo "${target}" --title "${title}" --body-file -)"
+# The label may not exist on the repository yet, creating it fails harmlessly if it does
+gh label create "${label}" --repo "${target}" --color FBCA04 \
+  --description "The Claude agent acts on every comment" >/dev/null 2>&1 || true
+if ! gh issue edit "${url}" --repo "${target}" --add-label "${label}" >/dev/null; then
+  echo "raise-issue: raised ${url} but couldn't add the ${label} label, ask a human to add it, or later comments" >&2
+  echo "need to mention @claude to start the agent." >&2
+fi
+echo "${url}"

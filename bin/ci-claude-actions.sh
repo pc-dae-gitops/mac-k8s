@@ -3,7 +3,8 @@
 # Checks the Claude actions' scripts, .github/actions/*/: shellcheck on every bash script, then tests the Claude
 # monitor's scripts with a stub gh, which logs its calls and answers from files: find-failed-runs' filtering,
 # rerun-run's attempt limit, monitor-comment's hand-off limit and marker, monitor-issue's de-duplication and open issue
-# limit, and record-runs' log issue and handled markers. Needs jq, installs shellcheck with bin/ci-tools.sh.
+# limit, and record-runs' log issue and handled markers, and the Claude agent's raise-issue, which labels the issues it
+# raises with the agent's label. Needs jq, installs shellcheck with bin/ci-tools.sh.
 # Usage: bin/ci-claude-actions.sh
 # Version: 1.0
 
@@ -36,7 +37,8 @@ cat > "${work}/bin/gh" <<'STUB'
 set -euo pipefail
 key="${1}_${2:-}"
 [[ "$1" == "api" ]] && key=api
-{ echo "gh $*"; [[ " $* " == *" --body-file - "* ]] && cat; echo "--- end"; } >> "${STUB}/log"
+{ echo "gh $*"; echo "token ${GH_TOKEN:-none}"; [[ " $* " == *" --body-file - "* ]] && cat; echo "--- end"; } >> "${STUB}/log"
+[[ -f "${STUB}/${key}_fails" ]] && exit 1
 case "${key}" in
     issue_create) echo "https://github.com/example/repository/issues/42" ;;
     issue_comment | issue_edit | label_create | run_rerun) ;;
@@ -152,6 +154,45 @@ reset_stub
 echo '[{"number": 5, "title": "a"}, {"number": 6, "title": "b"}]' > "${STUB}/issue_list"
 echo "Body" | monitor-issue "CI: fails" - 2> /dev/null && fail "monitor-issue: opened past the open issue limit"
 logged "gh issue create" && fail "monitor-issue: called create past the limit"
+
+echo "--- raise-issue"
+RAISE="${ROOT_DIR}/.github/actions/claude-agent/raise-issue"
+mkdir -p "${work}/tokens/other"
+printf 'other-token' > "${work}/tokens/other/repository"
+export CLAUDE_AGENT_ISSUE_TOKEN_DIR="${work}/tokens" CLAUDE_AGENT_ISSUE_TARGETS=other/repository GH_TOKEN=own-token
+reset_stub
+got="$(echo "Body" | "${RAISE}" other/repository "Fix it" -)" || fail "raise-issue: refused another repository"
+[[ "${got}" == "https://github.com/example/repository/issues/42" ]] || fail "raise-issue: printed ${got}, not the url"
+logged "gh issue create --repo other/repository --title Fix it --body-file -" ||
+    fail "raise-issue: didn't open the issue, without a label"
+logged "--label" && fail "raise-issue: opened the issue with a label, the agent would start twice"
+logged "Raised by the Claude agent in example/repository" || fail "raise-issue: no footer saying who raised it"
+logged "gh issue edit https://github.com/example/repository/issues/42 --repo other/repository --add-label claude" ||
+    fail "raise-issue: didn't add the agent's label"
+logged "gh label create claude --repo other/repository" || fail "raise-issue: didn't make sure the label exists"
+logged "token own-token" && fail "raise-issue: used the agent's own token on another repository"
+logged "token other-token" || fail "raise-issue: didn't use the other repository's token"
+reset_stub
+echo "Body" | CLAUDE_AGENT_LABEL=agent "${RAISE}" Example/Repository "Follow up" - > /dev/null ||
+    fail "raise-issue: refused this repository"
+logged "gh issue create --repo Example/Repository --title Follow up --body-file -" ||
+    fail "raise-issue: didn't open the issue on this repository"
+logged "--add-label agent" || fail "raise-issue: didn't add CLAUDE_AGENT_LABEL"
+logged "token other-token" && fail "raise-issue: used another repository's token on this one"
+logged "token own-token" || fail "raise-issue: didn't use the agent's own token on this repository"
+reset_stub
+touch "${STUB}/issue_edit_fails"
+got="$(echo "Body" | "${RAISE}" other/repository "Fix it" - 2> "${work}/err")" ||
+    fail "raise-issue: failed when only the label couldn't be added, the issue is raised"
+[[ "${got}" == "https://github.com/example/repository/issues/42" ]] || fail "raise-issue: no url when labelling failed"
+grep -q "couldn't add the claude label" "${work}/err" || fail "raise-issue: didn't warn the label wasn't added"
+reset_stub
+rc=0; echo "Body" | "${RAISE}" unknown/repository "Fix it" - 2> /dev/null || rc=$?
+[[ "${rc}" -eq 1 ]] || fail "raise-issue: didn't refuse a repository it has no token for"
+logged "gh issue create" && fail "raise-issue: raised an issue on a repository it has no token for"
+rc=0; echo "Body" | "${RAISE}" not-a-repo "Fix it" - 2> /dev/null || rc=$?
+[[ "${rc}" -eq 2 ]] || fail "raise-issue: accepted a target that isn't owner/repo"
+unset CLAUDE_AGENT_ISSUE_TOKEN_DIR CLAUDE_AGENT_ISSUE_TARGETS GH_TOKEN
 
 echo "--- record-runs"
 reset_stub

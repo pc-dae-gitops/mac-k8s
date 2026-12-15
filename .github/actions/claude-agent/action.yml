@@ -106,6 +106,7 @@ runs:
         ISSUE_TARGETS: ${{ steps.issue-tokens.outputs.issue-targets }}
         BRANCH_PREFIX: ${{ inputs.branch-prefix }}
         DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        AGENT_LABEL: ${{ inputs.label-trigger }}
       run: |
         mkdir -p "${HOME}/.local/bin" "${HOME}/.claude"
         install -m 755 "${GITHUB_ACTION_PATH}/raise-issue" "${HOME}/.local/bin/raise-issue"
@@ -118,6 +119,7 @@ runs:
           echo "CLAUDE_AGENT_ISSUE_TARGETS=${ISSUE_TARGETS}"
           echo "CLAUDE_AGENT_BRANCH_PREFIX=${BRANCH_PREFIX}"
           echo "CLAUDE_AGENT_DEFAULT_BRANCH=${DEFAULT_BRANCH}"
+          echo "CLAUDE_AGENT_LABEL=${AGENT_LABEL}"
         } >> "${GITHUB_ENV}"
         # User level instructions, Claude Code reads them as well as the repository's CLAUDE.md
         {

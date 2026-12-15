@@ -259,8 +259,9 @@ How it works:
   repositories, `cross-repo-targets`, it gets a token that reads their contents and pull requests and raises issues,
   with `read-repo` and `repo-gh` to use it, it can't push to them. When another repository needs a change, the agent
   raises an issue there with `raise-issue`, and that repository's agent makes it. It can also raise issues on its own
-  repository with `gh issue create`, which start the agent like any new issue, the gate is a human approving the pull
-  request that results.
+  repository with `raise-issue`, which start the agent like any new issue, the gate is a human approving the pull
+  request that results. `raise-issue` labels each issue with the agent's label, `claude`, after opening it, so the
+  agent acts on every later comment on it, not only those mentioning `@claude`, and starts once, on the issue opening.
 - The runner's `claude-runner-sa` can get, list and watch everything in the cluster except Secrets and `pods/exec`, see
   `clusterReader` in the chart's values. It isn't in the namespace's Vault role, so the agent can't read Vault, unlike
   `arc-runner-sa`.
@@ -322,7 +323,8 @@ Claude agent fix it, or explains it, so failures are dealt with without a human 
     that needs a fix, and the agent opens the pull request. A repeat of the same failure is added to the open issue
   - **hands it to the agent** on the agent's own pull request with `monitor-comment --agent`
   - **explains it** on a human's pull request, or the issue a failed agent run was for, with `monitor-comment`
-  - **raises an issue on another repository** with `raise-issue`, e.g. here for a failure in the shared workflows
+  - **raises an issue on another repository** with `raise-issue`, labelled `claude`, e.g. here for a failure in the
+    shared workflows
 - `record-runs` posts what it did on the repository's "Claude monitor log" issue, labelled `claude-monitor-log`, with a
   `<!-- claude-monitor-handled: <run>/<attempt> -->` marker per run, which `find-failed-runs` reads, so a run is handled
   once, even when the monitor fails. Close the log issue to start a new one.
