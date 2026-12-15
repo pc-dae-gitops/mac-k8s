@@ -228,7 +228,10 @@ repository's workflow runs on it whichever cluster runs it. Only one cluster may
    request can't run its code on the self-hosted runners. `--no-secrets` does the rest without the App's secrets, e.g.
    for a configuration repository with no agent. A private repository needs a paid plan for rulesets, without one
    nothing stops the agent pushing to its default branch. Repository admins can bypass the ruleset, so `setup.sh` and
-   `deploy-apps.sh` can still push to configuration repositories.
+   `deploy-apps.sh` can still push to configuration repositories. The ruleset requires a code owner's approval, so
+   add `.github/CODEOWNERS` to each repository naming the humans who approve, e.g. `* @paul-carlton`, as this
+   repository's does: then the agent's App can't approve anyone's pull request in their place. The script warns when
+   a repository has none.
 4. Build and push the runner image: `make push` for EKS, `make kind-push` for kind, in `images/arc-runner`.
 5. Add the `claude-<owner>-<repository>` apps to the cluster's apps.yaml, as in `pc-dae-gitops/aws-eks-voters`'s
    `target-cluster/apps/inputs/apps.yaml`. Run `deploy-apps.sh`, in the folder with the cluster's `.envrc`, e.g.

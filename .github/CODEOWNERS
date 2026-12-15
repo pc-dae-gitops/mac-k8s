@@ -1,0 +1,3 @@
+# Every change needs a code owner's approval, the default branch's ruleset requires it, so only a human's approval
+# counts, not the Claude agent's GitHub App's. See bin/claude-agent-github.sh
+* @paul-carlton
