@@ -1,0 +1,74 @@
+# CI: runs the checks for what a change touches, see bin/ci-changes.sh, on pull requests and pushes to main.
+# Its jobs run on the repository's runner scale set, pc-dae-gitops-mac-k8s-runners, which has no registry credentials:
+# they run the change's own code.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    runs-on: pc-dae-gitops-mac-k8s-runners
+    outputs:
+      arc_runners_chart: ${{ steps.changes.outputs.arc_runners_chart }}
+      arc_runner_image: ${{ steps.changes.outputs.arc_runner_image }}
+      workflows: ${{ steps.changes.outputs.workflows }}
+      ci_scripts: ${{ steps.changes.outputs.ci_scripts }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: changes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: bin/ci-changes.sh "${BASE}" "${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
+
+  arc-runners-chart:
+    needs: changes
+    if: needs.changes.outputs.arc_runners_chart == 'true'
+    runs-on: pc-dae-gitops-mac-k8s-runners
+    steps:
+      - uses: actions/checkout@v4
+      - run: bin/ci-arc-runners-chart.sh
+
+  arc-runner-image:
+    needs: changes
+    if: needs.changes.outputs.arc_runner_image == 'true'
+    runs-on: pc-dae-gitops-mac-k8s-runners
+    steps:
+      - uses: actions/checkout@v4
+      - run: bin/ci-arc-runner-image.sh
+
+  workflows:
+    needs: changes
+    if: needs.changes.outputs.workflows == 'true'
+    runs-on: pc-dae-gitops-mac-k8s-runners
+    steps:
+      - uses: actions/checkout@v4
+      - run: bin/ci-tools.sh actionlint shellcheck
+      - name: actionlint
+        run: PATH="${HOME}/.local/bin:${PATH}" actionlint
+
+  ci-scripts:
+    needs: changes
+    if: needs.changes.outputs.ci_scripts == 'true'
+    runs-on: pc-dae-gitops-mac-k8s-runners
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: bin/ci-tools.sh shellcheck
+      - name: shellcheck
+        run: PATH="${HOME}/.local/bin:${PATH}" shellcheck bin/ci-*.sh
+      - name: Test bin/ci-changes.sh
+        run: bin/ci-changes-test.sh

@@ -114,6 +114,34 @@ runner:
     periodSeconds: 15
     timeoutSeconds: 10
     failureThreshold: 5
+  # A rootless BuildKit daemon beside the runner, so the CD runner scale sets' jobs can build and push multi-platform
+  # images without a Docker daemon or a privileged pod. Off by default, turn it on only for the scale sets that publish
+  # images, the cd-* apps. It's a native sidecar, an init container with restartPolicy Always, so the runner starts once
+  # BuildKit answers and the pod completes when the runner exits. It listens on 127.0.0.1 only, in the pod's network
+  # namespace, so only the runner pod reaches it, and the runner gets BUILDKIT_HOST. A job uses it with the image's
+  # docker CLI and buildx's remote driver:
+  #   docker buildx create --name buildkit --driver remote "${BUILDKIT_HOST}" --use
+  #   docker login --username "${DOCKERHUB_USERNAME}" --password-stdin <<< "${DOCKERHUB_TOKEN}"
+  #   docker buildx build --platform linux/amd64,linux/arm64 --push -t <image> .
+  # The registry credentials stay in the runner's ~/.docker/config.json, buildx sends them to BuildKit for the push.
+  # Builds for another architecture need the nodes' kernel to have QEMU binfmt handlers, which Docker Desktop's VM, kind's
+  # host on a Mac, registers. Rootless BuildKit needs runner image 0.5.0 or later, for the docker CLI and buildx, and
+  # unconfined seccomp and AppArmor profiles, for its user namespace and mounts, on the sidecar only.
+  buildkit:
+    enabled: false
+    image: moby/buildkit:v0.35.2-rootless
+    port: 1234
+    # The rootless image's user, which its /etc/subuid and /etc/subgid map
+    uid: 1000
+    # BuildKit's state and cache, an emptyDir, so it's discarded with the pod
+    cacheSize: 20Gi
+    resources:
+      requests:
+        cpu: 500m
+        memory: 1Gi
+      limits:
+        cpu: "4"
+        memory: 8Gi
   env:
     workdir: /home/runner/_work
     actionsRunnerContainerHooks: /home/runner/k8s/index.js

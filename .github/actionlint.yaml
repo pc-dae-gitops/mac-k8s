@@ -1,0 +1,6 @@
+# The repository's runner scale sets, for actionlint's runs-on check
+self-hosted-runner:
+  labels:
+    - pc-dae-gitops-mac-k8s-runners
+    - cd-pc-dae-gitops-mac-k8s
+    - claude-pc-dae-gitops-mac-k8s
