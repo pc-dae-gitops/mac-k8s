@@ -358,17 +358,6 @@ function combined_ca_certs() {
     cat ./resources/root-ca.crt >> /tmp/combined-certs.pem
   fi
 
-  # The CA of a corporate registry or mirror with a private CA, e.g. resources/CA.cer for Zot on kind, so Flux can
-  # fetch OCI charts from it when CERTS=true
-  if [ -n "${CORP_REGISTRY_CA:-}" ]; then
-    if [ ! -f "${CORP_REGISTRY_CA}" ]; then
-      echo "ERROR: combined_ca_certs: CORP_REGISTRY_CA ${CORP_REGISTRY_CA} not found" >&2
-      exit 1
-    fi
-    cat "${CORP_REGISTRY_CA}" >> /tmp/combined-certs.pem
-    echo "" >> /tmp/combined-certs.pem
-  fi
-
   if [ "$CLUSTER_TYPE" == "crc" ]; then
     route_crc_ca
     cat /tmp/combined-router-ca.pem >> /tmp/combined-certs.pem
