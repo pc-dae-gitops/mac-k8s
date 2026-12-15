@@ -215,8 +215,7 @@ How it works:
   as does one raised by another repository's agent. Other issues are ignored until the label is added or a comment
   mentions `@claude`. While an issue has the `claude` label, every comment on it is processed without `@claude`. Once
   the label is removed, only comments mentioning `@claude` are. A comment or review mentioning `@claude` always starts
-  the agent. The `authorise` job, on a
-  GitHub-hosted runner, asks the API for the person's permission, the events' `author_association` says `CONTRIBUTOR`
+  the agent. The `authorise` job, on the repository's Claude runner, asks the API for the person's permission, the events' `author_association` says `CONTRIBUTOR`
   for organisation members whose membership is private. Anyone else's issues and comments are ignored, the
   repositories are public and the agent can read the cluster.
 - The agent answers questions with a comment. It makes changes on `claude/` branches and opens a pull request.
