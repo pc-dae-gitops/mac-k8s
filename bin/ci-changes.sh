@@ -2,10 +2,10 @@
 
 # Works out what a change affects, for the CI workflow, .github/workflows/ci.yaml. Prints name=value lines, true or
 # false, for $GITHUB_OUTPUT: arc_runners_chart (local-cluster/apps/arc-runners), arc_runner_image (images/arc-runner),
-# workflows (.github/workflows, .github/actions and .github/actionlint.yaml), claude_actions (.github/actions) and
+# kind (kind-cluster.sh, the scripts it sources, its configuration and extras, and bin/test), workflows (.github/workflows, .github/actions and .github/actionlint.yaml), claude_actions (.github/actions) and
 # ci_scripts (bin/ci-*.sh). A change to the CI scripts or workflow runs every check.
 # Usage: bin/ci-changes.sh <base commit> [<head commit>]
-# Version: 1.1
+# Version: 1.2
 
 set -euo pipefail
 
@@ -30,6 +30,7 @@ function check() {
 
 echo "arc_runners_chart=$(check '^local-cluster/apps/arc-runners/')"
 echo "arc_runner_image=$(check '^images/arc-runner/')"
+echo "kind=$(check '^(bin/kind-cluster\.sh|bin/envs\.sh|bin/lib\.sh|bin/test/|resources/kind)')"
 echo "workflows=$(check '^\.github/(workflows/|actions/|actionlint\.yaml$)')"
 echo "claude_actions=$(check '^\.github/actions/')"
 echo "ci_scripts=${ci}"

@@ -22,8 +22,8 @@
 #
 # A watched workflow's failed run starts it at once, the hourly sweep catches the rest: other workflows' runs, reruns,
 # and runs whose event was dropped. Every run sweeps the last lookback-hours for failed runs it hasn't handled, so
-# nothing is missed. The find job checks on a GitHub-hosted runner whether there are any, so the Claude runner only
-# starts when there is something to do. actions: write is for retrying runs.
+# nothing is missed. The find job checks whether there are any, with GITHUB_TOKEN, so the monitor job, and Claude, only
+# run when there is something to do. actions: write is for retrying runs.
 name: Claude monitor
 
 on:
@@ -86,8 +86,8 @@ permissions:
   issues: read
 
 jobs:
-  # Whether there are failed runs to handle, on a GitHub-hosted runner, with GITHUB_TOKEN. Not for a watched run that
-  # didn't fail
+  # Whether there are failed runs to handle, with GITHUB_TOKEN, on the Claude runner. Not for a watched run that didn't
+  # fail
   find:
     if: >-
       github.event_name != 'workflow_run' ||

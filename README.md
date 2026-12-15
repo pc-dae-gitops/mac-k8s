@@ -205,13 +205,14 @@ Docker Desktop's VM, kind's host on a Mac, registers them. On other nodes, regis
 
 ### CI
 
-`.github/workflows/ci.yaml` runs on pull requests and pushes to `main`, on the `pc-dae-gitops-mac-k8s-runners` scale
-set. `bin/ci-changes.sh` works out what a change touches and CI runs the checks for it:
+`.github/workflows/ci.yaml` runs on pull requests and pushes to any branch, on the `pc-dae-gitops-mac-k8s-runners`
+scale set. `bin/ci-changes.sh` works out what a change touches and CI runs the checks for it:
 
 | Change | Check |
 | --- | --- |
 | `local-cluster/apps/arc-runners` | `bin/ci-arc-runners-chart.sh`: `helm lint`, `helm template` with BuildKit off and on, through the upstream chart, `kubeconform`, and checks the sidecar is only there when it's on |
 | `images/arc-runner` | `bin/ci-arc-runner-image.sh`: `hadolint`, the pinned docker CLI and buildx downloads for amd64 and arm64, and a `docker login` without a daemon |
+| `bin/kind-cluster.sh`, `bin/envs.sh`, `bin/lib.sh`, `bin/test`, `resources/kind*` | `shellcheck`, and `bin/test/kind-cluster-test.sh` renders the kind configuration with stub `kind`, `docker` and `kubectl` |
 | `.github/workflows`, `.github/actions` | `actionlint`, with the runner labels in `.github/actionlint.yaml` |
 | `.github/actions` | `bin/ci-claude-actions.sh`: `shellcheck` on the actions' scripts, and tests of the Claude monitor's scripts with a stub `gh` |
 | `bin/ci-*.sh`, `ci.yaml` | all of the above, `shellcheck` and `bin/ci-changes-test.sh` |
@@ -237,8 +238,8 @@ How it works:
   as does one raised by another repository's agent. Other issues are ignored until the label is added or a comment
   mentions `@claude`. While an issue has the `claude` label, every comment on it is processed without `@claude`. Once
   the label is removed, only comments mentioning `@claude` are. A comment or review mentioning `@claude` always starts
-  the agent. The `authorise` job, on the repository's Claude runner, asks the API for the person's permission, the events' `author_association` says `CONTRIBUTOR`
-  for organisation members whose membership is private. Anyone else's issues and comments are ignored, the
+  the agent. The `authorise` job, on the repository's Claude runner, asks the API for the person's permission, the
+  events' `author_association` says `CONTRIBUTOR` for organisation members whose membership is private. Anyone else's issues and comments are ignored, the
   repositories are public and the agent can read the cluster.
 - The agent answers questions with a comment. It makes changes on `claude/` branches and opens a pull request.
 - A human reviews the pull request. On the agent's own pull requests, every review that isn't an approval, and every
@@ -304,7 +305,7 @@ Claude agent fix it, or explains it, so failures are dealt with without a human 
 | Part | What it does |
 | ---- | ------------ |
 | `.github/workflows/monitor.yaml`, in each repository | Calls the reusable workflow when a watched workflow completes, hourly, and on demand |
-| `.github/workflows/claude-monitor.yaml` | The reusable workflow: the `find` job, on a GitHub-hosted runner, checks for failed runs to handle, the `monitor` job handles them on the repository's Claude runner |
+| `.github/workflows/claude-monitor.yaml` | The reusable workflow: the `find` job checks for failed runs to handle, the `monitor` job handles them on the repository's Claude runner |
 | `.github/actions/claude-monitor` | The composite action: finds the runs again, installs `monitor-policy.md` and the monitor's tools, runs claude-code-action, `claude-sonnet-5-5` by default, and records the runs as handled |
 
 - A failed run of a workflow the caller lists in `workflow_run` starts the monitor at once. The hourly sweep catches

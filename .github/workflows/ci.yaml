@@ -14,10 +14,17 @@ on:
 permissions:
   contents: read
 
+# A pull request's runs and its branch's push runs are in separate groups, so a push doesn't cancel the pull request's
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   changes:
     runs-on: pc-dae-gitops-mac-k8s-runners
     outputs:
+      arc_runners_chart: ${{ steps.changes.outputs.arc_runners_chart }}
+      arc_runner_image: ${{ steps.changes.outputs.arc_runner_image }}
       kind: ${{ steps.changes.outputs.kind }}
       workflows: ${{ steps.changes.outputs.workflows }}
       claude_actions: ${{ steps.changes.outputs.claude_actions }}
@@ -30,6 +37,22 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: bin/ci-changes.sh "${BASE}" "${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
+
+  arc-runners-chart:
+    needs: changes
+    if: needs.changes.outputs.arc_runners_chart == 'true'
+    runs-on: pc-dae-gitops-mac-k8s-runners
+    steps:
+      - uses: actions/checkout@v4
+      - run: bin/ci-arc-runners-chart.sh
+
+  arc-runner-image:
+    needs: changes
+    if: needs.changes.outputs.arc_runner_image == 'true'
+    runs-on: pc-dae-gitops-mac-k8s-runners
+    steps:
+      - uses: actions/checkout@v4
+      - run: bin/ci-arc-runner-image.sh
 
   kind:
     needs: changes
