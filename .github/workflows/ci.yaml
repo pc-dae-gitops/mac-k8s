@@ -1,23 +1,24 @@
-# CI: runs the checks for what a change touches, see bin/ci-changes.sh, on a push to any branch, main or a pull
-# request's branch, and on a pull request. A push checks what it changed, a pull request what it changes against its
-# base, so a branch is checked before it has a pull request, and a pull request's whole change is checked too.
-# This repository publishes nothing from GitHub Actions, so there is no CD workflow.
+# CI: runs the checks for what a change touches, see bin/ci-changes.sh. The CD workflow, cd.yaml, calls it on a push to
+# main or a pull request, and builds the arc-runner image only if it passes. CI also runs by itself on a push to any
+# other branch, so a branch is checked before it has a pull request. A push checks what it changed, a pull request what
+# it changes against its base.
 # Its jobs run on the repository's runner scale set, pc-dae-gitops-mac-k8s-runners, which has no publishing
 # credentials: they run the change's own code.
 name: CI
 
 on:
   push:
-    branches: ['**']
-  pull_request:
+    branches-ignore: [main]
+  workflow_call:
 
 permissions:
   contents: read
 
-# A pull request's runs and its branch's push runs are in separate groups, so a push doesn't cancel the pull request's
+# A pull request's runs and its branch's push runs are in separate groups, so a push doesn't cancel the pull request's.
+# Each push to main has its own group and isn't cancelled, so CD releases every merge
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event.pull_request.number || (github.ref == 'refs/heads/main' && github.sha) || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   changes:
@@ -45,6 +46,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: bin/ci-arc-runners-chart.sh
+      - name: The chart's runnerImageTag is the image's version
+        run: bin/ci-arc-runner-version.sh
 
   arc-runner-image:
     needs: changes
@@ -52,7 +55,13 @@ jobs:
     runs-on: pc-dae-gitops-mac-k8s-runners
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - run: bin/ci-arc-runner-image.sh
+      - name: The version, images/arc-runner/VERSION, is raised when the image changes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: bin/ci-arc-runner-version.sh "${BASE}" "${GITHUB_SHA}"
 
   kind:
     needs: changes
@@ -109,3 +118,5 @@ jobs:
         run: PATH="${HOME}/.local/bin:${PATH}" shellcheck bin/ci-*.sh
       - name: Test bin/ci-changes.sh
         run: bin/ci-changes-test.sh
+      - name: Test bin/ci-arc-runner-version.sh and bin/ci-arc-runner-tag.sh
+        run: bin/ci-arc-runner-version-test.sh

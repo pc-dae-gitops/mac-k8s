@@ -4,7 +4,7 @@ name: Claude monitor
 
 on:
   workflow_run:
-    workflows: [CI, Claude agent, Claude reviewer]
+    workflows: [CI, CD, Claude agent, Claude reviewer]
     types: [completed]
   schedule:
     - cron: "23 * * * *"
