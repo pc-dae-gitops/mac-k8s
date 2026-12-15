@@ -31,7 +31,7 @@ function check() {
 
 echo "arc_runners_chart=$(check '^(local-cluster/apps/arc-runners/|resources/cluster-config\.yaml$)')"
 echo "arc_runner_image=$(check '^images/arc-runner/')"
-echo "kind=$(check '^(bin/kind-cluster\.sh|bin/envs\.sh|bin/lib\.sh|bin/test/|resources/kind)')"
+echo "kind=$(check '^(bin/kind-cluster\.sh|bin/setup\.sh|bin/envs\.sh|bin/lib\.sh|bin/test/|resources/kind)')"
 echo "workflows=$(check '^\.github/(workflows/|actions/|actionlint\.yaml$)')"
 echo "claude_actions=$(check '^\.github/actions/')"
 echo "ci_scripts=${ci}"

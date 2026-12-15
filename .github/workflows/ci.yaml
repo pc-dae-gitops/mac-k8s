@@ -72,6 +72,8 @@ jobs:
           shellcheck -S error -s bash bin/kind-cluster.sh resources/kind-extras/*.sh
       - name: Render the kind configuration
         run: bin/test/kind-cluster-test.sh
+      - name: Test setup.sh without --target
+        run: bin/test/setup-target-test.sh
 
   workflows:
     needs: changes

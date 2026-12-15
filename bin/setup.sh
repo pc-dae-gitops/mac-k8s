@@ -16,6 +16,8 @@ function usage()
     echo "          current repository if present, otherwise the default in ${GITHUB_GLOBAL_CONFIG_REPO:-mac-k8s}" >&2
     echo "          see kind-cluster.sh --help for kind configuration options" >&2
     echo "  --target <type>: use the cluster to create and manage a target cluster, type eks is supported" >&2
+    echo "          without --target no target cluster is deployed, local-cluster/flux/target-deploy.yaml written by" >&2
+    echo "          an earlier --target is removed, unless the cluster has the target's Terraform objects" >&2
     echo "          eks: tofu-controller creates an EKS cluster, see eks-target.sh. The target cluster's" >&2
     echo "          configuration is in the cluster config repo target-cluster folder" >&2
     echo "  --no-wait: do not wait for flux to be ready" >&2
@@ -113,6 +115,10 @@ ensure_namespace flux-system
 if [ -n "$target" ]; then
   # Writes the target's Flux files to local-cluster/flux, committed and pushed with the cluster config below
   $SCRIPT_DIR/${target}-target.sh $debug_str
+else
+  # Without --target no target cluster is deployed, the Flux files an earlier setup.sh --target wrote are removed,
+  # unless the cluster already has the target's Terraform objects
+  remove_target_deploy "${target_path}/flux"
 fi
 
 if [ "$CLUSTER_TYPE" != "k8s" ]; then
@@ -243,7 +249,8 @@ if [ "$CLUSTER_TYPE" == "eks" ]; then
   tf_backend_env
   cat $(local_or_global resources/eks-tf-config.yaml) | envsubst > ${target_path}/flux/tf-config.yaml
 fi
-# Includes the target cluster files written by <target>-target.sh, if setup.sh --target was used
+# Includes the target cluster files written by <target>-target.sh, if setup.sh --target was used, or the removal of
+# target-deploy.yaml if it wasn't
 commit_and_push "update cluster config" ${target_path}/flux
 
 b64w=""

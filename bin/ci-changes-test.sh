@@ -63,6 +63,10 @@ head="$(commit resources/kind-extras/host-data.yaml)"
 expect "${base}" "${head}" "$(outputs false false true false false false)"
 
 base="${head}"
+head="$(commit bin/setup.sh)"
+expect "${base}" "${head}" "$(outputs false false true false false false)"
+
+base="${head}"
 head="$(commit bin/kind-cluster.sh bin/test/kind-cluster-test.sh)"
 expect "${base}" "${head}" "$(outputs false false true false false false)"
 
