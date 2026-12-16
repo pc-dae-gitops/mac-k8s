@@ -121,8 +121,9 @@ These are for a human, the agent can't create secrets or tokens. For each config
    the configuration repositories alerts go to. Not the Claude agent's App: that one can also write issues and pull
    requests, and a dispatch from a separate App only starts `alerts.yaml`, which raises the issue with the agent's App.
    Its App ID and private key go in Vault, and the configuration repository's `deploy-apps.sh` writes them there from
-   environment variables in the human's bash profile, e.g. `GITHUB_CLAUDE_MON_APP_ID` and
-   `GITHUB_CLAUDE_MON_APP_PRIVATE_KEY`, like the other App credentials in its `apps.yaml`. From there:
+   environment variables in the human's bash profile, `GITHUB_CLAUDE_MON_APP_ID`,
+   `GITHUB_CLAUDE_MON_APP_PRIVATE_KEY` and `GITHUB_CLAUDE_MON_APP_INSTALL_ID`, like the other App credentials in its
+   `apps.yaml`. From there:
    - **Flux:** the `github-alerts` secret in `flux-system`, from Vault with an ExternalSecret, holds `githubAppID`,
      `githubAppPrivateKey` and `githubAppInstallationOwner`, the account the App is installed on, e.g. `pc-dae-gitops`.
      notification-controller, v1.9.4 here, looks the installation up from the owner and mints and renews the App's
@@ -133,8 +134,8 @@ These are for a human, the agent can't create secrets or tokens. For each config
      reloads, and Alertmanager reads as a `credentials_file`. Installation tokens last an hour, so the token is always
      valid. The generator, in External Secrets Operator v0.12.1 as in later versions, needs the App's **installation
      ID**: it doesn't look it up from the owner. It isn't secret, it is the number at the end of the installation's
-     settings page URL, `https://github.com/organizations/<org>/settings/installations/<id>`, e.g. in a
-     `GITHUB_CLAUDE_MON_APP_INSTALL_ID_PC_DAE_GITOPS` variable, named like the ARC runners' App's.
+     settings page URL, `https://github.com/organizations/<org>/settings/installations/<id>`, in the
+     `GITHUB_CLAUDE_MON_APP_INSTALL_ID` variable.
 
    **Contents write also lets the App's tokens push branches and tags to those repositories**, not only send events:
    the default branch's ruleset still stops them changing the default branch, and every change still needs a human's
