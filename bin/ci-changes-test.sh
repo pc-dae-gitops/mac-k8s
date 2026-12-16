@@ -2,7 +2,7 @@
 
 # Tests bin/ci-changes.sh on commits in a scratch git repository, checking its output for each kind of change.
 # Usage: bin/ci-changes-test.sh
-# Version: 1.5
+# Version: 1.6
 
 set -euo pipefail
 
@@ -90,6 +90,11 @@ expect "${base}" "${head}" "$(outputs false false false false false false false 
 base="${head}"
 head="$(commit local-cluster/apps/claude-monitor/chart/values.yaml)"
 expect "${base}" "${head}" "$(outputs false false false false false false false true false)"
+
+# The monitor's end to end test, in bin/test, is checked with the monitor, and bin/test runs the kind tests
+base="${head}"
+head="$(commit bin/test/claude-monitor-webhook-test.sh bin/test/github-stub.py)"
+expect "${base}" "${head}" "$(outputs false false true false false false false true false)"
 
 base="${head}"
 head="$(commit .github/actions/claude-agent/watch-merge-runs)"

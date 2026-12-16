@@ -2,17 +2,19 @@
 
 # Checks the Claude monitor, images/claude-monitor, and its chart, local-cluster/apps/claude-monitor/chart:
 # - the Go code: gofmt, go vet, and the tests with the race detector
-# - the image: hadolint on the Dockerfile, the pinned kubectl and flux downloads and their checksums exist for both
-#   platforms, linux/amd64 and linux/arm64, and the pinned Claude Code CLI version is on npm. The CI runners have no
-#   Docker daemon to build the image, the CD workflow builds it on pull requests
+# - the image: hadolint on the Dockerfile, and its pinned alpine base, the same in the Makefile, is on Docker Hub. The
+#   CI runners have no Docker daemon to build the image, the CD workflow builds it on pull requests
 # - the version, images/claude-monitor/VERSION: x.y.z, the chart's image.tag, and, given a base commit, raised when
 #   what goes into the image changes, anything in images/claude-monitor except the Makefile, VERSION and Markdown
 # - the chart: helm lint, helm template with the defaults and with every option, validated with kubeconform, the image
 #   with and without a corporate registry or mirror, and the configuration it renders loaded by the monitor itself,
-#   claude-monitor -check, so a chart default the monitor rejects fails here, not in the cluster
-# Needs go, helm and yq, installs hadolint and kubeconform with bin/ci-tools.sh.
+#   claude-monitor -check, so a chart default the monitor rejects fails here, not in the cluster, and the RBAC only
+#   for the k8s mode
+# - the webhook: runs the monitor against a stub GitHub API, posts an Alertmanager notification firing, again, and
+#   resolved, and checks it raised one issue, commented on it and closed it, see bin/test/claude-monitor-webhook-test.sh
+# Needs go, helm, yq, jq, curl and openssl, installs hadolint and kubeconform with bin/ci-tools.sh.
 # Usage: bin/ci-claude-monitor.sh [<base commit> [<head commit>]]
-# Version: 1.0
+# Version: 2.0
 
 set -euo pipefail
 
@@ -47,38 +49,17 @@ go build -o "${work}/claude-monitor" .
 echo "--- hadolint"
 hadolint --failure-threshold warning Dockerfile
 
-echo "--- the image's pinned downloads"
-function arg() {
-    sed -n "s/^ARG $1=//p" Dockerfile | head -1
-}
-kubectl_version="$(arg KUBECTL_VERSION)"
-flux_version="$(arg FLUX_VERSION)"
-claude_code_version="$(arg CLAUDE_CODE_VERSION)"
-if [[ -z "${kubectl_version}" || -z "${flux_version}" || -z "${claude_code_version}" ]]; then
-    fail "the Dockerfile doesn't pin KUBECTL_VERSION, FLUX_VERSION and CLAUDE_CODE_VERSION"
+echo "--- the image's base"
+# The Dockerfile's and the Makefile's base image are the same pinned tag, and it exists on Docker Hub
+base_image="$(sed -n 's/^ARG BASE_IMAGE=//p' Dockerfile | head -1)"
+if ! grep -q "BASE_IMAGE  ?= .*,${base_image})" Makefile; then
+    fail "the Makefile's BASE_IMAGE isn't the Dockerfile's, ${base_image}"
+fi
+if [[ "${base_image}" =~ ^alpine:([0-9]+\.[0-9]+)$ ]] &&
+    curl -fsSL -o /dev/null "https://hub.docker.com/v2/repositories/library/alpine/tags/${BASH_REMATCH[1]}"; then
+    echo "ok ${base_image} is on Docker Hub"
 else
-    checksums="$(curl -fsSL "https://github.com/fluxcd/flux2/releases/download/v${flux_version}/flux_${flux_version}_checksums.txt")" ||
-        fail "flux ${flux_version}'s checksums don't exist"
-    for arch in amd64 arm64; do
-        url="https://dl.k8s.io/release/v${kubectl_version}/bin/linux/${arch}/kubectl"
-        if curl -fsSLI -o /dev/null "${url}" && grep -Eq '^[0-9a-f]{64}$' <<<"$(curl -fsSL "${url}.sha256")"; then
-            echo "ok ${url} and its checksum"
-        else
-            fail "${url} or its checksum doesn't exist"
-        fi
-        flux="flux_${flux_version}_linux_${arch}.tar.gz"
-        url="https://github.com/fluxcd/flux2/releases/download/v${flux_version}/${flux}"
-        if curl -fsSLI -o /dev/null "${url}" && grep -q " ${flux}\$" <<<"${checksums}"; then
-            echo "ok ${url} and its checksum"
-        else
-            fail "${url} or its checksum doesn't exist"
-        fi
-    done
-    if [[ "$(npm view "@anthropic-ai/claude-code@${claude_code_version}" version 2>/dev/null)" == "${claude_code_version}" ]]; then
-        echo "ok @anthropic-ai/claude-code@${claude_code_version} is on npm"
-    else
-        fail "@anthropic-ai/claude-code@${claude_code_version} isn't on npm"
-    fi
+    fail "the base image, ${base_image}, isn't a pinned alpine:x.y on Docker Hub"
 fi
 
 echo "--- the version"
@@ -112,36 +93,26 @@ cat > "${work}/full.yaml" <<'VALUES'
 clusterName: test-cluster
 configRepo: example/config
 config:
-  modes: [k8s, metrics, logs, alerts]
-  interval: 1m
+  modes: [alerts, k8s]
+  repositories: [example/app]
   maxOpenIssues: 5
-  response:
-    raiseDelay: 2m
-    persistDelay: 10m
-    clearDelay: 2m
-    closeOnClear: false
+  onResolved: comment
+  routes:
+    critical:
+      labels: [needs-human, urgent]
+      assignees: [oncall]
+    info:
+      raise: true
+      agent: false
   k8s:
-    response:
-      raiseDelay: 30s
+    interval: 1m
+    for: 2m
+    keepFiringFor: 10m
+    repeatInterval: 1h
     excludeNamespaces: [kube-node-lease]
     restartThreshold: 5
-  metrics:
-    url: http://vmsingle-vm.victoria-metrics.svc:8428
-    response:
-      persistDelay: 30m
-    rules:
-      - name: api-errors
-        query: sum by (service) (rate(http_requests_total{code=~"5.."}[5m])) > 1
-        title: "{{.service}} is returning errors"
-        severity: critical
-  logs:
-    ignoreCollectors: true
-  alerts:
-    staleAfter: 12h
-  triage:
-    model: claude-sonnet-5-5
-    maxTurns: 10
-    instructions: The voters app is user facing, treat its problems as urgent
+  watchdog:
+    timeout: 30m
 alerts:
   tokenSecretName: claude-monitor-alerts
 ingress:
@@ -174,9 +145,10 @@ function effective() {
     jq -r "$2" "${work}/$1-effective.json"
 }
 [[ "$(effective base '.modes | join(",")')" == "alerts" ]] || fail "the default modes aren't alerts only"
-[[ "$(effective base '.response | [.raiseDelay, .persistDelay, .clearDelay, .closeOnClear] | join(",")')" == "1m0s,5m0s,1m0s,true" ]] ||
-    fail "the default response settings aren't 1m, 5m, 1m and close on clear"
-[[ "$(effective full '.k8s.response.raiseDelay')" == "30s" && "$(effective full '.metrics.rules | length')" == "1" ]] ||
+[[ "$(effective base '[.routes.critical.agent, .routes.warning.agent, .routes.info.raise, .onResolved] | join(",")')" == "true,true,false,close" ]] ||
+    fail "the default routes aren't critical and warning to the agent, info not raised, and close on resolve"
+[[ "$(effective base '.watchdog.timeout')" == "0s" ]] || fail "the watchdog should be off by default"
+[[ "$(effective full '[.k8s.for, .k8s.repeatInterval, .routes.critical.assignees[0], .watchdog.timeout] | join(",")')" == "2m0s,1h0m0s,oncall,30m0s" ]] ||
     fail "the full values' overrides aren't in the configuration"
 [[ "$(effective full '.github.privateKeyFile')" == "/etc/claude-monitor/github/private-key" ]] ||
     fail "the private key isn't read from the mounted Secret"
@@ -197,23 +169,46 @@ repository="$(yq '.image.repository' "${CHART}/values.yaml")"
 
 # The full values: proxy, CAs, alert token and the private key only as a file
 deployment="$(yq 'select(.kind == "Deployment")' "${work}/full-rendered.yaml")"
-for want in HTTPS_PROXY NODE_EXTRA_CA_CERTS ALERTS_TOKEN GITHUB_APP_ID; do
+for want in HTTPS_PROXY ALERTS_TOKEN GITHUB_APP_ID; do
     yq -e ".spec.template.spec.containers[0].env[] | select(.name == \"${want}\")" <<<"${deployment}" >/dev/null ||
         fail "the full values' Deployment has no ${want}"
 done
+yq -e '.spec.template.spec.containers[0].volumeMounts[] | select(.mountPath == "/etc/ssl/certs/custom-ca.crt")' <<<"${deployment}" >/dev/null ||
+    fail "the full values' Deployment doesn't mount the custom CAs"
 if grep -qx 'private-key' <<<"$(yq '.spec.template.spec.containers[0].env[].valueFrom.secretKeyRef.key' <<<"${deployment}")"; then
-    fail "the private key mustn't be in the environment, Claude's commands could see it"
+    fail "the private key mustn't be in the environment"
 fi
 [[ "$(yq '.spec.template.spec.imagePullSecrets[0].name' <<<"${deployment}")" == "corp-pull" ]] || fail "the pull secret isn't used"
 [[ "$(yq 'select(.kind == "Ingress") | .spec.rules[0].http.paths[0].path' "${work}/full-rendered.yaml")" == "/alerts" ]] ||
     fail "the ingress should only route /alerts"
-if grep -qx 'secrets' <<<"$(yq 'select(.kind == "ClusterRole") | .rules[].resources[]' "${work}/base-rendered.yaml")"; then
+
+# RBAC only for the k8s mode, read-only, without Secrets
+if grep -q '^kind: ClusterRole' "${work}/base-rendered.yaml"; then
+    fail "the alerts mode alone needs no ClusterRole"
+fi
+[[ "$(yq 'select(.kind == "Deployment") | .spec.template.spec.automountServiceAccountToken' "${work}/base-rendered.yaml")" == "false" ]] ||
+    fail "the alerts mode alone shouldn't mount a ServiceAccount token"
+[[ "$(yq '.spec.template.spec.automountServiceAccountToken' <<<"${deployment}")" == "true" ]] ||
+    fail "the k8s mode needs its ServiceAccount token"
+role="$(yq 'select(.kind == "ClusterRole")' "${work}/full-rendered.yaml")"
+[[ -n "${role}" ]] || fail "the k8s mode has no ClusterRole"
+if grep -qx 'secrets' <<<"$(yq '.rules[].resources[]' <<<"${role}")"; then
     fail "the ClusterRole mustn't read Secrets"
+fi
+if [[ "$(yq '[.rules[].verbs[]] | unique | join(",")' <<<"${role}")" != "get,list" ]]; then
+    fail "the ClusterRole should only get and list"
 fi
 
 # Without clusterName or configRepo the chart fails
 if helm template claude-monitor "${CHART}" >/dev/null 2>&1; then
     fail "the chart rendered without clusterName and configRepo"
+fi
+
+echo "--- the webhook, end to end"
+if "${ROOT_DIR}/bin/test/claude-monitor-webhook-test.sh" "${work}/claude-monitor"; then
+    echo "ok the webhook raised, commented on and closed one issue"
+else
+    fail "the webhook's end to end test failed"
 fi
 
 if [[ "${failures}" -gt 0 ]]; then

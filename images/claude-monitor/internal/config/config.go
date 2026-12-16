@@ -1,5 +1,4 @@
-// Package config loads the Claude monitor's configuration, a YAML file, and works out each mode's response settings
-// from the global ones and the mode's overrides.
+// Package config loads the Claude monitor's configuration, a YAML file, applies its defaults and validates it.
 package config
 
 import (
@@ -14,16 +13,31 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// The monitoring modes
+// The monitor's sources
 const (
-	ModeK8s     = "k8s"
-	ModeMetrics = "metrics"
-	ModeLogs    = "logs"
-	ModeAlerts  = "alerts"
+	// Alerts sent to the webhook, the monitor's main source
+	ModeAlerts = "alerts"
+	// The Kubernetes API, the fallback for a cluster without an alerting stack
+	ModeK8s = "k8s"
 )
 
-// AllModes is every mode, in the order the monitor polls them
-var AllModes = []string{ModeK8s, ModeMetrics, ModeLogs, ModeAlerts}
+// AllModes is every mode
+var AllModes = []string{ModeAlerts, ModeK8s}
+
+// The severities, an alert's severity label, or its sender's priority, is mapped to one of them
+const (
+	SeverityCritical = "critical"
+	SeverityWarning  = "warning"
+	SeverityInfo     = "info"
+)
+
+// The OnResolved values
+const (
+	// Close the issue when its alert is resolved
+	OnResolvedClose = "close"
+	// Comment that it is resolved, and leave the issue open for the agent or a human to close
+	OnResolvedComment = "comment"
+)
 
 // Duration is a time.Duration read from a Go duration string, e.g. 1m or 90s
 type Duration struct{ time.Duration }
@@ -45,95 +59,55 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// MarshalJSON writes the duration as a string, for the status page
+// MarshalJSON writes the duration as a string, for the status page and -check
 func (d Duration) MarshalJSON() ([]byte, error) { return json.Marshal(d.String()) }
 
-// Response says how the monitor reports a problem. Unset fields take the global value. They are guidance for Claude's
-// triage, which can report sooner, later, or not at all, see the triage package
-type Response struct {
-	// How long a problem must last before it is reported
-	RaiseDelay *Duration `json:"raiseDelay,omitempty"`
-	// How often a problem that persists is reported again, on the same issue
-	PersistDelay *Duration `json:"persistDelay,omitempty"`
-	// How long a problem must be gone before it is reported resolved
-	ClearDelay *Duration `json:"clearDelay,omitempty"`
-	// Close the issue when the problem is resolved
-	CloseOnClear *bool `json:"closeOnClear,omitempty"`
+// Route says what the monitor does with an alert of a severity
+type Route struct {
+	// Raise an issue for it. An alert that isn't raised is left to the alerting stack, e.g. info alerts, which a
+	// scheduled review reads from the backends
+	Raise *bool `json:"raise,omitempty"`
+	// Give the issue the agent's label, issueLabel, so the Claude agent starts on it
+	Agent *bool `json:"agent,omitempty"`
+	// Extra labels for the issue, e.g. needs-human
+	Labels []string `json:"labels,omitempty"`
+	// People to assign the issue to, e.g. whoever is on call
+	Assignees []string `json:"assignees,omitempty"`
 }
 
-// Effective is a Response with every field set
-type Effective struct {
-	RaiseDelay   time.Duration `json:"raiseDelay"`
-	PersistDelay time.Duration `json:"persistDelay"`
-	ClearDelay   time.Duration `json:"clearDelay"`
-	CloseOnClear bool          `json:"closeOnClear"`
-}
-
-// Rule is a metrics or logs query whose results are problems, one per series it returns
-type Rule struct {
-	Name string `json:"name"`
-	// A PromQL instant query for metrics, a LogQL metric query for logs. Each series it returns is a problem
-	Query string `json:"query"`
-	// The issue title, a Go template over the series' labels, e.g. "{{.namespace}}/{{.pod}} is restarting", and
-	// .value, the series' value
-	Title string `json:"title,omitempty"`
-	// What the problem means and what to look at, given to Claude and put in the issue
-	Description string `json:"description,omitempty"`
-	Severity    string `json:"severity,omitempty"`
-	// Logs only: a LogQL log query, a template like Title, whose latest lines are added to the problem as examples
-	Sample string `json:"sample,omitempty"`
-}
-
-// K8s configures the k8s mode, which checks the cluster through the Kubernetes API
+// K8s configures the k8s mode, the fallback for clusters without an alerting stack: the monitor checks the cluster
+// through the Kubernetes API and turns what it finds into alerts, with the same for, repeat and resolve timing an
+// alert rule and Alertmanager would give them
 type K8s struct {
-	Response Response `json:"response,omitempty"`
+	// How often the cluster is checked
+	Interval *Duration `json:"interval,omitempty"`
+	// How long a problem must last before it fires, like an alert rule's for
+	For *Duration `json:"for,omitempty"`
+	// How long a fired problem must be gone before it is resolved, like an alert rule's keep_firing_for
+	KeepFiringFor *Duration `json:"keepFiringFor,omitempty"`
+	// How often a problem that persists is reported again, like Alertmanager's repeat_interval
+	RepeatInterval *Duration `json:"repeatInterval,omitempty"`
 	// Only these namespaces, all if empty
 	Namespaces []string `json:"namespaces,omitempty"`
 	// Not these namespaces
 	ExcludeNamespaces []string `json:"excludeNamespaces,omitempty"`
-	// A pod with more restarts than this, whose last restart was within the poll interval's window, is a problem
+	// A pod with more restarts than this, whose last restart was in the last 15 minutes, is a problem
 	RestartThreshold int32 `json:"restartThreshold,omitempty"`
-	// A pod pending for longer than this is a problem
+	// A pod or volume claim pending for longer than this is a problem
 	PendingAfter *Duration `json:"pendingAfter,omitempty"`
-	// Check Flux Kustomizations and HelmReleases, if their CRDs are installed
+	// Check Flux Kustomizations, HelmReleases and sources, if their CRDs are installed
 	Flux *bool `json:"flux,omitempty"`
 }
 
-// Backend configures the metrics or logs mode's query backend
-type Backend struct {
-	Response Response `json:"response,omitempty"`
-	// The backend's query URL, e.g. http://vmsingle-vm.victoria-metrics.svc:8428 or http://loki.loki.svc:3100. Found
-	// from the cluster's Services when empty, see the sources package
-	URL string `json:"url,omitempty"`
-	// Use the backend even if no OpenTelemetry collectors are running
-	IgnoreCollectors bool `json:"ignoreCollectors,omitempty"`
-	// The rules, the defaults when empty
-	Rules []Rule `json:"rules,omitempty"`
-	// Request timeout
+// Watchdog configures the dead man's switch: the alerting stack sends an always firing alert, e.g. the
+// kubernetes-mixin's Watchdog, and the monitor raises an issue when it stops arriving, because alerting itself has
+// stopped
+type Watchdog struct {
+	// The always firing alert's alertname
+	AlertName string `json:"alertName,omitempty"`
+	// Raise an issue when the alert hasn't arrived for this long, 0 turns the watchdog off. Make it a few times
+	// Alertmanager's repeat_interval for the watchdog's route
 	Timeout *Duration `json:"timeout,omitempty"`
-}
-
-// Alerts configures the alerts mode, a webhook receiver for Alertmanager, Grafana, New Relic and Splunk alerts
-type Alerts struct {
-	Response Response `json:"response,omitempty"`
-	// A firing alert with no endsAt that hasn't been sent again for this long is treated as resolved. For backends
-	// that don't send resolved notifications, e.g. Splunk
-	StaleAfter *Duration `json:"staleAfter,omitempty"`
-}
-
-// Triage configures Claude's triage of each report, with the Claude Code CLI
-type Triage struct {
-	Enabled *bool `json:"enabled,omitempty"`
-	// The Claude Code CLI
-	Command string `json:"command,omitempty"`
-	Model   string `json:"model,omitempty"`
-	// Limits on each triage
-	MaxTurns int       `json:"maxTurns,omitempty"`
-	Timeout  *Duration `json:"timeout,omitempty"`
-	// Extra guidance for Claude, added to the prompt
-	Instructions string `json:"instructions,omitempty"`
-	// The read-only commands Claude may run to look into a problem
-	AllowedTools []string `json:"allowedTools,omitempty"`
 }
 
 // GitHub configures the GitHub App the monitor raises issues with
@@ -141,8 +115,8 @@ type GitHub struct {
 	APIURL string `json:"apiURL,omitempty"`
 	// The App's ID or client ID, from GITHUB_APP_ID when empty
 	AppID string `json:"appID,omitempty"`
-	// The App's installation on the configuration repository, from GITHUB_APP_INSTALLATION_ID when empty, looked up
-	// when that is empty too
+	// The App's installation on the configuration repository's owner, from GITHUB_APP_INSTALLATION_ID when empty,
+	// looked up when that is empty too. Other owners' installations are always looked up
 	InstallationID string `json:"installationID,omitempty"`
 	// The App's private key, a PEM file
 	PrivateKeyFile string `json:"privateKeyFile,omitempty"`
@@ -152,27 +126,33 @@ type GitHub struct {
 type Config struct {
 	// The cluster's name, in the issues' titles and markers, from CLUSTER_NAME when empty
 	ClusterName string `json:"clusterName,omitempty"`
-	// owner/repo, the configuration repository the issues are raised on, from CONFIG_REPO when empty
+	// owner/repo, the configuration repository, where issues are raised unless an alert's repoLabel says otherwise,
+	// from CONFIG_REPO when empty
 	ConfigRepo string `json:"configRepo,omitempty"`
+	// The repositories, owner/repo, an alert's repoLabel may send its issue to, besides configRepo. The GitHub App
+	// must be installed on them
+	Repositories []string `json:"repositories,omitempty"`
+	// The alert label naming the repository whose issue it is, owner/repo, or a repo of configRepo's owner, e.g.
+	// voters for the application's alerts
+	RepoLabel string `json:"repoLabel,omitempty"`
 	// The Claude agent's label, its agent works on the issues with it
 	IssueLabel string `json:"issueLabel,omitempty"`
 	// The monitor's own label, on every issue it raises, it finds its issues by it
 	MonitorLabel string `json:"monitorLabel,omitempty"`
 	// The active modes
 	Modes []string `json:"modes,omitempty"`
-	// How often the sources are polled and the problems checked
-	Interval *Duration `json:"interval,omitempty"`
-	// At most this many open monitor issues for the cluster, new problems wait while there are more
+	// At most this many open monitor issues for the cluster, in each repository. An alert that would raise another is
+	// raised when it is sent again, at Alertmanager's repeat_interval, if there is room then
 	MaxOpenIssues int `json:"maxOpenIssues,omitempty"`
-	// The HTTP listen address, for the alert webhooks, /healthz and /status
+	// What to do with an issue when its alert is resolved, close or comment
+	OnResolved string `json:"onResolved,omitempty"`
+	// What to do with each severity's alerts: critical, warning and info
+	Routes map[string]Route `json:"routes,omitempty"`
+	// The HTTP listen address, for the alert webhook, /healthz and /status
 	Listen string `json:"listen,omitempty"`
 
-	Response Response `json:"response,omitempty"`
 	K8s      K8s      `json:"k8s,omitempty"`
-	Metrics  Backend  `json:"metrics,omitempty"`
-	Logs     Backend  `json:"logs,omitempty"`
-	Alerts   Alerts   `json:"alerts,omitempty"`
-	Triage   Triage   `json:"triage,omitempty"`
+	Watchdog Watchdog `json:"watchdog,omitempty"`
 	GitHub   GitHub   `json:"github,omitempty"`
 }
 
@@ -214,8 +194,21 @@ func setFromEnv(field *string, name string) {
 	}
 }
 
+// DefaultRoutes are the routes for severities that aren't configured: critical alerts go to the agent and a human,
+// labelled needs-human, warnings to the agent only, and info alerts aren't raised
+func DefaultRoutes() map[string]Route {
+	return map[string]Route{
+		SeverityCritical: {Raise: boolPtr(true), Agent: boolPtr(true), Labels: []string{"needs-human"}},
+		SeverityWarning:  {Raise: boolPtr(true), Agent: boolPtr(true)},
+		SeverityInfo:     {Raise: boolPtr(false), Agent: boolPtr(false)},
+	}
+}
+
 // Defaults fills in the unset settings
 func (c *Config) Defaults() {
+	if c.RepoLabel == "" {
+		c.RepoLabel = "repo"
+	}
 	if c.IssueLabel == "" {
 		c.IssueLabel = "claude"
 	}
@@ -225,26 +218,42 @@ func (c *Config) Defaults() {
 	if len(c.Modes) == 0 {
 		c.Modes = []string{ModeAlerts}
 	}
-	if c.Interval == nil {
-		c.Interval = dur(30 * time.Second)
-	}
 	if c.MaxOpenIssues == 0 {
 		c.MaxOpenIssues = 10
+	}
+	if c.OnResolved == "" {
+		c.OnResolved = OnResolvedClose
+	}
+	if c.Routes == nil {
+		c.Routes = map[string]Route{}
+	}
+	for severity, def := range DefaultRoutes() {
+		r := c.Routes[severity]
+		if r.Raise == nil {
+			r.Raise = def.Raise
+		}
+		if r.Agent == nil {
+			r.Agent = def.Agent
+		}
+		if r.Labels == nil {
+			r.Labels = def.Labels
+		}
+		c.Routes[severity] = r
 	}
 	if c.Listen == "" {
 		c.Listen = ":8080"
 	}
-	if c.Response.RaiseDelay == nil {
-		c.Response.RaiseDelay = dur(time.Minute)
+	if c.K8s.Interval == nil {
+		c.K8s.Interval = dur(30 * time.Second)
 	}
-	if c.Response.PersistDelay == nil {
-		c.Response.PersistDelay = dur(5 * time.Minute)
+	if c.K8s.For == nil {
+		c.K8s.For = dur(5 * time.Minute)
 	}
-	if c.Response.ClearDelay == nil {
-		c.Response.ClearDelay = dur(time.Minute)
+	if c.K8s.KeepFiringFor == nil {
+		c.K8s.KeepFiringFor = dur(5 * time.Minute)
 	}
-	if c.Response.CloseOnClear == nil {
-		c.Response.CloseOnClear = boolPtr(true)
+	if c.K8s.RepeatInterval == nil {
+		c.K8s.RepeatInterval = dur(4 * time.Hour)
 	}
 	if c.K8s.RestartThreshold == 0 {
 		c.K8s.RestartThreshold = 3
@@ -255,48 +264,11 @@ func (c *Config) Defaults() {
 	if c.K8s.Flux == nil {
 		c.K8s.Flux = boolPtr(true)
 	}
-	if len(c.Metrics.Rules) == 0 {
-		c.Metrics.Rules = DefaultMetricsRules()
+	if c.Watchdog.AlertName == "" {
+		c.Watchdog.AlertName = "Watchdog"
 	}
-	if len(c.Logs.Rules) == 0 {
-		c.Logs.Rules = DefaultLogsRules()
-	}
-	for _, b := range []*Backend{&c.Metrics, &c.Logs} {
-		if b.Timeout == nil {
-			b.Timeout = dur(30 * time.Second)
-		}
-		for i := range b.Rules {
-			if b.Rules[i].Severity == "" {
-				b.Rules[i].Severity = "warning"
-			}
-			if b.Rules[i].Title == "" {
-				b.Rules[i].Title = b.Rules[i].Name
-			}
-		}
-	}
-	if c.Alerts.StaleAfter == nil {
-		c.Alerts.StaleAfter = dur(24 * time.Hour)
-	}
-	if c.Triage.Enabled == nil {
-		c.Triage.Enabled = boolPtr(true)
-	}
-	if c.Triage.Command == "" {
-		c.Triage.Command = "claude"
-	}
-	if c.Triage.Model == "" {
-		c.Triage.Model = "claude-opus-5-5"
-	}
-	if c.Triage.MaxTurns == 0 {
-		c.Triage.MaxTurns = 15
-	}
-	if c.Triage.Timeout == nil {
-		c.Triage.Timeout = dur(5 * time.Minute)
-	}
-	if len(c.Triage.AllowedTools) == 0 {
-		c.Triage.AllowedTools = []string{
-			"Bash(kubectl get:*)", "Bash(kubectl describe:*)", "Bash(kubectl logs:*)", "Bash(kubectl top:*)",
-			"Bash(kubectl events:*)", "Bash(flux get:*)", "Bash(flux events:*)", "Bash(flux logs:*)",
-		}
+	if c.Watchdog.Timeout == nil {
+		c.Watchdog.Timeout = dur(0)
 	}
 	if c.GitHub.APIURL == "" {
 		c.GitHub.APIURL = "https://api.github.com"
@@ -315,28 +287,35 @@ func (c *Config) Validate() error {
 	if !repoRegexp.MatchString(c.ConfigRepo) {
 		errs = append(errs, fmt.Sprintf("configRepo (or CONFIG_REPO) must be owner/repo, not %q", c.ConfigRepo))
 	}
+	for _, r := range c.Repositories {
+		if !repoRegexp.MatchString(r) {
+			errs = append(errs, fmt.Sprintf("repositories must be owner/repo, not %q", r))
+		}
+	}
 	for _, m := range c.Modes {
 		if !slices.Contains(AllModes, m) {
 			errs = append(errs, fmt.Sprintf("unknown mode %q, the modes are %s", m, strings.Join(AllModes, ", ")))
 		}
 	}
-	if c.Interval.Duration < time.Second {
-		errs = append(errs, "interval must be at least 1s")
+	for severity := range c.Routes {
+		if !slices.Contains([]string{SeverityCritical, SeverityWarning, SeverityInfo}, severity) {
+			errs = append(errs, fmt.Sprintf("unknown route %q, the routes are critical, warning and info", severity))
+		}
+	}
+	if c.OnResolved != OnResolvedClose && c.OnResolved != OnResolvedComment {
+		errs = append(errs, fmt.Sprintf("onResolved must be close or comment, not %q", c.OnResolved))
+	}
+	if c.K8s.Interval.Duration < time.Second {
+		errs = append(errs, "k8s.interval must be at least 1s")
+	}
+	if c.K8s.RepeatInterval.Duration < time.Minute {
+		errs = append(errs, "k8s.repeatInterval must be at least 1m")
+	}
+	if c.Watchdog.Timeout.Duration > 0 && c.Watchdog.Timeout.Duration < time.Minute {
+		errs = append(errs, "watchdog.timeout must be 0, off, or at least 1m")
 	}
 	if c.MaxOpenIssues < 0 {
 		errs = append(errs, "maxOpenIssues can't be negative")
-	}
-	for name, b := range map[string]Backend{ModeMetrics: c.Metrics, ModeLogs: c.Logs} {
-		seen := map[string]bool{}
-		for _, r := range b.Rules {
-			if r.Name == "" || r.Query == "" {
-				errs = append(errs, fmt.Sprintf("%s rules need a name and a query", name))
-			}
-			if seen[r.Name] {
-				errs = append(errs, fmt.Sprintf("%s rule %q is defined twice", name, r.Name))
-			}
-			seen[r.Name] = true
-		}
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("invalid configuration: %s", strings.Join(errs, "; "))
@@ -347,87 +326,32 @@ func (c *Config) Validate() error {
 // Active is whether a mode is active
 func (c *Config) Active(mode string) bool { return slices.Contains(c.Modes, mode) }
 
-// ResponseFor is a mode's response settings: its overrides, else the global settings
-func (c *Config) ResponseFor(mode string) Effective {
-	var o Response
-	switch mode {
-	case ModeK8s:
-		o = c.K8s.Response
-	case ModeMetrics:
-		o = c.Metrics.Response
-	case ModeLogs:
-		o = c.Logs.Response
-	case ModeAlerts:
-		o = c.Alerts.Response
+// RouteFor is the route for a severity, a warning's for an unknown one
+func (c *Config) RouteFor(severity string) Route {
+	if r, ok := c.Routes[severity]; ok {
+		return r
 	}
-	g := c.Response
-	e := Effective{
-		RaiseDelay:   g.RaiseDelay.Duration,
-		PersistDelay: g.PersistDelay.Duration,
-		ClearDelay:   g.ClearDelay.Duration,
-		CloseOnClear: *g.CloseOnClear,
-	}
-	if o.RaiseDelay != nil {
-		e.RaiseDelay = o.RaiseDelay.Duration
-	}
-	if o.PersistDelay != nil {
-		e.PersistDelay = o.PersistDelay.Duration
-	}
-	if o.ClearDelay != nil {
-		e.ClearDelay = o.ClearDelay.Duration
-	}
-	if o.CloseOnClear != nil {
-		e.CloseOnClear = *o.CloseOnClear
-	}
-	return e
+	return c.Routes[SeverityWarning]
 }
 
-// DefaultMetricsRules are the metrics rules used when none are configured. They use the kube-state-metrics and
-// node-exporter metrics the otel collectors scrape, and the up metric of every scrape target
-func DefaultMetricsRules() []Rule {
-	return []Rule{
-		{
-			Name:        "container-restarts",
-			Query:       `sum by (namespace, pod) (increase(kube_pod_container_status_restarts_total[15m])) > 3`,
-			Title:       "Pod {{.namespace}}/{{.pod}} restarted {{.value}} times in 15 minutes",
-			Description: "A pod's containers keep restarting, look at its events, its previous container's logs and its resources",
-			Severity:    "warning",
-		},
-		{
-			Name:        "scrape-target-down",
-			Query:       `up == 0`,
-			Title:       "Scrape target {{.job}} {{.instance}} is down",
-			Description: "The otel collectors can't scrape a metrics endpoint, the service may be down or unreachable",
-			Severity:    "warning",
-		},
-		{
-			Name:        "node-filesystem-full",
-			Query:       `(node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs"} / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs"}) < 0.1`,
-			Title:       "Filesystem {{.mountpoint}} on {{.instance}} is over 90% full",
-			Description: "A node's filesystem is nearly full, pods may be evicted and images can't be pulled",
-			Severity:    "critical",
-		},
-		{
-			Name:        "node-high-cpu",
-			Query:       `(1 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m]))) > 0.9`,
-			Title:       "Node {{.instance}} CPU is over 90% busy",
-			Description: "A node's CPU has been nearly saturated for 5 minutes, workloads on it will be slow",
-			Severity:    "warning",
-		},
+// Repository is the repository for an alert's repoLabel value, owner/repo or a repo of configRepo's owner, and
+// whether it may be used: configRepo, or one of repositories. Empty is configRepo
+func (c *Config) Repository(label string) (string, bool) {
+	label = strings.TrimSpace(label)
+	if label == "" {
+		return c.ConfigRepo, true
 	}
-}
-
-// DefaultLogsRules are the logs rules used when none are configured. They use the labels Loki gives the logs the otel
-// collectors send it over OTLP
-func DefaultLogsRules() []Rule {
-	return []Rule{
-		{
-			Name:        "error-logs",
-			Query:       `sum by (k8s_namespace_name, service_name) (count_over_time({k8s_namespace_name=~".+"} |~ "(?i)(panic|fatal|exception|\\berror\\b)" [5m])) > 20`,
-			Title:       "{{.service_name}} in {{.k8s_namespace_name}} logged {{.value}} errors in 5 minutes",
-			Description: "A service is logging errors, find what they have in common and whether the service is failing",
-			Severity:    "warning",
-			Sample:      `{k8s_namespace_name="{{.k8s_namespace_name}}", service_name="{{.service_name}}"} |~ "(?i)(panic|fatal|exception|\\berror\\b)"`,
-		},
+	if !strings.Contains(label, "/") {
+		owner, _, _ := strings.Cut(c.ConfigRepo, "/")
+		label = owner + "/" + label
 	}
+	if strings.EqualFold(label, c.ConfigRepo) {
+		return c.ConfigRepo, true
+	}
+	for _, r := range c.Repositories {
+		if strings.EqualFold(label, r) {
+			return r, true
+		}
+	}
+	return label, false
 }

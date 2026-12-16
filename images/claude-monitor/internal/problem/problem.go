@@ -48,3 +48,21 @@ func Key(parts ...string) string {
 	}
 	return strings.Join(clean, "/")
 }
+
+// Alert is a problem firing, or resolved, as the monitor's bridge receives it: an alert group from Alertmanager or
+// Grafana, an alert from another sender, or a problem the k8s fallback found. The bridge raises, comments on and
+// closes its issue
+type Alert struct {
+	// Stable for the alert group, e.g. alerts/3f2a... for an Alertmanager group key, k8s/CrashLoopBackOff/...
+	Key string `json:"key"`
+	// alerts, k8s or monitor
+	Source string `json:"source"`
+	Firing bool   `json:"firing"`
+	// critical, warning or info
+	Severity string `json:"severity"`
+	Title    string `json:"title"`
+	// What the sender says now, Markdown
+	Details string `json:"details"`
+	// The group's common labels, e.g. alertname, severity and the repo label that routes the issue
+	Labels map[string]string `json:"labels,omitempty"`
+}

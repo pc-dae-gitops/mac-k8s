@@ -1,4 +1,4 @@
-// Package github raises, updates and closes the monitor's issues on the configuration repository, as a GitHub App.
+// Package github raises, comments on and closes the monitor's issues, as a GitHub App.
 // It signs the App's JWT itself, with the standard library, and caches the installation token until shortly before it
 // expires.
 package github
@@ -95,6 +95,24 @@ func New(apiURL, appID, installationID string, key *rsa.PrivateKey, repository s
 		apiURL: strings.TrimSuffix(apiURL, "/"), appID: appID, installationID: installationID, key: key,
 		owner: owner, repo: repo, http: &http.Client{Timeout: 30 * time.Second}, now: time.Now,
 	}, nil
+}
+
+// ForRepo is a client for another repository, owner/repo, with the same App. The installation ID is kept for a
+// repository with the same owner, an App's installation is per account, and looked up for another owner's
+func (c *Client) ForRepo(repository string) (*Client, error) {
+	owner, _, _ := strings.Cut(repository, "/")
+	installationID := ""
+	if strings.EqualFold(owner, c.owner) {
+		c.mu.Lock()
+		installationID = c.installationID
+		c.mu.Unlock()
+	}
+	n, err := New(c.apiURL, c.appID, installationID, c.key, repository)
+	if err != nil {
+		return nil, err
+	}
+	n.http, n.now = c.http, c.now
+	return n, nil
 }
 
 // Repository is owner/repo
@@ -252,17 +270,14 @@ func (c *Client) OpenIssues(ctx context.Context, label string) ([]Issue, error) 
 	return all, nil
 }
 
-// GetIssue gets an issue
-func (c *Client) GetIssue(ctx context.Context, number int) (Issue, error) {
+// CreateIssue opens an issue with the labels, assigned to the assignees, if any
+func (c *Client) CreateIssue(ctx context.Context, title, body string, labels, assignees []string) (Issue, error) {
 	var i Issue
-	err := c.api(ctx, http.MethodGet, fmt.Sprintf("/issues/%d", number), nil, &i)
-	return i, err
-}
-
-// CreateIssue opens an issue with the labels
-func (c *Client) CreateIssue(ctx context.Context, title, body string, labels []string) (Issue, error) {
-	var i Issue
-	err := c.api(ctx, http.MethodPost, "/issues", map[string]any{"title": title, "body": body, "labels": labels}, &i)
+	req := map[string]any{"title": title, "body": body, "labels": labels}
+	if len(assignees) > 0 {
+		req["assignees"] = assignees
+	}
+	err := c.api(ctx, http.MethodPost, "/issues", req, &i)
 	return i, err
 }
 
@@ -275,53 +290,4 @@ func (c *Client) Comment(ctx context.Context, number int, body string) error {
 func (c *Client) Close(ctx context.Context, number int) error {
 	return c.api(ctx, http.MethodPatch, fmt.Sprintf("/issues/%d", number),
 		map[string]string{"state": "closed", "state_reason": "completed"}, nil)
-}
-
-// RemoveLabel removes a label from an issue, it isn't an error if the issue doesn't have it
-func (c *Client) RemoveLabel(ctx context.Context, number int, label string) error {
-	err := c.api(ctx, http.MethodDelete, fmt.Sprintf("/issues/%d/labels/%s", number, url.PathEscape(label)), nil, nil)
-	var ghErr *Error
-	if errors.As(err, &ghErr) && ghErr.Status == http.StatusNotFound {
-		return nil
-	}
-	return err
-}
-
-// Comments are the bodies of an issue's latest comments, at most n, oldest first
-func (c *Client) Comments(ctx context.Context, number, n int) ([]string, error) {
-	var issue Issue
-	if err := c.api(ctx, http.MethodGet, fmt.Sprintf("/issues/%d", number), nil, &issue); err != nil {
-		return nil, err
-	}
-	var comments []struct {
-		Body string `json:"body"`
-		User struct {
-			Login string `json:"login"`
-		} `json:"user"`
-	}
-	// The last page of 100, and the one before it when the last has fewer than n
-	last := max(1, (issue.Comments+99)/100)
-	for page := last; page >= 1 && page >= last-1; page-- {
-		var batch []struct {
-			Body string `json:"body"`
-			User struct {
-				Login string `json:"login"`
-			} `json:"user"`
-		}
-		if err := c.api(ctx, http.MethodGet, fmt.Sprintf("/issues/%d/comments?per_page=100&page=%d", number, page), nil, &batch); err != nil {
-			return nil, err
-		}
-		comments = append(batch, comments...)
-		if len(comments) >= n {
-			break
-		}
-	}
-	if len(comments) > n {
-		comments = comments[len(comments)-n:]
-	}
-	out := make([]string, 0, len(comments))
-	for _, cm := range comments {
-		out = append(out, fmt.Sprintf("%s: %s", cm.User.Login, cm.Body))
-	}
-	return out, nil
 }

@@ -1,6 +1,7 @@
-# The Claude monitor, see images/claude-monitor/README.md. It watches the cluster, through the Kubernetes API, its
-# metrics and logs backends and the alerts sent to its webhook, and raises issues for the Claude agent on the
-# configuration repository, with a GitHub App.
+# The Claude monitor, see images/claude-monitor/README.md: a thin bridge from alerts to GitHub issues for the Claude
+# agent. The alerting stack, Alertmanager, Grafana, New Relic or Splunk, sends its notifications to the webhook and the
+# monitor raises, comments on and closes one issue per alert group, with a GitHub App. For a cluster without an
+# alerting stack, its k8s mode checks the cluster through the Kubernetes API instead.
 
 # The image, imageOverride if set, otherwise the registry prefix, the CORP_REGISTRY, else the CORP_MIRROR, else none
 # (Docker Hub), then image.repository:image.tag. CI checks image.tag is images/claude-monitor/VERSION
@@ -18,34 +19,25 @@ imagePullSecretName: ""
 global:
   corp: {}
 
-# The cluster's name and the configuration repository, owner/repo, the issues are raised on. Required
+# The cluster's name and the configuration repository, owner/repo, the issues are raised on unless an alert's repo
+# label names another of config.repositories. Required
 clusterName: ""
 configRepo: ""
 
 # The monitor's configuration, config.yaml, see images/claude-monitor/README.md for every setting. clusterName and
-# configRepo above are added to it. The defaults: the alerts mode only, raise after 1m, report again every 5m while a
-# problem persists, report resolved and close after 1m without it
+# configRepo above are added to it. The defaults: the alerts mode only, critical alerts to the agent and a human,
+# warnings to the agent, info alerts not raised, issues closed when their alert is resolved
 config:
   modes:
     - alerts
-  response:
-    raiseDelay: 1m
-    persistDelay: 5m
-    clearDelay: 1m
-    closeOnClear: true
 
 # The GitHub App's Secret, with its ID, private key and, optionally, its installation ID on the configuration
-# repository, which is looked up when it isn't there
+# repository's owner, which is looked up when it isn't there
 github:
   secretName: claude-monitor-github
   appIdKey: app-id
   privateKeyKey: private-key
   installationIdKey: installation-id
-
-# The Secret with Claude's credentials for the Claude Code CLI, CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY, all its
-# keys become environment variables. Empty to run without it, set config.triage.enabled to false then
-claude:
-  secretName: claude-code-oauth-token
 
 # The alert webhook's token, a request must have it as a bearer token, or the token query parameter. Empty for none,
 # only for a webhook that can't be reached from outside the cluster
@@ -69,88 +61,17 @@ serviceAccount:
   # <release> when empty
   name: ""
 
-# Read-only access to the cluster for the monitor and the kubectl and flux commands Claude runs, except Secrets and
-# pods/exec
+# Read-only access to what the k8s mode checks: pods, nodes, volume claims, workloads, Jobs and Flux objects. Only
+# bound when config.modes has k8s
 rbac:
   create: true
-  coreResources:
-    - bindings
-    - componentstatuses
-    - configmaps
-    - endpoints
-    - events
-    - limitranges
-    - namespaces
-    - namespaces/status
-    - nodes
-    - nodes/status
-    - persistentvolumeclaims
-    - persistentvolumeclaims/status
-    - persistentvolumes
-    - pods
-    - pods/log
-    - pods/status
-    - podtemplates
-    - replicationcontrollers
-    - replicationcontrollers/status
-    - resourcequotas
-    - resourcequotas/status
-    - serviceaccounts
-    - services
-    - services/status
-  apiGroups:
-    - admissionregistration.k8s.io
-    - apiextensions.k8s.io
-    - apiregistration.k8s.io
-    - apps
-    - autoscaling
-    - batch
-    - certificates.k8s.io
-    - coordination.k8s.io
-    - discovery.k8s.io
-    - events.k8s.io
-    - flowcontrol.apiserver.k8s.io
-    - gateway.networking.k8s.io
-    - metrics.k8s.io
-    - networking.k8s.io
-    - node.k8s.io
-    - policy
-    - rbac.authorization.k8s.io
-    - scheduling.k8s.io
-    - snapshot.storage.k8s.io
-    - storage.k8s.io
-    # Flux and tofu-controller
-    - fluxcd.controlplane.io
-    - helm.toolkit.fluxcd.io
-    - image.toolkit.fluxcd.io
-    - infra.contrib.fluxcd.io
-    - kustomize.toolkit.fluxcd.io
-    - notification.toolkit.fluxcd.io
-    - source.toolkit.fluxcd.io
-    # Cluster addons
-    - acme.cert-manager.io
-    - actions.github.com
-    - cert-manager.io
-    - consul.hashicorp.com
-    - external-secrets.io
-    - generators.external-secrets.io
-    - kyverno.io
-    - monitoring.coreos.com
-    - opentelemetry.io
-    - traefik.io
-    # EKS
-    - crd.k8s.amazonaws.com
-    - elbv2.k8s.aws
-    - vpcresources.k8s.aws
-    # CNIs
-    - cilium.io
 
 resources:
   requests:
-    cpu: 50m
-    memory: 256Mi
+    cpu: 10m
+    memory: 64Mi
   limits:
-    memory: 1Gi
+    memory: 256Mi
 
 nodeSelector: {}
 tolerations: []

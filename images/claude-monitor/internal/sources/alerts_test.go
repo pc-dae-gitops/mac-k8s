@@ -2,23 +2,27 @@ package sources
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/pc-dae-gitops/mac-k8s/images/claude-monitor/internal/config"
 	"github.com/pc-dae-gitops/mac-k8s/images/claude-monitor/internal/problem"
 )
 
-func alertsSource(token string) (*Alerts, *time.Time) {
-	c := config.Config{}
-	c.Defaults()
-	a := NewAlerts(c.Alerts, token)
-	clock := now
-	a.now = func() time.Time { return clock }
-	return a, &clock
+// received collects the alerts the webhook hands on, err makes the handler fail
+type received struct {
+	alerts []problem.Alert
+	err    error
+}
+
+func (r *received) handle(_ context.Context, a problem.Alert) error {
+	if r.err != nil {
+		return r.err
+	}
+	r.alerts = append(r.alerts, a)
+	return nil
 }
 
 func post(t *testing.T, a *Alerts, path, auth, body string) int {
@@ -32,71 +36,99 @@ func post(t *testing.T, a *Alerts, path, auth, body string) int {
 	return rec.Code
 }
 
-const alertmanager = `{"receiver":"claude","status":"firing","alerts":[
- {"status":"firing","fingerprint":"abc","labels":{"alertname":"HighErrorRate","severity":"critical","service":"api"},
-  "annotations":{"summary":"API error rate is 12%","description":"5xx responses","runbook_url":"https://example.com/rb"},
-  "startsAt":"2026-12-16T11:50:00Z","endsAt":"2026-12-16T12:10:00Z","generatorURL":"https://grafana/alert"},
- {"status":"firing","fingerprint":"def","labels":{"alertname":"Watchdog"},"annotations":{},"endsAt":"0001-01-01T00:00:00Z"}]}`
+const alertmanager = `{"receiver":"claude","status":"firing","groupKey":"{}/{repo=\"voters\"}:{alertname=\"HighErrorRate\"}",
+ "groupLabels":{"alertname":"HighErrorRate"},"commonLabels":{"alertname":"HighErrorRate","repo":"voters"},
+ "commonAnnotations":{"runbook_url":"https://example.com/rb"},"externalURL":"http://alertmanager:9093",
+ "alerts":[
+ {"status":"firing","labels":{"alertname":"HighErrorRate","severity":"critical","service":"api","repo":"voters"},
+  "annotations":{"summary":"API error rate is 12%"},"startsAt":"2026-12-16T11:50:00Z","generatorURL":"https://vmalert/alert"},
+ {"status":"resolved","labels":{"alertname":"HighErrorRate","severity":"warning","service":"web","repo":"voters"},
+  "annotations":{"summary":"Web error rate is 3%"}}]}`
 
-func TestAlertmanager(t *testing.T) {
-	a, clock := alertsSource("")
+func TestAlertmanagerGroup(t *testing.T) {
+	r := &received{}
+	a := NewAlerts("", r.handle)
 	if code := post(t, a, "/alerts", "", alertmanager); code != http.StatusAccepted {
 		t.Fatalf("got %d", code)
 	}
-	problems, _ := a.Poll(context.Background())
-	got := keys(problems)
-	p := got["alerts/abc"]
-	if p.Title != "API error rate is 12%" || p.Severity != "critical" || !strings.Contains(p.Details, "runbook_url: https://example.com/rb") ||
-		!strings.Contains(p.Details, "https://grafana/alert") {
-		t.Errorf("unexpected problem %+v", p)
+	if len(r.alerts) != 1 {
+		t.Fatalf("one notification is one alert group, got %d alerts", len(r.alerts))
 	}
-	if got["alerts/def"].Title != "Watchdog" || got["alerts/def"].Severity != "warning" {
-		t.Errorf("unexpected problem %+v", got["alerts/def"])
+	g := r.alerts[0]
+	if !g.Firing || g.Source != "alerts" || !strings.HasPrefix(g.Key, "alerts/") || strings.ContainsAny(g.Key, " {}\"") {
+		t.Errorf("unexpected group %+v", g)
 	}
-	// Past its endsAt without being sent again: gone, the other stays for staleAfter
-	*clock = now.Add(11 * time.Minute)
-	if problems, _ = a.Poll(context.Background()); len(problems) != 1 || problems[0].Key != "alerts/def" {
-		t.Errorf("the alert past its endsAt should be gone: %+v", problems)
+	// No common severity: the most severe alert's
+	if g.Severity != "critical" || g.Title != "HighErrorRate, 2 alerts" || g.Labels["repo"] != "voters" {
+		t.Errorf("unexpected group %+v", g)
 	}
-	post(t, a, "/alerts", "", `{"alerts":[{"status":"resolved","fingerprint":"def","labels":{"alertname":"Watchdog"}}]}`)
-	if problems, _ = a.Poll(context.Background()); len(problems) != 0 {
-		t.Errorf("the resolved alert should be gone: %+v", problems)
+	for _, want := range []string{"runbook_url: https://example.com/rb", "1 firing, 1 resolved", "API error rate is 12%",
+		"[source](https://vmalert/alert)", "Web error rate is 3%", "http://alertmanager:9093"} {
+		if !strings.Contains(g.Details, want) {
+			t.Errorf("the details don't have %q:\n%s", want, g.Details)
+		}
+	}
+
+	// The same group resolved has the same key
+	resolved := strings.Replace(alertmanager, `"status":"firing","groupKey"`, `"status":"resolved","groupKey"`, 1)
+	post(t, a, "/alerts", "", resolved)
+	if len(r.alerts) != 2 || r.alerts[1].Firing || r.alerts[1].Key != g.Key {
+		t.Errorf("the resolved group should have the firing group's key: %+v", r.alerts)
+	}
+	// Another group has another key
+	other := strings.Replace(alertmanager, `alertname=\"HighErrorRate\"}"`, `alertname=\"Other\"}"`, 1)
+	post(t, a, "/alerts", "", other)
+	if r.alerts[2].Key == g.Key {
+		t.Error("another group key should be another alert")
+	}
+}
+
+func TestGrafanaSingleAlert(t *testing.T) {
+	r := &received{}
+	a := NewAlerts("", r.handle)
+	post(t, a, "/alerts", "", `{"status":"firing","groupKey":"g1","title":"[FIRING:1] DiskFull","message":"...",
+	  "commonLabels":{"alertname":"DiskFull","severity":"info"},"commonAnnotations":{"summary":"Disk 95% full"},
+	  "alerts":[{"status":"firing","labels":{"alertname":"DiskFull","severity":"info"}}]}`)
+	if len(r.alerts) != 1 || r.alerts[0].Title != "Disk 95% full" || r.alerts[0].Severity != "info" {
+		t.Errorf("unexpected alert %+v", r.alerts)
 	}
 }
 
 func TestGenericAndSplunk(t *testing.T) {
-	a, clock := alertsSource("")
+	r := &received{}
+	a := NewAlerts("", r.handle)
 	post(t, a, "/alerts", "", `[{"id":"nr-1","status":"ACTIVATED","title":"Voters latency","severity":"HIGH","url":"https://one.newrelic.com/x"}]`)
-	post(t, a, "/alerts", "", `{"search_name":"Errors in voters","results_link":"https://splunk/r","result":{"count":"12"}}`)
-	got := keys(mustPoll(t, a))
-	if p := got["alerts/nr-1"]; p.Severity != "critical" || p.Title != "Voters latency" {
-		t.Errorf("unexpected New Relic problem %+v", p)
-	}
-	if p := got["alerts/Errors_in_voters"]; !strings.Contains(p.Details, `"count":"12"`) || !strings.Contains(p.Details, "https://splunk/r") {
-		t.Errorf("unexpected Splunk problem %+v", p)
-	}
 	post(t, a, "/alerts", "", `{"id":"nr-1","status":"CLOSED","title":"Voters latency"}`)
-	if _, ok := keys(mustPoll(t, a))["alerts/nr-1"]; ok {
-		t.Error("the closed alert should be gone")
+	post(t, a, "/alerts", "", `{"search_name":"Errors in voters","results_link":"https://splunk/r","result":{"count":"12"}}`)
+	if len(r.alerts) != 3 {
+		t.Fatalf("expected 3 alerts, got %+v", r.alerts)
 	}
-	// Splunk never resolves, the alert goes staleAfter after the last notification
-	*clock = now.Add(25 * time.Hour)
-	if len(mustPoll(t, a)) != 0 {
-		t.Error("the stale alert should be gone")
+	nr, closed, splunk := r.alerts[0], r.alerts[1], r.alerts[2]
+	if !nr.Firing || nr.Severity != "critical" || nr.Title != "Voters latency" || !strings.Contains(nr.Details, "newrelic") {
+		t.Errorf("unexpected New Relic alert %+v", nr)
+	}
+	if closed.Firing || closed.Key != nr.Key {
+		t.Errorf("the closed New Relic alert should resolve the same key: %+v", closed)
+	}
+	if !splunk.Firing || !strings.Contains(splunk.Details, `"count":"12"`) || splunk.Labels["alertname"] != "Errors in voters" {
+		t.Errorf("unexpected Splunk alert %+v", splunk)
 	}
 }
 
-func mustPoll(t *testing.T, a *Alerts) []problem.Problem {
-	t.Helper()
-	p, err := a.Poll(context.Background())
-	if err != nil {
-		t.Fatal(err)
+func TestSeverity(t *testing.T) {
+	for in, want := range map[string]string{
+		"critical": "critical", "HIGH": "critical", "page": "critical", "warning": "warning", "": "warning",
+		"medium": "warning", "info": "info", "low": "info",
+	} {
+		if got := Severity(in); got != want {
+			t.Errorf("Severity(%q) = %q, want %q", in, got, want)
+		}
 	}
-	return p
 }
 
-func TestAlertsAuthAndBadRequests(t *testing.T) {
-	a, _ := alertsSource("s3cret")
+func TestAlertsAuthBadRequestsAndFailures(t *testing.T) {
+	r := &received{}
+	a := NewAlerts("s3cret", r.handle)
 	if code := post(t, a, "/alerts", "", alertmanager); code != http.StatusUnauthorized {
 		t.Errorf("no token: got %d", code)
 	}
@@ -109,7 +141,7 @@ func TestAlertsAuthAndBadRequests(t *testing.T) {
 	if code := post(t, a, "/alerts?token=s3cret", "", alertmanager); code != http.StatusAccepted {
 		t.Errorf("token parameter: got %d", code)
 	}
-	for _, body := range []string{"not json", `{}`, `{"foo":"bar"}`, `[1,2]`} {
+	for _, body := range []string{"not json", `{}`, `{"foo":"bar"}`, `[1,2]`, `[{"status":"firing"}]`, `{"alerts":[]}`} {
 		if code := post(t, a, "/alerts", "Bearer s3cret", body); code != http.StatusBadRequest {
 			t.Errorf("%s: got %d", body, code)
 		}
@@ -118,5 +150,13 @@ func TestAlertsAuthAndBadRequests(t *testing.T) {
 	a.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/alerts", nil))
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Errorf("GET: got %d", rec.Code)
+	}
+	// GitHub is down: the sender is told to try again
+	r.err = errors.New("GitHub is down")
+	if code := post(t, a, "/alerts", "Bearer s3cret", alertmanager); code != http.StatusServiceUnavailable {
+		t.Errorf("a failing handler: got %d", code)
+	}
+	if st := a.Status(); st["failed"] != 1 || st["notifications"] != 3 {
+		t.Errorf("unexpected status %v", st)
 	}
 }

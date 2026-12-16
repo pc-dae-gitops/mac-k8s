@@ -24,6 +24,8 @@ spec:
         checksum/config: {{ include "claude-monitor.config" . | sha256sum }}
     spec:
       serviceAccountName: {{ include "claude-monitor.serviceAccountName" . }}
+      # The Kubernetes API is only used by the k8s mode
+      automountServiceAccountToken: {{ has "k8s" (default list .Values.config.modes) }}
       {{- with include "claude-monitor.imagePullSecretName" . }}
       imagePullSecrets:
         - name: {{ . }}
@@ -81,16 +83,6 @@ spec:
             - name: NO_PROXY
               value: "$(PROXY_CONFIG_NO_PROXY),$(KUBERNETES_SERVICE_HOST),localhost,127.0.0.1,.svc,.svc.cluster.local,.cluster.local"
             {{- end }}
-            {{- if $certs }}
-            # Node, the Claude Code CLI, reads its extra CAs from here, Go reads every file in /etc/ssl/certs
-            - name: NODE_EXTRA_CA_CERTS
-              value: /etc/ssl/certs/custom-ca.crt
-            {{- end }}
-          {{- if .Values.claude.secretName }}
-          envFrom:
-            - secretRef:
-                name: {{ .Values.claude.secretName }}
-          {{- end }}
           readinessProbe:
             httpGet:
               path: /healthz
@@ -118,12 +110,8 @@ spec:
             - name: github
               mountPath: /etc/claude-monitor/github
               readOnly: true
-            # Claude Code's settings and session files, and its temporary files
-            - name: home
-              mountPath: /home/monitor
-            - name: tmp
-              mountPath: /tmp
             {{- if $certs }}
+            # Go reads every file in /etc/ssl/certs
             - name: custom-ca
               mountPath: /etc/ssl/certs/custom-ca.crt
               subPath: ca-bundle.crt
@@ -133,7 +121,7 @@ spec:
         - name: config
           configMap:
             name: {{ include "claude-monitor.name" . }}
-        # Only the private key, as a file, not in the environment, which Claude's commands could see
+        # Only the private key, as a file, not in the environment
         - name: github
           secret:
             secretName: {{ .Values.github.secretName }}
@@ -141,10 +129,6 @@ spec:
             items:
               - key: {{ .Values.github.privateKeyKey }}
                 path: private-key
-        - name: home
-          emptyDir: {}
-        - name: tmp
-          emptyDir: {}
         {{- if $certs }}
         - name: custom-ca
           configMap:

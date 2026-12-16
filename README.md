@@ -217,7 +217,7 @@ what a change touches and CI runs the checks for it:
 | `.github/workflows`, `.github/actions` | `actionlint`, with the runner labels in `.github/actionlint.yaml` |
 | `.github/workflows`, `.github/actions` | also `bin/ci-claude-agent-authorise.sh`, which runs the Claude agent workflow's authorise check with a stub `gh` and checks who it lets start the agent |
 | `.github/actions` | `bin/ci-claude-actions.sh`: `shellcheck` on the actions' scripts, and tests of the Claude agent's `raise-issue` and `watch-merge-runs` with a stub `gh` |
-| `images/claude-monitor`, `local-cluster/apps/claude-monitor` | `bin/ci-claude-monitor.sh`: the [Claude monitor](images/claude-monitor/README.md)'s `gofmt`, `go vet` and tests, `hadolint` and the image's pinned downloads, its `VERSION` is the chart's `image.tag` and raised when the image changes, and the chart's `helm lint`, `helm template`, `kubeconform`, image registries and the configuration it renders loaded by the monitor |
+| `images/claude-monitor`, `local-cluster/apps/claude-monitor`, `bin/test/claude-monitor-webhook-test.sh`, `bin/test/github-stub.py` | `bin/ci-claude-monitor.sh`: the [Claude monitor](images/claude-monitor/README.md)'s `gofmt`, `go vet` and tests, `hadolint` and the image's pinned base, its `VERSION` is the chart's `image.tag` and raised when the image changes, and the chart's `helm lint`, `helm template`, `kubeconform`, image registries, RBAC only for the k8s mode and the configuration it renders loaded by the monitor, and `bin/test/claude-monitor-webhook-test.sh`, which runs the monitor against a stub GitHub API and posts alerts to its webhook |
 | `bin/ci-*.sh`, `ci.yaml` | all of the above, `shellcheck`, `bin/ci-changes-test.sh` and `bin/ci-arc-runner-version-test.sh` |
 
 ### CD
@@ -344,12 +344,15 @@ There is no separate monitor of workflow runs, whoever starts a run looks after 
 
 ### Claude monitor
 
-The [Claude monitor](images/claude-monitor/README.md) raises the issues the agent works on: it runs in a cluster,
-deployed from the configuration repository's `apps.yaml` with the chart in `local-cluster/apps/claude-monitor/chart`,
-watches the Kubernetes API, the metrics and logs backends and the alerts sent to it, and has Claude decide which
-problems to raise, update and close on the configuration repository, labelled `claude`. It raises them as its own
-GitHub App, `pc-dae-claude-monitor`, whose bot is in the agent workflow's `trusted-issue-bots`, so the issues it opens
-with the `claude` label start the agent. See its README for the modes, the settings and setting it up.
+The [Claude monitor](images/claude-monitor/README.md) raises the issues the agent works on. It is a thin bridge from
+alerts to GitHub issues: the cluster's alerting stack, e.g. Alertmanager, detects problems and sends them to its
+webhook, and it raises one issue per alert group on the repository where the fix lives, labelled `claude` by the
+alert's severity. It comments on the issue while the group fires, and closes it when the group resolves. It has no
+rules and no LLM of its own: the agent diagnoses each issue on its runner. For a cluster without an alerting stack, its
+k8s mode checks the Kubernetes API instead. It runs in a cluster, deployed from the configuration repository's
+`apps.yaml` with the chart in `local-cluster/apps/claude-monitor/chart`, and raises issues as its own GitHub App,
+`pc-dae-claude-monitor`. That App's bot is in the agent workflow's `trusted-issue-bots`, so the issues it opens with the
+`claude` label start the agent. See its README for the routes, the settings and setting it up.
 
 ### Where the runners run
 

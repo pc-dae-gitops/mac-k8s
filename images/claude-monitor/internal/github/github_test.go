@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -59,7 +60,14 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.checkJWT(auth)
 		fmt.Fprint(w, `{"id": 99}`)
 		return
-	case path == "/app/installations/99/access_tokens":
+	case path == "/repos/p/app/installation":
+		f.checkJWT(auth)
+		fmt.Fprint(w, `{"id": 100}`)
+		return
+	case path == "/repos/o/other/installation":
+		f.t.Errorf("the installation of a repository with the same owner shouldn't be looked up")
+		return
+	case path == "/app/installations/99/access_tokens", path == "/app/installations/100/access_tokens":
 		f.checkJWT(auth)
 		f.tokens++
 		fmt.Fprintf(w, `{"token": "tok%d", "expires_at": %q}`, f.tokens, time.Now().Add(time.Hour).Format(time.RFC3339))
@@ -94,21 +102,8 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(b, &f.created)
 		fmt.Fprint(w, `{"number": 7, "html_url": "https://github.com/o/r/issues/7", "state": "open"}`)
-	case r.Method == http.MethodGet && path == "/repos/o/r/issues/7":
-		fmt.Fprint(w, `{"number": 7, "state": "open", "comments": 150, "labels": [{"name": "claude"}]}`)
-	case r.Method == http.MethodGet && path == "/repos/o/r/issues/7/comments":
-		page := r.URL.Query().Get("page")
-		n := 100
-		if page == "2" {
-			n = 50
-		}
-		var comments []string
-		for i := 1; i <= n; i++ {
-			comments = append(comments, fmt.Sprintf(`{"body": "p%s-%d", "user": {"login": "bot"}}`, page, i))
-		}
-		fmt.Fprintf(w, "[%s]", strings.Join(comments, ","))
-	case r.Method == http.MethodDelete && path == "/repos/o/r/issues/7/labels/claude":
-		http.Error(w, `{"message":"Label does not exist"}`, http.StatusNotFound)
+	case r.Method == http.MethodPost && (path == "/repos/p/app/issues" || path == "/repos/o/other/issues"):
+		fmt.Fprint(w, `{"number": 1, "state": "open"}`)
 	case path == "/repos/o/r/issues/7/comments", path == "/repos/o/r/issues/7":
 		fmt.Fprint(w, `{}`)
 	default:
@@ -166,23 +161,18 @@ func TestIssues(t *testing.T) {
 	if len(issues) != 101 {
 		t.Errorf("expected 101 issues over two pages, without the pull request, got %d", len(issues))
 	}
-	issue, err := c.CreateIssue(ctx, "title", "body", []string{"claude-monitor", "claude"})
+	issue, err := c.CreateIssue(ctx, "title", "body", []string{"claude-monitor", "claude"}, nil)
 	if err != nil || issue.Number != 7 {
 		t.Fatalf("create: %v %+v", err, issue)
 	}
-	if f.created["title"] != "title" || len(f.created["labels"].([]any)) != 2 {
+	if f.created["title"] != "title" || len(f.created["labels"].([]any)) != 2 || f.created["assignees"] != nil {
 		t.Errorf("unexpected create request %v", f.created)
 	}
-	got, err := c.GetIssue(ctx, 7)
-	if err != nil || !got.HasLabel("claude") || got.HasLabel("other") {
-		t.Fatalf("get: %v %+v", err, got)
-	}
-	comments, err := c.Comments(ctx, 7, 5)
-	if err != nil {
+	if _, err := c.CreateIssue(ctx, "title", "body", []string{"claude"}, []string{"oncall"}); err != nil {
 		t.Fatal(err)
 	}
-	if len(comments) != 5 || comments[4] != "bot: p2-50" || comments[0] != "bot: p2-46" {
-		t.Errorf("expected the latest 5 comments, from the last page, got %v", comments)
+	if a, _ := f.created["assignees"].([]any); len(a) != 1 || a[0] != "oncall" {
+		t.Errorf("the issue should be assigned, got %v", f.created)
 	}
 	if err := c.Comment(ctx, 7, "hello"); err != nil {
 		t.Fatal(err)
@@ -190,10 +180,7 @@ func TestIssues(t *testing.T) {
 	if err := c.Close(ctx, 7); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.RemoveLabel(ctx, 7, "claude"); err != nil {
-		t.Errorf("removing a label the issue doesn't have isn't an error: %v", err)
-	}
-	if _, err := c.GetIssue(ctx, 8); err == nil || !strings.Contains(err.Error(), "404") {
+	if err := c.Comment(ctx, 8, "hello"); err == nil || !strings.Contains(err.Error(), "404") {
 		t.Errorf("expected a 404, got %v", err)
 	}
 	if f.tokens != 1 {
@@ -201,15 +188,48 @@ func TestIssues(t *testing.T) {
 	}
 }
 
+func TestForRepo(t *testing.T) {
+	c, f := setup(t)
+	ctx := context.Background()
+	// The same owner: its installation, found once for o/r, isn't looked up again
+	if _, err := c.OpenIssues(ctx, "claude-monitor"); err != nil {
+		t.Fatal(err)
+	}
+	same, err := c.ForRepo("o/other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if same.Repository() != "o/other" {
+		t.Errorf("unexpected repository %s", same.Repository())
+	}
+	if _, err := same.CreateIssue(ctx, "t", "b", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Another owner: its own installation
+	other, err := c.ForRepo("p/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.CreateIssue(ctx, "t", "b", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(f.requests, "GET /repos/p/app/installation") || !slices.Contains(f.requests, "POST /app/installations/100/access_tokens") {
+		t.Errorf("the other owner's installation should be looked up: %v", f.requests)
+	}
+	if _, err := c.ForRepo("not-a-repo"); err == nil {
+		t.Error("expected an error for a repository that isn't owner/repo")
+	}
+}
+
 func TestTokenRefresh(t *testing.T) {
 	c, f := setup(t)
 	ctx := context.Background()
-	if _, err := c.GetIssue(ctx, 7); err != nil {
+	if err := c.Comment(ctx, 7, "a"); err != nil {
 		t.Fatal(err)
 	}
 	// An hour later the token is near its expiry
 	c.now = func() time.Time { return time.Now().Add(56 * time.Minute) }
-	if _, err := c.GetIssue(ctx, 7); err != nil {
+	if err := c.Comment(ctx, 7, "b"); err != nil {
 		t.Fatal(err)
 	}
 	if f.tokens != 2 {

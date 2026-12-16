@@ -1,9 +1,9 @@
 # The image is pushed to CORP_REGISTRY if it is set, otherwise Docker Hub. Override with REGISTRY=...
 REGISTRY    ?= $(or $(CORP_REGISTRY),docker.io)
 IMAGE_REPO  ?= paulcarltondae/claude-monitor
-# Base images, the mirror's copies of Docker Hub's node and golang images if CORP_MIRROR is set. Mirrors keep the
+# Base images, the mirror's copies of Docker Hub's alpine and golang images if CORP_MIRROR is set. Mirrors keep the
 # upstream path, Docker Hub's official images are under library/
-BASE_IMAGE  ?= $(if $(CORP_MIRROR),$(CORP_MIRROR)/library/node:24-bookworm-slim,node:24-bookworm-slim)
+BASE_IMAGE  ?= $(if $(CORP_MIRROR),$(CORP_MIRROR)/library/alpine:3.25,alpine:3.25)
 GO_IMAGE    ?= $(if $(CORP_MIRROR),$(CORP_MIRROR)/library/golang:1.26-bookworm,golang:1.26-bookworm)
 EXTRA_BUILD_ARGS ?=
 # The image's version, in VERSION, which CI checks is raised when the image changes, see bin/ci-claude-monitor.sh
