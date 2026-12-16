@@ -30,6 +30,7 @@ jobs:
       workflows: ${{ steps.changes.outputs.workflows }}
       claude_actions: ${{ steps.changes.outputs.claude_actions }}
       ci_scripts: ${{ steps.changes.outputs.ci_scripts }}
+      claude_monitor: ${{ steps.changes.outputs.claude_monitor }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -96,6 +97,21 @@ jobs:
           echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
       - name: actionlint
         run: PATH="${HOME}/.local/bin:${PATH}" actionlint
+      - name: Test the Claude agent's authorise check
+        run: bin/ci-claude-agent-authorise.sh
+
+  claude-monitor:
+    needs: changes
+    if: needs.changes.outputs.claude_monitor == 'true'
+    runs-on: pc-dae-gitops-mac-k8s-runners
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Test the Claude monitor and check its image and chart
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: bin/ci-claude-monitor.sh "${BASE}" "${GITHUB_SHA}"
 
   claude-actions:
     needs: changes

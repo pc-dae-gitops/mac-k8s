@@ -1,0 +1,38 @@
+{{- if .Values.rbac.create }}
+{{- /* Cluster scoped, so named after the namespace and release */ -}}
+{{- $name := printf "claude-monitor-%s-%s" .Release.Namespace .Release.Name | trunc 63 | trimSuffix "-" }}
+# Read-only access to the whole cluster, except Secrets and pods/exec, for the monitor and the kubectl and flux
+# commands Claude runs to look into a problem
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "claude-monitor.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources:
+      {{- toYaml .Values.rbac.coreResources | nindent 6 }}
+    verbs: ["get", "list", "watch"]
+  - apiGroups:
+      {{- toYaml .Values.rbac.apiGroups | nindent 6 }}
+    resources: ["*"]
+    verbs: ["get", "list", "watch"]
+  - nonResourceURLs: ["/healthz", "/livez", "/readyz", "/version", "/api", "/api/*", "/apis", "/apis/*"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "claude-monitor.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "claude-monitor.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

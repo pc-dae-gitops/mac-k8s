@@ -5,11 +5,13 @@
 # resources/cluster-config.yaml), arc_runner_image (images/arc-runner),
 # kind (kind-cluster.sh, the scripts it sources, its configuration and extras, and bin/test), workflows
 # (.github/workflows, .github/actions and .github/actionlint.yaml), claude_actions (.github/actions) and
-# ci_scripts (bin/ci-*.sh). A change to the CI scripts or workflow runs every check.
-# arc_runner_build is for the CD workflow, .github/workflows/cd.yaml, which builds and pushes the arc-runner image when
-# images/arc-runner or cd.yaml changes, but not for a change to the CI scripts, which doesn't change the image.
+# ci_scripts (bin/ci-*.sh) and claude_monitor (images/claude-monitor and its chart, local-cluster/apps/claude-monitor).
+# A change to the CI scripts or workflow runs every check.
+# arc_runner_build and claude_monitor_build are for the CD workflow, .github/workflows/cd.yaml, which builds and pushes
+# the arc-runner image when images/arc-runner or cd.yaml changes, and the claude-monitor image when
+# images/claude-monitor or cd.yaml changes, but not for a change to the CI scripts, which doesn't change the images.
 # Usage: bin/ci-changes.sh <base commit> [<head commit>]
-# Version: 1.4
+# Version: 1.5
 
 set -euo pipefail
 
@@ -39,3 +41,5 @@ echo "workflows=$(check '^\.github/(workflows/|actions/|actionlint\.yaml$)')"
 echo "claude_actions=$(check '^\.github/actions/')"
 echo "ci_scripts=${ci}"
 echo "arc_runner_build=$(changed '^(images/arc-runner/|\.github/workflows/cd\.yaml$)')"
+echo "claude_monitor=$(check '^(images/claude-monitor/|local-cluster/apps/claude-monitor/)')"
+echo "claude_monitor_build=$(changed '^(images/claude-monitor/|\.github/workflows/cd\.yaml$)')"
