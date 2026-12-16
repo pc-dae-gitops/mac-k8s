@@ -212,7 +212,7 @@ what a change touches and CI runs the checks for it:
 | Change | Check |
 | --- | --- |
 | `local-cluster/apps/arc-runners` | `bin/ci-arc-runners-chart.sh`: `helm lint`, `helm template` with BuildKit off and on, through the upstream chart, `kubeconform`, and checks the sidecar is only there when it's on. `bin/ci-arc-runner-version.sh` checks `runnerImageTag` is `images/arc-runner/VERSION` |
-| `images/arc-runner` | `bin/ci-arc-runner-image.sh`: `hadolint`, the pinned docker CLI and buildx downloads for amd64 and arm64, and a `docker login` without a daemon. `bin/ci-arc-runner-version.sh`: `VERSION` is `x.y.z`, the chart's `runnerImageTag`, and raised when anything in the image but the `Makefile`, `VERSION` and Markdown changes |
+| `images/arc-runner` | `bin/ci-arc-runner-image.sh`: `hadolint`, the pinned docker CLI and buildx downloads for amd64 and arm64, and a `docker login` without a daemon. `bin/ci-arc-runner-version.sh`: `VERSION` is `x.y.z`, the chart's `runnerImageTag`, and raised by one patch, minor or major step when anything in the image but the `Makefile`, `VERSION` and Markdown changes |
 | `bin/kind-cluster.sh`, `bin/envs.sh`, `bin/lib.sh`, `bin/test`, `resources/kind*` | `shellcheck`, and `bin/test/kind-cluster-test.sh` renders the kind configuration with stub `kind`, `docker` and `kubectl` |
 | `.github/workflows`, `.github/actions` | `actionlint`, with the runner labels in `.github/actionlint.yaml` |
 | `.github/actions` | `bin/ci-claude-actions.sh`: `shellcheck` on the actions' scripts, and tests of the Claude agent's `raise-issue` and `watch-merge-runs` with a stub `gh` |
@@ -232,7 +232,9 @@ on pull requests from this repository and pushes to `main`, calls CI first and b
   already on Docker Hub.
 
 `<version>` is `images/arc-runner/VERSION`, which the `Makefile` tags the image with too. Raise it, and the arc-runners
-chart's `runnerImageTag`, when the image changes, CI checks both. The image job runs on the `cd-pc-dae-gitops-mac-k8s`
+chart's `runnerImageTag`, when the image changes, by one semantic version step: major for a breaking change, minor for
+an addition, patch for a fix or update, see Image versions in `.github/actions/claude-agent/agent-policy.md`. CI checks
+both. The image job runs on the `cd-pc-dae-gitops-mac-k8s`
 scale set, which has `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN` and the BuildKit sidecar, see
 [Building images on the CD runners](#building-images-on-the-cd-runners), the other jobs on
 `pc-dae-gitops-mac-k8s-runners`. A kind cluster with the `mirror` extra can use `paulcarltondae/arc-runner:<version>`

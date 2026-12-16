@@ -2,7 +2,7 @@
 
 # Tests bin/ci-arc-runner-version.sh and bin/ci-arc-runner-tag.sh on commits in a scratch git repository.
 # Usage: bin/ci-arc-runner-version-test.sh
-# Version: 1.0
+# Version: 1.1
 
 set -euo pipefail
 
@@ -67,9 +67,31 @@ base="${head}"
 head="$(commit 0.4.9 0.4.9 images/arc-runner/Dockerfile)"
 expect fail "the Dockerfile changed with a lower version" "${VERSION_CHECK}" "${base}" "${head}"
 
-base="${head}"
+base="$(commit 0.9.3 0.9.3)"
+head="$(commit 0.9.4 0.9.4 images/arc-runner/Dockerfile)"
+expect pass "the Dockerfile changed with a patch release" "${VERSION_CHECK}" "${base}" "${head}"
 head="$(commit 0.10.0 0.10.0 images/arc-runner/Dockerfile)"
-expect pass "the Dockerfile changed with a higher version, compared as versions" "${VERSION_CHECK}" "${base}" "${head}"
+expect pass "the Dockerfile changed with a minor release, compared as numbers" "${VERSION_CHECK}" "${base}" "${head}"
+head="$(commit 1.0.0 1.0.0 images/arc-runner/Dockerfile)"
+expect pass "the Dockerfile changed with a major release" "${VERSION_CHECK}" "${base}" "${head}"
+head="$(commit 0.9.5 0.9.5 images/arc-runner/Dockerfile)"
+expect fail "the Dockerfile changed with a version that skips a patch release" "${VERSION_CHECK}" "${base}" "${head}"
+head="$(commit 0.10.1 0.10.1 images/arc-runner/Dockerfile)"
+expect fail "the Dockerfile changed with a minor release that doesn't reset the patch" "${VERSION_CHECK}" \
+    "${base}" "${head}"
+head="$(commit 1.9.3 1.9.3 images/arc-runner/Dockerfile)"
+expect fail "the Dockerfile changed with a major release that doesn't reset the minor and patch" "${VERSION_CHECK}" \
+    "${base}" "${head}"
+head="$(commit 2.0.0 2.0.0 images/arc-runner/Dockerfile)"
+expect fail "the Dockerfile changed with a version that skips a major release" "${VERSION_CHECK}" "${base}" "${head}"
+base="$(commit 0.08.9 0.08.9)"
+head="$(commit 0.9.0 0.9.0 images/arc-runner/Dockerfile)"
+expect pass "a minor release after a base with a leading zero" "${VERSION_CHECK}" "${base}" "${head}"
+base="$(commit 1.0 1.0)"
+head="$(commit 1.0.1 1.0.1 images/arc-runner/Dockerfile)"
+expect pass "a base that isn't x.y.z" "${VERSION_CHECK}" "${base}" "${head}"
+base="$(commit 0.9.4 0.9.4)"
+head="$(commit 0.10.0 0.10.0 images/arc-runner/Dockerfile)"
 
 base="${head}"
 head="$(commit 0.11.0 0.10.0)"
