@@ -209,6 +209,16 @@ class AlertIssuesTest(unittest.TestCase):
         actions = self.handle(grafana(galert("cccc000000000001"), galert("cccc000000000002", pod="b")))
         self.assertEqual([a[0] for a in actions], ["opened", "opened"])
 
+    def test_open_issue_cap(self):
+        with redirect_stdout(io.StringIO()):
+            actions = ai.handle(grafana(galert("dddd000000000001"), galert("dddd000000000002"),
+                                        galert("dddd000000000003")), self.gh, "alert", "claude", True, 2)
+            self.assertEqual([a[0] for a in actions], ["opened", "opened", "capped"])
+            # Still firing comments and resolves aren't capped, and a close makes room
+            actions = ai.handle(grafana(galert("dddd000000000001", "resolved"), galert("dddd000000000002"),
+                                        galert("dddd000000000003")), self.gh, "alert", "claude", True, 2)
+            self.assertEqual([a[0] for a in actions], ["closed", "commented", "opened"])
+
     def test_invalid_fingerprint_is_skipped(self):
         self.assertEqual(self.handle(grafana(galert("bad fingerprint -->"))), [])
 

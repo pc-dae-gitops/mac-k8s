@@ -11,6 +11,8 @@ notification-controller, with a githubdispatch Provider, send the events. For ea
   the issue, the agent's label has been removed, so a human is looking at it, or closing is turned off.
 - resolved, no open issue: nothing.
 
+It opens no new issue while MAX_OPEN_ISSUES alert issues are open, so an alert storm can't flood the agent.
+
 Each issue's body holds the alert's fingerprint in an HTML comment, which finds it again. Only the standard library is
 used, so it runs on any runner with Python 3.
 
@@ -30,6 +32,7 @@ Environment:
   ALERT_LABEL        default alert
   AGENT_LABEL        default claude
   CLOSE_ON_RESOLVE   default true
+  MAX_OPEN_ISSUES    default 10, 0 for no limit
 """
 
 import hashlib
@@ -298,19 +301,25 @@ def comment_body(heading, alert):
     return body[:MAX_BODY]
 
 
-def handle(event, gh, alert_label, agent_label, close_on_resolve):
+def handle(event, gh, alert_label, agent_label, close_on_resolve, max_open=10):
     alerts = parse(event)
     if not alerts:
         print("No alerts to act on")
         return []
     gh.ensure_label(alert_label, "D93F0B", "Raised from an alert, by the alert workflow")
     gh.ensure_label(agent_label, "FBCA04", "The Claude agent acts on every comment")
-    open_issues = by_fingerprint(gh.issues("open", alert_label))
+    open_list = gh.issues("open", alert_label)
+    open_count = len(open_list)
+    open_issues = by_fingerprint(open_list)
     closed = None
     actions = []
     for alert in alerts:
         issue = open_issues.get(alert.fingerprint)
-        if alert.status == "firing" and issue is None:
+        if alert.status == "firing" and issue is None and max_open and open_count >= max_open:
+            print(f"::warning::Not raising {alert.fingerprint}, {alert.title}: {open_count} alert issues are open, "
+                  f"the limit is {max_open}")
+            actions.append(("capped", alert.fingerprint, None))
+        elif alert.status == "firing" and issue is None:
             if closed is None:
                 closed = by_fingerprint(gh.issues("closed", alert_label))
             title = alert.title if len(alert.title) <= MAX_TITLE else alert.title[: MAX_TITLE - 3] + "..."
@@ -324,6 +333,7 @@ def handle(event, gh, alert_label, agent_label, close_on_resolve):
                 },
             )
             open_issues[alert.fingerprint] = created
+            open_count += 1
             actions.append(("opened", alert.fingerprint, created["number"]))
         elif alert.status == "firing":
             gh.request("POST", f"/issues/{issue['number']}/comments", {"body": comment_body("Still firing.", alert)})
@@ -349,6 +359,7 @@ def handle(event, gh, alert_label, agent_label, close_on_resolve):
                 gh.request("POST", f"/issues/{n}/comments", {"body": comment_body("Resolved, closing.", alert)})
                 gh.request("PATCH", f"/issues/{n}", {"state": "closed", "state_reason": "completed"})
                 del open_issues[alert.fingerprint]
+                open_count -= 1
                 actions.append(("closed", alert.fingerprint, n))
     for action, fingerprint, number in actions:
         print(f"{action} {fingerprint}" + (f" #{number}" if number else ""))
@@ -378,6 +389,7 @@ def main(argv):
                 os.environ.get("ALERT_LABEL") or "alert",
                 os.environ.get("AGENT_LABEL") or "claude",
                 (os.environ.get("CLOSE_ON_RESOLVE") or "true").lower() == "true",
+                int(os.environ.get("MAX_OPEN_ISSUES") or "10"),
             )
     except (ValueError, RuntimeError) as e:
         print(f"::error::{e}", file=sys.stderr)

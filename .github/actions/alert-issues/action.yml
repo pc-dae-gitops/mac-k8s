@@ -31,6 +31,10 @@ inputs:
     description: Close an alert's issue when it resolves, unless an open pull request refers to it or the agent's label has been removed
     required: false
     default: "true"
+  max-open-issues:
+    description: Open no new issue while this many alert issues are open, so an alert storm can't flood the agent, 0 for no limit
+    required: false
+    default: "10"
 
 runs:
   using: composite
@@ -63,4 +67,5 @@ runs:
         ALERT_LABEL: ${{ inputs.alert-label }}
         AGENT_LABEL: ${{ inputs.agent-label }}
         CLOSE_ON_RESOLVE: ${{ inputs.close-on-resolve }}
+        MAX_OPEN_ISSUES: ${{ inputs.max-open-issues }}
       run: python3 -I "${GITHUB_ACTION_PATH}/alert_issues.py" handle

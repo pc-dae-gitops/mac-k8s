@@ -40,6 +40,10 @@ on:
       close-on-resolve:
         type: boolean
         default: true
+      max-open-issues:
+        description: Open no new issue while this many alert issues are open, 0 for no limit
+        type: number
+        default: 10
     secrets:
       CLAUDE_AGENT_APP_ID:
         required: true
@@ -69,3 +73,4 @@ jobs:
           alert-label: ${{ inputs.alert-label }}
           agent-label: ${{ inputs.agent-label }}
           close-on-resolve: ${{ inputs.close-on-resolve }}
+          max-open-issues: ${{ inputs.max-open-issues }}

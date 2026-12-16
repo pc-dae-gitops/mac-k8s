@@ -50,6 +50,10 @@ the search API, which lags.
 | resolved | yes | Comments and closes it, unless an open pull request refers to the issue, the `claude` label has been removed, so a human is looking at it, or `close-on-resolve` is false. Then it comments and leaves the issue open |
 | resolved | none | Nothing |
 
+No new issue is opened while `max-open-issues`, 10 by default, alert issues are open, so an alert storm can't flood
+the agent. The workflow logs a warning for each alert it skips, and raises it on its next notification once there is
+room.
+
 Flux error events fire, and its info events with a reason ending `Succeeded` or `Ready`, e.g.
 `ReconciliationSucceeded`, resolve. Other Flux info events are ignored.
 
