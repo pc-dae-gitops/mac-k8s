@@ -1,0 +1,71 @@
+# Reusable workflow turning alerts into issues for the Claude agent, see alerts/README.md. Grafana's webhook contact
+# point and Flux's githubdispatch provider send repository_dispatch events to an alerts repository, whose workflow calls
+# this one:
+#
+#   name: Alerts
+#   on:
+#     repository_dispatch:
+#   permissions: {}
+#   jobs:
+#     alert-issues:
+#       uses: pc-dae-gitops/mac-k8s/.github/workflows/alert-issues.yaml@main
+#       with:
+#         default-repo: pc-dae-gitops/aws-eks-voters
+#         allowed-repos: pc-dae-voters/voters pc-dae-gitops/mac-k8s
+#       secrets:
+#         CLAUDE_AGENT_APP_ID: ${{ secrets.CLAUDE_AGENT_APP_ID }}
+#         CLAUDE_AGENT_APP_PRIVATE_KEY: ${{ secrets.CLAUDE_AGENT_APP_PRIVATE_KEY }}
+#
+# It runs on GitHub's hosted runners, not the self-hosted ones, which run in the clusters being watched, so alerts about
+# a broken cluster are still handled. It only calls the GitHub API.
+name: Alert issues
+
+on:
+  workflow_call:
+    inputs:
+      default-repo:
+        description: owner/repo, the repository for alerts without a repo label or Flux repo metadata
+        type: string
+        required: true
+      allowed-repos:
+        description: owner/repo repositories alerts may also be raised on, separated by spaces
+        type: string
+        default: ""
+      alert-label:
+        type: string
+        default: alert
+      agent-label:
+        type: string
+        default: claude
+      close-on-resolve:
+        type: boolean
+        default: true
+    secrets:
+      CLAUDE_AGENT_APP_ID:
+        required: true
+      CLAUDE_AGENT_APP_PRIVATE_KEY:
+        required: true
+
+permissions: {}
+
+jobs:
+  alert-issues:
+    if: github.event_name == 'repository_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # One run at a time per Grafana notification group or Flux object, so two notifications for the same alert can't
+    # both open an issue. A newer notification replaces a pending one, it carries the alerts' latest state
+    concurrency:
+      group: alert-issues-${{ github.repository }}-${{ github.event.action }}-${{ github.event.client_payload.group }}
+      cancel-in-progress: false
+    steps:
+      - name: Raise, update and close the alerts' issues
+        uses: pc-dae-gitops/mac-k8s/.github/actions/alert-issues@main
+        with:
+          app-id: ${{ secrets.CLAUDE_AGENT_APP_ID }}
+          app-private-key: ${{ secrets.CLAUDE_AGENT_APP_PRIVATE_KEY }}
+          default-repo: ${{ inputs.default-repo }}
+          allowed-repos: ${{ inputs.allowed-repos }}
+          alert-label: ${{ inputs.alert-label }}
+          agent-label: ${{ inputs.agent-label }}
+          close-on-resolve: ${{ inputs.close-on-resolve }}

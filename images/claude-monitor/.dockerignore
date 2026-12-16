@@ -1,4 +1,0 @@
-# Not needed in the build context
-.git
-*.md
-Makefile

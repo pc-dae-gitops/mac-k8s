@@ -5,14 +5,12 @@
 # resources/cluster-config.yaml), arc_runner_image (images/arc-runner),
 # kind (kind-cluster.sh, the scripts it sources, its configuration and extras, and bin/test), workflows
 # (.github/workflows, .github/actions and .github/actionlint.yaml), claude_actions (.github/actions) and
-# ci_scripts (bin/ci-*.sh) and claude_monitor (images/claude-monitor, its chart, local-cluster/apps/claude-monitor,
-# and its end to end test, bin/test/claude-monitor-webhook-test.sh and bin/test/github-stub.py).
-# A change to the CI scripts or workflow runs every check.
-# arc_runner_build and claude_monitor_build are for the CD workflow, .github/workflows/cd.yaml, which builds and pushes
-# the arc-runner image when images/arc-runner or cd.yaml changes, and the claude-monitor image when
-# images/claude-monitor or cd.yaml changes, but not for a change to the CI scripts, which doesn't change the images.
+# ci_scripts (bin/ci-*.sh) and alert_issues (the alert issues action and workflow, and alerts/). A change to the CI
+# scripts or workflow runs every check.
+# arc_runner_build is for the CD workflow, .github/workflows/cd.yaml, which builds and pushes the arc-runner image when
+# images/arc-runner or cd.yaml changes, but not for a change to the CI scripts, which doesn't change the image.
 # Usage: bin/ci-changes.sh <base commit> [<head commit>]
-# Version: 1.6
+# Version: 1.5
 
 set -euo pipefail
 
@@ -41,6 +39,5 @@ echo "kind=$(check '^(bin/kind-cluster\.sh|bin/setup\.sh|bin/envs\.sh|bin/lib\.s
 echo "workflows=$(check '^\.github/(workflows/|actions/|actionlint\.yaml$)')"
 echo "claude_actions=$(check '^\.github/actions/')"
 echo "ci_scripts=${ci}"
+echo "alert_issues=$(check '^(\.github/actions/alert-issues/|\.github/workflows/alert-issues\.yaml$|alerts/)')"
 echo "arc_runner_build=$(changed '^(images/arc-runner/|\.github/workflows/cd\.yaml$)')"
-echo "claude_monitor=$(check '^(images/claude-monitor/|local-cluster/apps/claude-monitor/|bin/test/(claude-monitor-|github-stub))')"
-echo "claude_monitor_build=$(changed '^(images/claude-monitor/|\.github/workflows/cd\.yaml$)')"

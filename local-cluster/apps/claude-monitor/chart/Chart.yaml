@@ -1,6 +1,0 @@
-apiVersion: v2
-name: claude-monitor
-description: The Claude monitor, a thin bridge from alerts to GitHub issues for the Claude agent, with a Kubernetes API fallback for clusters without an alerting stack
-type: application
-version: 0.2.0
-appVersion: "0.2.0"

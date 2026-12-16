@@ -215,9 +215,8 @@ what a change touches and CI runs the checks for it:
 | `images/arc-runner` | `bin/ci-arc-runner-image.sh`: `hadolint`, the pinned docker CLI and buildx downloads for amd64 and arm64, and a `docker login` without a daemon. `bin/ci-arc-runner-version.sh`: `VERSION` is `x.y.z`, the chart's `runnerImageTag`, and raised when anything in the image but the `Makefile`, `VERSION` and Markdown changes |
 | `bin/kind-cluster.sh`, `bin/envs.sh`, `bin/lib.sh`, `bin/test`, `resources/kind*` | `shellcheck`, and `bin/test/kind-cluster-test.sh` renders the kind configuration with stub `kind`, `docker` and `kubectl` |
 | `.github/workflows`, `.github/actions` | `actionlint`, with the runner labels in `.github/actionlint.yaml` |
-| `.github/workflows`, `.github/actions` | also `bin/ci-claude-agent-authorise.sh`, which runs the Claude agent workflow's authorise check with a stub `gh` and checks who it lets start the agent |
 | `.github/actions` | `bin/ci-claude-actions.sh`: `shellcheck` on the actions' scripts, and tests of the Claude agent's `raise-issue` and `watch-merge-runs` with a stub `gh` |
-| `images/claude-monitor`, `local-cluster/apps/claude-monitor`, `bin/test/claude-monitor-webhook-test.sh`, `bin/test/github-stub.py` | `bin/ci-claude-monitor.sh`: the [Claude monitor](images/claude-monitor/README.md)'s `gofmt`, `go vet` and tests, `hadolint` and the image's pinned base, its `VERSION` is the chart's `image.tag` and raised when the image changes, and the chart's `helm lint`, `helm template`, `kubeconform`, image registries, RBAC only for the k8s mode and the configuration it renders loaded by the monitor, and `bin/test/claude-monitor-webhook-test.sh`, which runs the monitor against a stub GitHub API and posts alerts to its webhook |
+| `.github/actions/alert-issues`, `.github/workflows/alert-issues.yaml`, `alerts` | `bin/ci-alert-issues.sh`: renders the Grafana contact point's payload with Grafana's alerting library, tests `alert_issues.py` against a stub GitHub API and on the rendered payloads, `kubeconform` on the Flux `Provider` and `Alert`, and `actionlint` on the alerts repository's workflow |
 | `bin/ci-*.sh`, `ci.yaml` | all of the above, `shellcheck`, `bin/ci-changes-test.sh` and `bin/ci-arc-runner-version-test.sh` |
 
 ### CD
@@ -238,10 +237,6 @@ scale set, which has `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN` and the BuildKit si
 [Building images on the CD runners](#building-images-on-the-cd-runners), the other jobs on
 `pc-dae-gitops-mac-k8s-runners`. A kind cluster with the `mirror` extra can use `paulcarltondae/arc-runner:<version>`
 rather than `localhost:5001/arc-runner:<version>`, it pulls it through its Docker Hub cache, with no `make kind-push`.
-
-The Claude monitor's image, `images/claude-monitor`, is built, tagged and released the same way, to
-`docker.io/paulcarltondae/claude-monitor`, when `images/claude-monitor` or `cd.yaml` changes. Its `<version>` is
-`images/claude-monitor/VERSION`, raise it and the claude-monitor chart's `image.tag` when the image changes.
 
 ## Claude agent
 
@@ -342,17 +337,13 @@ There is no separate monitor of workflow runs, whoever starts a run looks after 
 - **Humans' pushes and merges.** The human who pushed or merged watches the runs, as they would without the agent, and
   can ask the agent for help with `@claude`.
 
-### Claude monitor
+### Alerts
 
-The [Claude monitor](images/claude-monitor/README.md) raises the issues the agent works on. It is a thin bridge from
-alerts to GitHub issues: the cluster's alerting stack, e.g. Alertmanager, detects problems and sends them to its
-webhook, and it raises one issue per alert group on the repository where the fix lives, labelled `claude` by the
-alert's severity. It comments on the issue while the group fires, and closes it when the group resolves. It has no
-rules and no LLM of its own: the agent diagnoses each issue on its runner. For a cluster without an alerting stack, its
-k8s mode checks the Kubernetes API instead. It runs in a cluster, deployed from the configuration repository's
-`apps.yaml` with the chart in `local-cluster/apps/claude-monitor/chart`, and raises issues as its own GitHub App,
-`pc-dae-claude-monitor`. That App's bot is in the agent workflow's `trusted-issue-bots`, so the issues it opens with the
-`claude` label start the agent. See its README for the routes, the settings and setting it up.
+Grafana alerts and Flux reconcile failures become issues for the agent, which diagnoses and fixes them, see
+[`alerts/README.md`](alerts/README.md). Grafana does the detection and the raise, repeat and resolve timing, its webhook
+contact point and Flux's `githubdispatch` provider send `repository_dispatch` events to an alerts repository, whose
+workflow calls `.github/workflows/alert-issues.yaml`. That opens an issue with the agent's App for a new alert, comments
+while it is still firing and closes the issue when it resolves.
 
 ### Where the runners run
 

@@ -2,7 +2,7 @@
 
 # Tests bin/ci-arc-runner-version.sh and bin/ci-arc-runner-tag.sh on commits in a scratch git repository.
 # Usage: bin/ci-arc-runner-version-test.sh
-# Version: 1.1
+# Version: 1.0
 
 set -euo pipefail
 
@@ -105,16 +105,6 @@ if [[ ! "${got}" =~ ${pattern} ]]; then
     echo "FAIL: pull request with a long branch: ${got}" >&2
     failures=$((failures + 1))
 fi
-# Another image's tag, from its own VERSION
-mkdir -p images/claude-monitor
-echo 0.1.0 > images/claude-monitor/VERSION
-got="$("${TAG}" push main images/claude-monitor)"
-if [[ "${got}" != $'tag=0.1.0\nrelease=true' ]]; then
-    echo "FAIL: another image's tag: ${got}" >&2
-    failures=$((failures + 1))
-fi
-echo 1.0 > images/claude-monitor/VERSION
-expect fail "another image's version that isn't x.y.z" "${TAG}" push main images/claude-monitor
 
 if [[ "${failures}" -gt 0 ]]; then
     echo "${failures} test(s) failed" >&2

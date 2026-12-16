@@ -1,8 +1,5 @@
-# CD: builds the arc-runner image, images/arc-runner, and the Claude monitor's image, images/claude-monitor, for amd64
-# and arm64, and pushes them to Docker Hub, docker.io/paulcarltondae/arc-runner and docker.io/paulcarltondae/claude-monitor,
-# when the image's directory or this workflow changes. The claude-monitor image is tagged and released the same way as
-# arc-runner, from images/claude-monitor/VERSION, which CI checks is raised when the image changes, see
-# bin/ci-claude-monitor.sh.
+# CD: builds the arc-runner image, images/arc-runner, for amd64 and arm64, and pushes it to Docker Hub,
+# docker.io/paulcarltondae/arc-runner, when images/arc-runner or this workflow changes.
 # - A push to main or a pull request from this repository: runs CI, ci.yaml, first, and builds the image only if it
 #   passes. A fork's pull request runs neither, it mustn't run on the cluster's runners.
 #   - A pull request pushes a pre-release, <version>-<branch>-<yymmdd-hhmmss>, e.g. 0.5.0-claude-issue-45-261215-171500,
@@ -48,8 +45,6 @@ jobs:
       build: ${{ steps.changes.outputs.arc_runner_build }}
       tag: ${{ steps.tag.outputs.tag }}
       release: ${{ steps.tag.outputs.release }}
-      claude_monitor_build: ${{ steps.changes.outputs.claude_monitor_build }}
-      claude_monitor_tag: ${{ steps.claude_monitor_tag.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -63,11 +58,6 @@ jobs:
           EVENT: ${{ github.event_name }}
           BRANCH: ${{ github.head_ref || github.ref_name }}
         run: bin/ci-arc-runner-tag.sh "${EVENT}" "${BRANCH}" >> "${GITHUB_OUTPUT}"
-      - id: claude_monitor_tag
-        env:
-          EVENT: ${{ github.event_name }}
-          BRANCH: ${{ github.head_ref || github.ref_name }}
-        run: bin/ci-arc-runner-tag.sh "${EVENT}" "${BRANCH}" images/claude-monitor >> "${GITHUB_OUTPUT}"
 
   arc-runner-image:
     needs: [ci, changes]
@@ -113,65 +103,6 @@ jobs:
         # IMAGE on the command line, a REGISTRY, CORP_REGISTRY or IMAGE in the runner's environment mustn't change it
         run: >-
           make -C images/arc-runner push IMAGE="${REGISTRY}/${IMAGE_REPO}" TAG="${TAG}"
-          LATEST="${RELEASE}" BUILDER=buildkit PLATFORMS=linux/amd64,linux/arm64
-      - name: Check both platforms were pushed
-        if: steps.exists.outputs.exists != 'true'
-        run: |
-          manifest="$(docker buildx imagetools inspect "${REGISTRY}/${IMAGE_REPO}:${TAG}")"
-          echo "${manifest}"
-          for platform in linux/amd64 linux/arm64; do
-            if ! grep -Eq "Platform:[[:space:]]*${platform}(/|$)" <<<"${manifest}"; then
-              echo "::error::${REGISTRY}/${IMAGE_REPO}:${TAG} has no ${platform} image"
-              exit 1
-            fi
-          done
-
-  # The same as arc-runner-image, for the Claude monitor's image
-  claude-monitor-image:
-    needs: [ci, changes]
-    # Only if CI passed and the image changed
-    if: >-
-      !cancelled() && needs.ci.result == 'success' && needs.changes.result == 'success' &&
-      needs.changes.outputs.claude_monitor_build == 'true'
-    runs-on: cd-pc-dae-gitops-mac-k8s
-    env:
-      IMAGE_REPO: paulcarltondae/claude-monitor
-      TAG: ${{ needs.changes.outputs.claude_monitor_tag }}
-      RELEASE: ${{ needs.changes.outputs.release }}
-    steps:
-      - uses: actions/checkout@v4
-      # The CD runners have no Docker daemon, they build with a rootless BuildKit sidecar, BUILDKIT_HOST in the
-      # runner process's environment (not the workflow's env, so not ${{ env.BUILDKIT_HOST }}). No QEMU setup, it runs
-      # a privileged container, the nodes' kernel already has the binfmt handlers
-      - name: Use the runner's BuildKit
-        run: |
-          if [[ -z "${BUILDKIT_HOST:-}" ]]; then
-            echo "::error::BUILDKIT_HOST isn't set in the runner's environment, the runner has no BuildKit sidecar"
-            exit 1
-          fi
-          docker buildx create --name buildkit --driver remote "${BUILDKIT_HOST}" --use
-      # docker login needs no daemon, it writes ~/.docker/config.json, which buildx pushes with
-      - name: Log in to Docker Hub with the runner's credentials
-        run: |
-          if [[ -z "${DOCKERHUB_USERNAME:-}" || -z "${DOCKERHUB_TOKEN:-}" ]]; then
-            echo "::error::DOCKERHUB_USERNAME and DOCKERHUB_TOKEN aren't set in the runner's environment"
-            exit 1
-          fi
-          docker login "${REGISTRY}" --username "${DOCKERHUB_USERNAME}" --password-stdin <<< "${DOCKERHUB_TOKEN}"
-      - name: Is the release already on Docker Hub?
-        id: exists
-        run: |
-          if [[ "${RELEASE}" == "true" ]] && docker buildx imagetools inspect "${REGISTRY}/${IMAGE_REPO}:${TAG}" >/dev/null 2>&1; then
-            echo "::notice::${REGISTRY}/${IMAGE_REPO}:${TAG} is already on Docker Hub, not overwriting it. Raise images/claude-monitor/VERSION to release a new version"
-            echo "exists=true" >> "${GITHUB_OUTPUT}"
-          else
-            echo "exists=false" >> "${GITHUB_OUTPUT}"
-          fi
-      - name: Build and push claude-monitor:${{ needs.changes.outputs.claude_monitor_tag }}
-        if: steps.exists.outputs.exists != 'true'
-        # IMAGE on the command line, a REGISTRY, CORP_REGISTRY or IMAGE in the runner's environment mustn't change it
-        run: >-
-          make -C images/claude-monitor push IMAGE="${REGISTRY}/${IMAGE_REPO}" TAG="${TAG}"
           LATEST="${RELEASE}" BUILDER=buildkit PLATFORMS=linux/amd64,linux/arm64
       - name: Check both platforms were pushed
         if: steps.exists.outputs.exists != 'true'

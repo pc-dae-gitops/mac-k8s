@@ -24,8 +24,8 @@
 # checks its pushes start. It never merges, the merge job merges the agent's pull requests once a human with write
 # access has approved them, the default branch's ruleset requires the approval, then watches the workflow runs the merge
 # starts and raises an issue for the agent when one fails. Only people who can write to the repository, the agents of
-# the other repositories, the Claude reviewer and the issues the trusted bots, e.g. the Claude monitor, open with the
-# agent's label can start it, the authorise job checks, it can read the cluster its runner is in.
+# the other repositories and the Claude reviewer can start it, the authorise job checks, it can read the cluster its
+# runner is in.
 name: Claude agent
 
 on:
@@ -39,12 +39,6 @@ on:
         description: The Claude agent GitHub App's slug, its bot's issues start the agent, its comments don't
         type: string
         default: pc-dae-claude-agent
-      trusted-issue-bots:
-        description: >-
-          Space separated logins of other GitHub Apps' bots, e.g. the Claude monitor's, whose issues start the agent when
-          opened with the label-trigger label. Only their issues, not their comments or labels
-        type: string
-        default: pc-dae-claude-monitor[bot]
       cross-repo-targets:
         description: owner/repo repositories the agent can raise issues on
         type: string
@@ -112,8 +106,6 @@ jobs:
           (github.event.action == 'opened' &&
             (inputs.auto-respond ||
               github.event.sender.login == format('{0}[bot]', inputs.app-slug) ||
-              (contains(format(' {0} ', inputs.trusted-issue-bots), format(' {0} ', github.event.sender.login)) &&
-                contains(github.event.issue.labels.*.name, inputs.label-trigger)) ||
               contains(format('{0} {1}', github.event.issue.title, github.event.issue.body), inputs.trigger-phrase))) ||
           (github.event.action == 'labeled' && github.event.label.name == inputs.label-trigger)
         )
@@ -146,8 +138,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ACTOR: ${{ github.triggering_actor }}
           AGENT_BOT: ${{ format('{0}[bot]', inputs.app-slug) }}
-          TRUSTED_BOTS: ${{ inputs.trusted-issue-bots }}
-          LABELLED: ${{ contains(github.event.issue.labels.*.name, inputs.label-trigger) }}
           EVENT: ${{ github.event_name }}
           ACTION: ${{ github.event.action }}
           REVIEW_BODY: ${{ github.event.review.body }}
@@ -157,14 +147,6 @@ jobs:
           if [[ "${ACTOR}" == "${AGENT_BOT}" ]]; then
             if [[ "${EVENT}" == "issues" && "${ACTION}" == "opened" ]] ||
                [[ "${EVENT}" == "pull_request_review" && "${REVIEW_BODY}" == *"<!-- claude-reviewer -->"* ]]; then
-              allowed=true
-            else
-              allowed=false
-            fi
-          # Issues the trusted bots, e.g. the Claude monitor, open with the agent's label. Not their comments, or their
-          # labelling, which would start the agent a second time for an issue opened with the label
-          elif [[ "${ACTOR}" == *"[bot]" && " ${TRUSTED_BOTS} " == *" ${ACTOR} "* ]]; then
-            if [[ "${EVENT}" == "issues" && "${ACTION}" == "opened" && "${LABELLED}" == "true" ]]; then
               allowed=true
             else
               allowed=false

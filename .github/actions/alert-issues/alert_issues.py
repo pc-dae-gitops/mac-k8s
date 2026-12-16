@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+"""Turns alerts, sent to a repository as repository_dispatch events, into GitHub issues for the Claude agent.
+
+Grafana's webhook contact point, with the custom payload in alerts/grafana/contact-point.yaml, and Flux's
+notification-controller, with a githubdispatch Provider, send the events. For each alert in an event:
+
+- firing, no open issue for it: opens an issue, labelled with the alert label and the agent's label. The issue is opened
+  by the Claude agent's GitHub App, so it starts the agent.
+- firing, an open issue: comments that it is still firing. The agent ignores its own App's comments.
+- resolved, an open issue: comments that it has resolved and closes the issue, unless an open pull request refers to
+  the issue, the agent's label has been removed, so a human is looking at it, or closing is turned off.
+- resolved, no open issue: nothing.
+
+Each issue's body holds the alert's fingerprint in an HTML comment, which finds it again. Only the standard library is
+used, so it runs on any runner with Python 3.
+
+Usage:
+  alert_issues.py target   prints repo=<owner/repo>, owner=<owner> and name=<repo> lines, for $GITHUB_OUTPUT: the
+                           repository the event's alerts are for, its repo setting, else DEFAULT_REPO. Fails unless the
+                           repository is in ALLOWED_REPOS
+  alert_issues.py handle   raises, updates and closes the issues on TARGET_REPO
+
+Environment:
+  GITHUB_EVENT_PATH  the repository_dispatch event
+  GITHUB_API_URL     default https://api.github.com
+  GH_TOKEN           handle: a token that can write issues and read pull requests on TARGET_REPO
+  DEFAULT_REPO       target: the repository for events without a repo setting
+  ALLOWED_REPOS      target: space separated owner/repo repositories alerts may go to, DEFAULT_REPO is always allowed
+  TARGET_REPO        handle: the repository, from target
+  ALERT_LABEL        default alert
+  AGENT_LABEL        default claude
+  CLOSE_ON_RESOLVE   default true
+"""
+
+import hashlib
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+VERSION = "1.0"
+
+MARKER = "<!-- alert-fingerprint: {} -->"
+MARKER_RE = re.compile(r"<!-- alert-fingerprint: ([A-Za-z0-9_.:-]{1,128}) -->")
+FINGERPRINT_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+# Flux reasons that mean an object it reported an error for has recovered
+FLUX_RECOVERED = re.compile(r"(Succeeded|Ready)$")
+MAX_TITLE = 200
+MAX_BODY = 60000
+
+
+class Alert:
+    def __init__(self, source, fingerprint, status, title, details, repo=None):
+        self.source = source
+        self.fingerprint = fingerprint
+        self.status = status  # firing or resolved
+        self.title = title
+        self.details = details  # Markdown, for the issue and comments
+        self.repo = repo
+
+
+def text(value, limit=500):
+    """A value from an alert, as one line of Markdown: no mentions, backticks or table separators."""
+    value = " ".join(str(value if value is not None else "").split())
+    value = value.replace("@", "@​").replace("`", "'").replace("|", "\\|")
+    return value[:limit] + ("..." if len(value) > limit else "")
+
+
+def block(value, limit=4000):
+    """A multi-line value from an alert, as a quoted block, mentions neutralised."""
+    value = str(value if value is not None else "").replace("@", "@​")
+    if len(value) > limit:
+        value = value[:limit] + "..."
+    return "\n".join("> " + line for line in value.splitlines()) or "> "
+
+
+def link(label, url):
+    url = str(url or "")
+    if not re.match(r"^https?://[^\s()<>]+$", url):
+        return None
+    return f"[{label}]({url})"
+
+
+def table(values):
+    rows = [f"| `{text(k, 100)}` | {text(v)} |" for k, v in sorted((values or {}).items())]
+    if not rows:
+        return "_none_"
+    return "\n".join(["| Name | Value |", "| --- | --- |"] + rows)
+
+
+def grafana_alerts(payload):
+    alerts = []
+    for a in payload.get("alerts") or []:
+        if not isinstance(a, dict):
+            continue
+        fingerprint = str(a.get("fingerprint") or "")
+        if not FINGERPRINT_RE.match(fingerprint):
+            print(f"::warning::Skipping a Grafana alert without a valid fingerprint: {fingerprint!r}")
+            continue
+        labels = a.get("labels") or {}
+        annotations = a.get("annotations") or {}
+        status = "resolved" if a.get("status") == "resolved" else "firing"
+        name = labels.get("alertname") or "alert"
+        where = " ".join(
+            f"{k}={labels[k]}" for k in ("cluster", "namespace", "pod", "job", "instance") if labels.get(k)
+        )
+        summary = annotations.get("summary") or ""
+        title = f"Alert {name}" + (f" ({where})" if where else "") + (f": {summary}" if summary else "")
+        links = [
+            link(n, a.get(k))
+            for n, k in (
+                ("Alert rule", "generatorURL"),
+                ("Dashboard", "dashboardURL"),
+                ("Panel", "panelURL"),
+                ("Silence", "silenceURL"),
+            )
+        ]
+        details = [
+            f"**Source:** Grafana, receiver `{text(payload.get('receiver'), 100)}`",
+            f"**Status:** {status}, since {text(a.get('startsAt'), 40)}"
+            + (f", ended {text(a.get('endsAt'), 40)}" if status == "resolved" else ""),
+        ]
+        if a.get("valueString"):
+            details.append(f"**Values:** `{text(a.get('valueString'), 1000)}`")
+        if annotations.get("description"):
+            details += ["", "**Description:**", "", block(annotations.get("description"))]
+        if any(links):
+            details += ["", " · ".join(l for l in links if l)]
+        details += ["", "**Labels**", "", table(labels)]
+        other = {k: v for k, v in annotations.items() if k not in ("summary", "description")}
+        if other:
+            details += ["", "**Annotations**", "", table(other)]
+        alerts.append(Alert("grafana", fingerprint, status, title, "\n".join(details), payload.get("repo")))
+    return alerts
+
+
+def flux_alerts(payload, event_type):
+    obj = payload.get("involvedObject") or {}
+    kind, namespace, name = obj.get("kind") or "", obj.get("namespace") or "", obj.get("name") or ""
+    if not kind or not name:
+        raise ValueError("a Flux event without its involvedObject's kind and name")
+    severity = payload.get("severity") or ""
+    reason = payload.get("reason") or ""
+    if severity == "error":
+        status = "firing"
+    elif FLUX_RECOVERED.search(reason):
+        status = "resolved"
+    else:
+        print(f"::notice::Ignoring a Flux {severity} event, {reason}, for {kind}/{namespace}/{name}")
+        return []
+    key = f"{kind}/{namespace}/{name}"
+    fingerprint = "flux-" + hashlib.sha256(key.encode()).hexdigest()[:16]
+    metadata = payload.get("metadata") or {}
+    title = f"Flux {kind} {namespace}/{name} is failing" + (f": {reason}" if reason else "")
+    details = [
+        f"**Source:** Flux {text(payload.get('reportingController'), 100)}, event `{text(event_type, 200)}`",
+        f"**Status:** {status}, {text(severity, 20)} event at {text(payload.get('timestamp'), 40)}",
+        f"**Object:** `{text(kind, 100)}` `{text(namespace, 100)}/{text(name, 200)}`",
+        f"**Reason:** {text(reason, 200)}",
+        "",
+        "**Message:**",
+        "",
+        block(payload.get("message")),
+        "",
+        "**Metadata**",
+        "",
+        table(metadata),
+    ]
+    return [Alert("flux", fingerprint, status, title, "\n".join(details), metadata.get("repo"))]
+
+
+def parse(event):
+    """The alerts in a repository_dispatch event."""
+    event_type = event.get("action") or ""
+    payload = event.get("client_payload") or {}
+    if not isinstance(payload, dict):
+        raise ValueError("the event's client_payload isn't an object")
+    if payload.get("source") == "grafana" or "alerts" in payload:
+        return grafana_alerts(payload)
+    if "involvedObject" in payload:
+        return flux_alerts(payload, event_type)
+    raise ValueError(f"an event, {event_type!r}, that isn't from Grafana or Flux")
+
+
+def target(event, default_repo, allowed):
+    """The one repository an event's alerts go to."""
+    repos = {a.repo or default_repo for a in parse(event)}
+    payload = event.get("client_payload") or {}
+    if not repos:
+        repos = {payload.get("repo") or default_repo}
+    if len(repos) != 1:
+        raise ValueError(f"the event's alerts are for more than one repository, {sorted(repos)}, group them by repo")
+    repo = repos.pop()
+    allowed = set(allowed) | {default_repo}
+    if not repo or not REPO_RE.match(repo) or repo.lower() not in {r.lower() for r in allowed if r}:
+        raise ValueError(f"alerts for {repo!r}, which isn't one of the allowed repositories, {sorted(allowed)}")
+    return repo
+
+
+class GitHub:
+    def __init__(self, api, token, repo):
+        self.api = api.rstrip("/")
+        self.token = token
+        self.repo = repo
+
+    def request(self, method, path, body=None, ok404=False):
+        url = path if path.startswith("http") else f"{self.api}/repos/{self.repo}{path}"
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(url, data=data, method=method)
+        req.add_header("Authorization", f"Bearer {self.token}")
+        req.add_header("Accept", "application/vnd.github+json")
+        req.add_header("X-GitHub-Api-Version", "2022-11-28")
+        req.add_header("User-Agent", "alert-issues")
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                raw = resp.read()
+                return (json.loads(raw) if raw else None), resp.headers.get("Link", "")
+        except urllib.error.HTTPError as e:
+            if ok404 and e.code == 404:
+                return None, ""
+            detail = e.read().decode(errors="replace")[:500]
+            raise RuntimeError(f"{method} {url}: HTTP {e.code}: {detail}") from None
+
+    def paged(self, path):
+        url = path
+        while url:
+            items, links = self.request("GET", url)
+            yield from items or []
+            m = re.search(r'<([^>]+)>;\s*rel="next"', links)
+            url = m.group(1) if m else None
+
+    def issues(self, state, label):
+        q = urllib.parse.urlencode({"state": state, "labels": label, "per_page": 100})
+        if state == "closed":
+            q += "&sort=updated&direction=desc"
+            items, _ = self.request("GET", f"/issues?{q}")
+            items = items or []
+        else:
+            items = self.paged(f"/issues?{q}")
+        return [i for i in items if "pull_request" not in i]
+
+    def ensure_label(self, name, colour, description):
+        found, _ = self.request("GET", f"/labels/{urllib.parse.quote(name, safe='')}", ok404=True)
+        if found is None:
+            try:
+                self.request("POST", "/labels", {"name": name, "color": colour, "description": description})
+            except RuntimeError as e:
+                if "HTTP 422" not in str(e):  # created meanwhile
+                    raise
+
+    def open_prs_referring_to(self, number):
+        ref = re.compile(rf"#{number}\b|/issues/{number}\b")
+        return [p for p in self.paged("/pulls?state=open&per_page=100") if ref.search(p.get("body") or "")]
+
+
+def by_fingerprint(issues):
+    found = {}
+    for issue in sorted(issues, key=lambda i: i["number"]):
+        m = MARKER_RE.search(issue.get("body") or "")
+        if m:
+            found.setdefault(m.group(1), issue)
+    return found
+
+
+def run_url():
+    server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+    repo, run = os.environ.get("GITHUB_REPOSITORY"), os.environ.get("GITHUB_RUN_ID")
+    return f"{server}/{repo}/actions/runs/{run}" if repo and run else None
+
+
+def issue_body(alert, previous):
+    run = run_url()
+    lines = [
+        "An alert is firing. Investigate it, find the cause and fix it with a pull request, or say why no change is",
+        "needed. Alerts are a guide: if it is transient, already being fixed or not worth a change, say so. If it needs a",
+        "human rather than you, say so and remove the agent's label. The comments the alert workflow adds below are",
+        "status updates: it comments while the alert is still firing, and closes this issue when the alert resolves,",
+        "unless an open pull request refers to it or the agent's label has been removed.",
+        "",
+        alert.details,
+    ]
+    if previous:
+        lines += ["", f"The same alert was raised before in #{previous['number']}."]
+    lines += ["", "---", "Raised by the alert workflow" + (f", {run}" if run else ""), MARKER.format(alert.fingerprint)]
+    body = "\n".join(lines)
+    return body if len(body) <= MAX_BODY else body[: MAX_BODY - 200] + "\n\n_Truncated_\n" + MARKER.format(alert.fingerprint)
+
+
+def comment_body(heading, alert):
+    run = run_url()
+    body = f"{heading}\n\n{alert.details}" + (f"\n\n---\nAlert workflow run: {run}" if run else "")
+    return body[:MAX_BODY]
+
+
+def handle(event, gh, alert_label, agent_label, close_on_resolve):
+    alerts = parse(event)
+    if not alerts:
+        print("No alerts to act on")
+        return []
+    gh.ensure_label(alert_label, "D93F0B", "Raised from an alert, by the alert workflow")
+    gh.ensure_label(agent_label, "FBCA04", "The Claude agent acts on every comment")
+    open_issues = by_fingerprint(gh.issues("open", alert_label))
+    closed = None
+    actions = []
+    for alert in alerts:
+        issue = open_issues.get(alert.fingerprint)
+        if alert.status == "firing" and issue is None:
+            if closed is None:
+                closed = by_fingerprint(gh.issues("closed", alert_label))
+            title = alert.title if len(alert.title) <= MAX_TITLE else alert.title[: MAX_TITLE - 3] + "..."
+            created, _ = gh.request(
+                "POST",
+                "/issues",
+                {
+                    "title": title,
+                    "body": issue_body(alert, closed.get(alert.fingerprint)),
+                    "labels": [alert_label, agent_label],
+                },
+            )
+            open_issues[alert.fingerprint] = created
+            actions.append(("opened", alert.fingerprint, created["number"]))
+        elif alert.status == "firing":
+            gh.request("POST", f"/issues/{issue['number']}/comments", {"body": comment_body("Still firing.", alert)})
+            actions.append(("commented", alert.fingerprint, issue["number"]))
+        elif issue is None:
+            actions.append(("ignored", alert.fingerprint, None))
+        else:
+            n = issue["number"]
+            labels = {(l.get("name") if isinstance(l, dict) else l) for l in issue.get("labels") or []}
+            reasons = []
+            if not close_on_resolve:
+                reasons.append("closing on resolve is turned off")
+            if agent_label not in labels:
+                reasons.append(f"the `{agent_label}` label has been removed, so a human is looking at it")
+            prs = gh.open_prs_referring_to(n)
+            if prs:
+                reasons.append("open pull requests refer to it: " + ", ".join(f"#{p['number']}" for p in prs))
+            if reasons:
+                heading = "Resolved. Leaving this issue open, as " + "; ".join(reasons) + "."
+                gh.request("POST", f"/issues/{n}/comments", {"body": comment_body(heading, alert)})
+                actions.append(("resolved", alert.fingerprint, n))
+            else:
+                gh.request("POST", f"/issues/{n}/comments", {"body": comment_body("Resolved, closing.", alert)})
+                gh.request("PATCH", f"/issues/{n}", {"state": "closed", "state_reason": "completed"})
+                del open_issues[alert.fingerprint]
+                actions.append(("closed", alert.fingerprint, n))
+    for action, fingerprint, number in actions:
+        print(f"{action} {fingerprint}" + (f" #{number}" if number else ""))
+    return actions
+
+
+def main(argv):
+    if len(argv) != 2 or argv[1] not in ("target", "handle"):
+        print(__doc__, file=sys.stderr)
+        return 2
+    with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
+        event = json.load(f)
+    try:
+        if argv[1] == "target":
+            repo = target(event, os.environ.get("DEFAULT_REPO", ""), os.environ.get("ALLOWED_REPOS", "").split())
+            owner, name = repo.split("/")
+            print(f"repo={repo}\nowner={owner}\nname={name}")
+        else:
+            gh = GitHub(
+                os.environ.get("GITHUB_API_URL", "https://api.github.com"),
+                os.environ["GH_TOKEN"],
+                os.environ["TARGET_REPO"],
+            )
+            handle(
+                event,
+                gh,
+                os.environ.get("ALERT_LABEL") or "alert",
+                os.environ.get("AGENT_LABEL") or "claude",
+                (os.environ.get("CLOSE_ON_RESOLVE") or "true").lower() == "true",
+            )
+    except (ValueError, RuntimeError) as e:
+        print(f"::error::{e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

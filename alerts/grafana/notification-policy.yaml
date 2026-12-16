@@ -1,0 +1,16 @@
+# Grafana alerting provisioning: the notification policy tree, sending every alert to the github-alerts contact point,
+# see alerts/README.md. Replaces the organisation's policy tree, merge it with any routes you already have.
+# The timings are the issue's raise, persist and clear delays:
+# - group_wait: how long a new alert waits before it is raised, the rule's pending period comes first
+# - repeat_interval: how often an issue gets a "still firing" comment
+# - group_interval: how soon a change in a group, a new or resolved alert, is sent
+# A rule's keep firing for setting delays its resolution. group_by must include repo, so each notification is for one
+# repository.
+apiVersion: 1
+policies:
+  - orgId: 1
+    receiver: github-alerts
+    group_by: [repo, alertname, cluster, namespace]
+    group_wait: 1m
+    group_interval: 5m
+    repeat_interval: 4h

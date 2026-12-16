@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Tests alert_issues.py against a stub GitHub API, an HTTP server holding issues, comments, labels and pull requests in
+memory. Run: python3 -I .github/actions/alert-issues/test_alert_issues.py, with PAYLOAD_DIR set to also check the
+Grafana payloads alerts/payload-test rendered."""
+
+import glob
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from contextlib import redirect_stdout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.dont_write_bytecode = True
+sys.path.insert(0, HERE)
+import alert_issues as ai  # noqa: E402
+
+REPO = "pc-dae-gitops/aws-eks-voters"
+
+
+class Stub:
+    def __init__(self):
+        self.issues = []
+        self.comments = {}
+        self.labels = set()
+        self.pulls = []
+        self.calls = []
+
+
+def handler_for(stub):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def reply(self, code, body=None, link=""):
+            data = json.dumps(body).encode() if body is not None else b""
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            if link:
+                self.send_header("Link", link)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def body(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            return json.loads(self.rfile.read(n)) if n else None
+
+        def route(self, method):
+            path, _, query = self.path.partition("?")
+            params = dict(p.split("=", 1) for p in query.split("&") if "=" in p)
+            stub.calls.append((method, path, query))
+            assert self.headers["Authorization"] == "Bearer test-token"
+            prefix = f"/repos/{REPO}"
+            if not path.startswith(prefix):
+                return self.reply(404, {"message": "Not Found"})
+            path = path[len(prefix):]
+            if method == "GET" and path.startswith("/labels/"):
+                name = path[len("/labels/"):]
+                return self.reply(200, {"name": name}) if name in stub.labels else self.reply(404, {})
+            if method == "POST" and path == "/labels":
+                stub.labels.add(self.body()["name"])
+                return self.reply(201, {})
+            if method == "GET" and path == "/issues":
+                state, label = params["state"], params["labels"]
+                items = [i for i in stub.issues if i["state"] == state and label in [l["name"] for l in i["labels"]]]
+                # Pages of 2, to test following the Link header
+                page = int(params.get("page", "1"))
+                if state == "open":
+                    chunk = items[(page - 1) * 2: page * 2]
+                    link = ""
+                    if page * 2 < len(items):
+                        link = f'<http://127.0.0.1:{self.server.server_port}/repos/{REPO}/issues?{query}&page={page + 1}>; rel="next"'
+                    return self.reply(200, chunk, link)
+                return self.reply(200, sorted(items, key=lambda i: -i["number"]))
+            if method == "POST" and path == "/issues":
+                b = self.body()
+                issue = {"number": 100 + len(stub.issues), "title": b["title"], "body": b["body"], "state": "open",
+                         "labels": [{"name": n} for n in b["labels"]]}
+                stub.issues.append(issue)
+                return self.reply(201, issue)
+            m = re.match(r"^/issues/(\d+)(/comments)?$", path)
+            if m:
+                n = int(m.group(1))
+                issue = next(i for i in stub.issues if i["number"] == n)
+                if m.group(2):
+                    stub.comments.setdefault(n, []).append(self.body()["body"])
+                    return self.reply(201, {})
+                issue.update(self.body())
+                return self.reply(200, issue)
+            if method == "GET" and path == "/pulls":
+                return self.reply(200, stub.pulls)
+            return self.reply(404, {"message": "Not Found"})
+
+        def do_GET(self):
+            self.route("GET")
+
+        def do_POST(self):
+            self.route("POST")
+
+        def do_PATCH(self):
+            self.route("PATCH")
+
+    return Handler
+
+
+def grafana(*alerts, repo=None):
+    return {"action": "grafana-alert", "client_payload": {
+        "source": "grafana", "repo": repo or "", "group": "g", "receiver": "github-alerts", "alerts": list(alerts)}}
+
+
+def galert(fp, status="firing", **labels):
+    return {"status": status, "fingerprint": fp, "labels": {"alertname": "KubePodCrashLooping", **labels},
+            "annotations": {"summary": "Pod is crash looping", "description": "ping @someone `rm -rf`"},
+            "startsAt": "2026-12-16T12:00:00Z", "endsAt": "0001-01-01T00:00:00Z",
+            "generatorURL": "https://grafana.example.com/alerting/x/view", "silenceURL": "javascript:alert(1)"}
+
+
+def flux(severity, reason, name="apps", repo=None):
+    meta = {"revision": "main@sha1:abc"}
+    if repo:
+        meta["repo"] = repo
+    return {"action": f"Kustomization/{name}.flux-system", "client_payload": {
+        "involvedObject": {"kind": "Kustomization", "namespace": "flux-system", "name": name},
+        "severity": severity, "reason": reason, "message": "kustomize build failed", "metadata": meta,
+        "reportingController": "kustomize-controller", "timestamp": "2026-12-16T12:00:00Z"}}
+
+
+class AlertIssuesTest(unittest.TestCase):
+    def setUp(self):
+        self.stub = Stub()
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(self.stub))
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.gh = ai.GitHub(f"http://127.0.0.1:{self.server.server_port}", "test-token", REPO)
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def handle(self, event, close=True):
+        with redirect_stdout(io.StringIO()):
+            return ai.handle(event, self.gh, "alert", "claude", close)
+
+    def test_firing_opens_one_issue_then_comments(self):
+        self.assertEqual(self.handle(grafana(galert("aaaa000000000001"))), [("opened", "aaaa000000000001", 100)])
+        issue = self.stub.issues[0]
+        self.assertEqual({l["name"] for l in issue["labels"]}, {"alert", "claude"})
+        self.assertIn("<!-- alert-fingerprint: aaaa000000000001 -->", issue["body"])
+        self.assertIn("Alert KubePodCrashLooping: Pod is crash looping", issue["title"])
+        self.assertNotIn("@someone", issue["body"])  # no mentions
+        self.assertNotIn("javascript:", issue["body"])  # only http(s) links
+        self.assertEqual(self.stub.labels, {"alert", "claude"})
+        self.assertEqual(self.handle(grafana(galert("aaaa000000000001"))), [("commented", "aaaa000000000001", 100)])
+        self.assertEqual(len(self.stub.issues), 1)
+        self.assertTrue(self.stub.comments[100][0].startswith("Still firing."))
+
+    def test_resolved_closes_the_issue(self):
+        self.handle(grafana(galert("aaaa000000000002")))
+        self.assertEqual(self.handle(grafana(galert("aaaa000000000002", "resolved"))),
+                         [("closed", "aaaa000000000002", 100)])
+        self.assertEqual(self.stub.issues[0]["state"], "closed")
+        self.assertEqual(self.stub.issues[0]["state_reason"], "completed")
+
+    def test_resolved_without_an_issue_does_nothing(self):
+        self.assertEqual(self.handle(grafana(galert("aaaa000000000003", "resolved"))),
+                         [("ignored", "aaaa000000000003", None)])
+        self.assertEqual(self.stub.issues, [])
+
+    def test_resolved_leaves_open_with_a_pull_request(self):
+        self.handle(grafana(galert("aaaa000000000004")))
+        self.stub.pulls = [{"number": 7, "body": "Fixes it\n\nCloses #100"}, {"number": 8, "body": "Closes #1000"}]
+        self.assertEqual(self.handle(grafana(galert("aaaa000000000004", "resolved"))),
+                         [("resolved", "aaaa000000000004", 100)])
+        self.assertEqual(self.stub.issues[0]["state"], "open")
+        self.assertIn("#7", self.stub.comments[100][0])
+        self.assertNotIn("#8", self.stub.comments[100][0])
+
+    def test_resolved_leaves_open_without_the_agent_label(self):
+        self.handle(grafana(galert("aaaa000000000005")))
+        self.stub.issues[0]["labels"] = [{"name": "alert"}]
+        self.handle(grafana(galert("aaaa000000000005", "resolved")))
+        self.assertEqual(self.stub.issues[0]["state"], "open")
+        self.assertIn("a human is looking at it", self.stub.comments[100][0])
+
+    def test_close_on_resolve_off(self):
+        self.handle(grafana(galert("aaaa000000000006")))
+        self.handle(grafana(galert("aaaa000000000006", "resolved")), close=False)
+        self.assertEqual(self.stub.issues[0]["state"], "open")
+
+    def test_refiring_after_close_opens_a_new_issue_linking_the_old(self):
+        self.handle(grafana(galert("aaaa000000000007")))
+        self.handle(grafana(galert("aaaa000000000007", "resolved")))
+        self.assertEqual(self.handle(grafana(galert("aaaa000000000007"))), [("opened", "aaaa000000000007", 101)])
+        self.assertIn("raised before in #100", self.stub.issues[1]["body"])
+
+    def test_finds_issues_on_later_pages(self):
+        for i in range(5):
+            self.handle(grafana(galert(f"bbbb00000000000{i}")))
+        self.assertEqual(self.handle(grafana(galert("bbbb000000000004"))), [("commented", "bbbb000000000004", 104)])
+        self.assertEqual(len(self.stub.issues), 5)
+
+    def test_grouped_notification(self):
+        actions = self.handle(grafana(galert("cccc000000000001"), galert("cccc000000000002", pod="b")))
+        self.assertEqual([a[0] for a in actions], ["opened", "opened"])
+
+    def test_invalid_fingerprint_is_skipped(self):
+        self.assertEqual(self.handle(grafana(galert("bad fingerprint -->"))), [])
+
+    def test_flux_error_then_recovery(self):
+        self.assertEqual(self.handle(flux("error", "BuildFailed"))[0][0], "opened")
+        self.assertIn("Flux Kustomization flux-system/apps is failing: BuildFailed", self.stub.issues[0]["title"])
+        self.assertEqual(self.handle(flux("error", "BuildFailed"))[0][0], "commented")
+        self.assertEqual(self.handle(flux("info", "Progressing")), [])
+        self.assertEqual(self.handle(flux("info", "ReconciliationSucceeded"))[0][0], "closed")
+
+    def test_flux_info_without_issue(self):
+        self.assertEqual(self.handle(flux("info", "ReconciliationSucceeded"))[0][0], "ignored")
+
+    def test_unknown_event_fails(self):
+        with self.assertRaises(ValueError):
+            ai.parse({"action": "x", "client_payload": {"foo": 1}})
+
+
+class TargetTest(unittest.TestCase):
+    def test_default(self):
+        self.assertEqual(ai.target(grafana(galert("a1")), REPO, []), REPO)
+
+    def test_repo_label_allowed(self):
+        self.assertEqual(ai.target(grafana(galert("a1"), repo="pc-dae-voters/voters"), REPO,
+                                   ["pc-dae-voters/voters"]), "pc-dae-voters/voters")
+
+    def test_repo_not_allowed(self):
+        with self.assertRaises(ValueError):
+            ai.target(grafana(galert("a1"), repo="evil/repo"), REPO, ["pc-dae-voters/voters"])
+
+    def test_flux_metadata(self):
+        self.assertEqual(ai.target(flux("error", "x", repo="pc-dae-gitops/mac-k8s"), REPO, ["pc-dae-gitops/mac-k8s"]),
+                         "pc-dae-gitops/mac-k8s")
+
+    def test_ignored_flux_event_still_has_a_target(self):
+        self.assertEqual(ai.target(flux("info", "Progressing"), REPO, []), REPO)
+
+    def test_cli(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump(grafana(galert("a1"), repo="pc-dae-voters/voters"), f)
+        env = dict(os.environ, GITHUB_EVENT_PATH=f.name, DEFAULT_REPO=REPO, ALLOWED_REPOS="pc-dae-voters/voters")
+        out = subprocess.run([sys.executable, "-I", os.path.join(HERE, "alert_issues.py"), "target"],
+                             env=env, capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout, "repo=pc-dae-voters/voters\nowner=pc-dae-voters\nname=voters\n")
+        env["ALLOWED_REPOS"] = ""
+        out = subprocess.run([sys.executable, "-I", os.path.join(HERE, "alert_issues.py"), "target"],
+                             env=env, capture_output=True, text=True)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("::error::", out.stderr)
+        os.unlink(f.name)
+
+
+class RenderedPayloadTest(unittest.TestCase):
+    """The requests alerts/payload-test rendered with Grafana's library, as GitHub turns them into events."""
+
+    def test_rendered_payloads(self):
+        directory = os.environ.get("PAYLOAD_DIR")
+        if not directory:
+            self.skipTest("PAYLOAD_DIR isn't set")
+        files = sorted(glob.glob(os.path.join(directory, "*.json")))
+        self.assertTrue(files, f"no payloads in {directory}")
+        for path in files:
+            with open(path, encoding="utf-8") as f:
+                request = json.load(f)
+            event = {"action": request["event_type"], "client_payload": request["client_payload"]}
+            alerts = ai.parse(event)
+            self.assertTrue(alerts, path)
+            for a in alerts:
+                self.assertRegex(a.fingerprint, r"^[0-9a-f]{16}$")
+                self.assertIn(a.status, ("firing", "resolved"))
+                self.assertTrue(a.title.startswith("Alert "), a.title)
+            repo = request["client_payload"]["repo"] or REPO
+            self.assertEqual(ai.target(event, REPO, [repo]), repo)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
