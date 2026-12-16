@@ -116,14 +116,30 @@ These are for a human, the agent can't create secrets or tokens. For each config
    input, never on GitHub-hosted runners. That scale set already runs on the Kind cluster, which runs the agent's
    runners and isn't a cluster being watched. The job only calls the GitHub API, so it needs no `clusterReader`,
    `envFromSecrets` or BuildKit.
-3. **The token for Grafana and Flux.** A fine-grained personal access token, or one owned by a machine user, with
-   Contents read and write on the configuration repositories only, which `repository_dispatch` needs. App tokens
-   expire after an hour, so Grafana can't hold one. Put it in Vault, and from there in the `GITHUB_ALERTS_TOKEN`
-   environment variable of Grafana and the `token` key of the `github-alerts` secret in `flux-system`. **Contents
-   write also lets the token push branches and tags to those repositories**, not only send events: the default
-   branch's ruleset still stops it changing the default branch, and every change still needs a human's review, but
-   keep the token to the repositories alerts go to, and rotate it like any other credential. A separate repository
-   for the events would avoid this, at the cost of another repository and workflow.
+3. **The GitHub App for Grafana, Flux and Alertmanager.** A dedicated App, e.g. `pc-dae-claude-mon`, with only the
+   Repository permission **Contents: read and write**, which `repository_dispatch` needs, no webhook, installed only on
+   the configuration repositories alerts go to. Not the Claude agent's App: that one can also write issues and pull
+   requests, and a dispatch from a separate App only starts `alerts.yaml`, which raises the issue with the agent's App.
+   Its App ID and private key go in Vault, and the configuration repository's `deploy-apps.sh` writes them there from
+   environment variables in the human's bash profile, e.g. `GITHUB_CLAUDE_MON_APP_ID` and
+   `GITHUB_CLAUDE_MON_APP_PRIVATE_KEY`, like the other App credentials in its `apps.yaml`. From there:
+   - **Flux:** the `github-alerts` secret in `flux-system`, from Vault with an ExternalSecret, holds `githubAppID`,
+     `githubAppPrivateKey` and `githubAppInstallationOwner`, the account the App is installed on, e.g. `pc-dae-gitops`.
+     notification-controller, v1.9.4 here, looks the installation up from the owner and mints and renews the App's
+     installation tokens itself, so no installation ID is needed.
+   - **Grafana and Alertmanager** only take a static bearer token, so External Secrets Operator's `GithubAccessToken`
+     generator mints one from the App's key every 30 minutes, with `permissions: {contents: write}` and
+     `repositories` set to the configuration repositories, into a Secret that Grafana's alerting provisioning sidecar
+     reloads, and Alertmanager reads as a `credentials_file`. Installation tokens last an hour, so the token is always
+     valid. The generator, in External Secrets Operator v0.12.1 as in later versions, needs the App's **installation
+     ID**: it doesn't look it up from the owner. It isn't secret, it is the number at the end of the installation's
+     settings page URL, `https://github.com/organizations/<org>/settings/installations/<id>`, e.g. in a
+     `GITHUB_CLAUDE_MON_APP_INSTALL_ID_PC_DAE_GITOPS` variable, named like the ARC runners' App's.
+
+   **Contents write also lets the App's tokens push branches and tags to those repositories**, not only send events:
+   the default branch's ruleset still stops them changing the default branch, and every change still needs a human's
+   review. But the tokens last an hour, belong to no one's account, and show up in the audit log as the App. Keep the
+   App installed only on the repositories alerts go to, and rotate its private key like any other credential.
 4. **Grafana.** Turn on the grafana chart's GitHub contact points in the configuration repository's grafana app, once
    pc-dae/observability#12 adds them, with a contact point for the repository and the clusters routed to it, and add
    alert rules, see below.
