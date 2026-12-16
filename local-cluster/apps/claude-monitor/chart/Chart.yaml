@@ -2,5 +2,5 @@ apiVersion: v2
 name: claude-monitor
 description: The Claude monitor, which watches the cluster and raises issues for the Claude agent on its configuration repository
 type: application
-version: 0.1.0
-appVersion: "0.1.0"
+version: 0.2.0
+appVersion: "0.2.0"
