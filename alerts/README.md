@@ -9,6 +9,7 @@ the cluster they are about.
 
 ```text
 Grafana alert rules ──webhook, custom payload, contact point chosen by the cluster label──┐
+vmalert rules ─> Alertmanager ──webhook data, alertmanager-alert──────────────────────────┤
                                                                                             ├─> repository_dispatch on
 Flux notification-controller ──githubdispatch, to its own cluster's repository────────────┘   the configuration repository
                                                                                                     │
@@ -22,6 +23,8 @@ Flux notification-controller ──githubdispatch, to its own cluster's reposito
 
 - **Grafana** does the detection, and the timing: a rule's pending period and the notification policy's `group_wait`
   delay raising an alert, `repeat_interval` repeats it while it fires, a rule's keep firing for delays its resolution.
+- **Alertmanager**, with vmalert, which pc-dae/observability#11 adds to the `victoria-metrics` app, can send the
+  alerts of rules evaluated outside Grafana, e.g. the kubernetes-mixin rules, the same way.
 - **Flux** reports failed reconciliations directly, with no metrics needed.
 - **The workflow** turns each alert into an issue on the repository the event was sent to: it opens one for a new
   alert, comments while the alert is still firing, and closes the issue when it resolves.
@@ -54,6 +57,14 @@ grafana-alert` and a `client_payload` with `source`, `group`, `receiver`, `statu
 Grafana's alerting library rendered from the template: firing, a grouped resolve and an alert without a `cluster`
 label. `alert_issues.py` is tested on them, and the grafana chart's payload test renders the same cases.
 
+## Alertmanager
+
+Alertmanager's receiver, from pc-dae/observability#11, sends `event_type: alertmanager-alert` and a `client_payload`
+with the same fields as Grafana's: `source: alertmanager`, `group`, the notification's group key, `receiver`, `status`
+and `alerts`, each with Alertmanager's webhook fields, `status`, `fingerprint`, `labels`, `annotations`, `startsAt`,
+`endsAt` and `generatorURL`. The issue's Source says Alertmanager and the receiver, and the alert's `runbook_url`
+annotation, which the kubernetes-mixin rules set, is linked as its runbook, for Grafana's alerts too.
+
 ## Files
 
 | File | Purpose |
@@ -65,7 +76,7 @@ label. `alert_issues.py` is tested on them, and the grafana chart's payload test
 
 ## What happens to an alert
 
-Each issue's body holds the alert's fingerprint, Grafana's, or for Flux a hash of the object's kind, namespace and
+Each issue's body holds the alert's fingerprint, Grafana's or Alertmanager's, or for Flux a hash of the object's kind, namespace and
 name, in an HTML comment. The workflow finds an alert's issue among the open issues labelled `alert`, rather than with
 the search API, which lags.
 
@@ -87,10 +98,10 @@ The issue asks the agent to investigate and fix the cause, or raise an issue on 
 allows it to judge: to say the alert is transient, already being fixed or not worth a change, or to remove the `claude`
 label when a human should look at it.
 
-**Duplicates.** The workflow's concurrency group is the Grafana notification group, or the Flux object, so two
+**Duplicates.** The workflow's concurrency group is the Grafana or Alertmanager notification group, or the Flux object, so two
 notifications for the same alert are handled one after the other and the second finds the first's issue. GitHub keeps
 at most one pending run per group: a newer notification replaces a pending one, which is safe because Grafana's
-notification for a group carries the latest state of all its alerts.
+and Alertmanager's notification for a group carries the latest state of all its alerts.
 
 ## Set up
 
@@ -151,7 +162,9 @@ Grafana, rather than running a stack of its own.
 bin/ci-alert-issues.sh
 ```
 
-tests `alert_issues.py` against a stub GitHub API and on the Grafana payloads in its `testdata`. It also checks the
+tests `alert_issues.py` against a stub GitHub API, with Grafana, Alertmanager and Flux events, and on the Grafana
+payloads in its `testdata`. It also checks the
 Flux manifests with `kubeconform`, after substituting the `cluster-config` variables, and checks that the `Provider`'s
-address comes from `cluster-config`. It lints the configuration repositories' alerts workflow with `actionlint`. CI
+address comes from `cluster-config`. It lints the configuration repositories' alerts workflow with `actionlint`, and checks it accepts Grafana's,
+Alertmanager's and Flux's events. CI
 runs it when any of these files change.

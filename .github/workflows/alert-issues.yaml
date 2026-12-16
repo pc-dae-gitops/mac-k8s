@@ -1,5 +1,5 @@
 # Reusable workflow turning alerts into issues for the Claude agent, see alerts/README.md. Grafana's webhook contact
-# points and Flux's githubdispatch provider send repository_dispatch events straight to a cluster's configuration
+# points, Alertmanager's receiver and Flux's githubdispatch provider send repository_dispatch events straight to a cluster's configuration
 # repository, e.g. pc-dae-gitops/aws-eks-voters, whose workflow, alerts/config-repo-workflow.yaml, calls this one:
 #
 #   name: Alerts
@@ -8,7 +8,7 @@
 #   permissions: {}
 #   jobs:
 #     alert-issues:
-#       if: github.event.action == 'grafana-alert' || contains(github.event.action, '/')
+#       if: github.event.action == 'grafana-alert' || github.event.action == 'alertmanager-alert' || contains(github.event.action, '/')
 #       uses: pc-dae-gitops/mac-k8s/.github/workflows/alert-issues.yaml@main
 #       secrets:
 #         CLAUDE_AGENT_APP_ID: ${{ secrets.CLAUDE_AGENT_APP_ID }}

@@ -1,6 +1,6 @@
 name: Alert issues
 description: >-
-  Turns the alerts in a repository_dispatch event, from Grafana or Flux, into issues for the Claude agent: opens an
+  Turns the alerts in a repository_dispatch event, from Grafana, Alertmanager or Flux, into issues for the Claude agent: opens an
   issue for a new alert, comments while it is still firing and closes the issue when it resolves. The issues are opened
   by the Claude agent's GitHub App, so they start the agent, on the repository the events were sent to, the cluster's
   configuration repository. Used by the reusable workflow .github/workflows/alert-issues.yaml, see alerts/README.md in

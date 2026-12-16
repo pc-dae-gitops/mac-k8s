@@ -121,6 +121,24 @@ def galert(fp, status="firing", **labels):
             "generatorURL": "https://grafana.example.com/alerting/x/view", "silenceURL": "javascript:alert(1)"}
 
 
+def alertmanager(*alerts, status="firing"):
+    """Alertmanager's webhook data, as its receiver sends it, see pc-dae/observability#11."""
+    return {"action": "alertmanager-alert", "client_payload": {
+        "source": "alertmanager", "group": '{}:{alertname="KubePodCrashLooping"}', "receiver": "github-dispatch",
+        "status": status, "alerts": list(alerts)}}
+
+
+def amalert(fp, status="firing", runbook="https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubepodcrashlooping"):
+    return {"status": status, "fingerprint": fp,
+            "labels": {"alertname": "KubePodCrashLooping", "cluster": "voters", "namespace": "voters",
+                       "pod": "voters-api-0", "severity": "warning"},
+            "annotations": {"summary": "Pod is crash looping.", "description": "Pod voters/voters-api-0 is restarting",
+                            "runbook_url": runbook},
+            "startsAt": "2026-12-16T12:00:00Z",
+            "endsAt": "2026-12-16T12:05:00Z" if status == "resolved" else "0001-01-01T00:00:00Z",
+            "generatorURL": "http://vmalert.example.com/vmalert/alert?group_id=1&alert_id=2"}
+
+
 def flux(severity, reason, name="apps", cluster=None):
     meta = {"revision": "main@sha1:abc"}
     if cluster:
@@ -220,6 +238,37 @@ class AlertIssuesTest(unittest.TestCase):
 
     def test_invalid_fingerprint_is_skipped(self):
         self.assertEqual(self.handle(grafana(galert("bad fingerprint -->"))), [])
+
+    def test_alertmanager_firing_then_resolved(self):
+        self.assertEqual(self.handle(alertmanager(amalert("1a2b3c4d5e6f7a8b"))), [("opened", "1a2b3c4d5e6f7a8b", 100)])
+        issue = self.stub.issues[0]
+        self.assertEqual(len(self.stub.issues), 1)
+        self.assertEqual({l["name"] for l in issue["labels"]}, {"alert", "claude"})
+        self.assertIn("**Source:** Alertmanager, receiver `github-dispatch`", issue["body"])
+        self.assertNotIn("Grafana", issue["body"])
+        self.assertIn("[Runbook](https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubepodcrashlooping)",
+                      issue["body"])
+        self.assertNotIn("**Annotations**", issue["body"])  # the runbook is linked, not listed again
+        self.assertIn("Alert KubePodCrashLooping (cluster=voters namespace=voters pod=voters-api-0)", issue["title"])
+        self.assertEqual(self.handle(alertmanager(amalert("1a2b3c4d5e6f7a8b"))),
+                         [("commented", "1a2b3c4d5e6f7a8b", 100)])
+        self.assertEqual(self.handle(alertmanager(amalert("1a2b3c4d5e6f7a8b", "resolved"), status="resolved")),
+                         [("closed", "1a2b3c4d5e6f7a8b", 100)])
+        self.assertEqual(self.stub.issues[0]["state"], "closed")
+        self.assertIn("**Source:** Alertmanager", self.stub.comments[100][-1])
+
+    def test_runbook_that_isnt_a_url_is_listed_not_linked(self):
+        self.handle(alertmanager(amalert("1a2b3c4d5e6f7a8c", runbook="javascript:alert(1)")))
+        body = self.stub.issues[0]["body"]
+        self.assertNotIn("[Runbook]", body)
+        self.assertIn("| `runbook_url` |", body)
+
+    def test_grafana_runbook_is_linked(self):
+        a = galert("aaaa000000000008")
+        a["annotations"]["runbook_url"] = "https://example.com/runbook"
+        self.handle(grafana(a))
+        self.assertIn("**Source:** Grafana, receiver", self.stub.issues[0]["body"])
+        self.assertIn("[Runbook](https://example.com/runbook)", self.stub.issues[0]["body"])
 
     def test_flux_error_then_recovery(self):
         self.assertEqual(self.handle(flux("error", "BuildFailed"))[0][0], "opened")

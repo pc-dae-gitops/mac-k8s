@@ -14,9 +14,10 @@ permissions: {}
 
 jobs:
   alert-issues:
-    # grafana-alert from Grafana's contact points, <Kind>/<name>.<namespace> from Flux's githubdispatch provider. The
+    # grafana-alert from Grafana's contact points, alertmanager-alert from Alertmanager's receiver,
+    # <Kind>/<name>.<namespace> from Flux's githubdispatch provider. The
     # types filter only matches whole names, so other dispatch events, e.g. a deployment's, are skipped here
-    if: github.event.action == 'grafana-alert' || contains(github.event.action, '/')
+    if: github.event.action == 'grafana-alert' || github.event.action == 'alertmanager-alert' || contains(github.event.action, '/')
     uses: pc-dae-gitops/mac-k8s/.github/workflows/alert-issues.yaml@main
     secrets:
       CLAUDE_AGENT_APP_ID: ${{ secrets.CLAUDE_AGENT_APP_ID }}

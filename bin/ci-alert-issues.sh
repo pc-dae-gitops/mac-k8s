@@ -5,11 +5,12 @@
 #   testdata, which Grafana's alerting library rendered from the contact point in pc-dae/observability's grafana chart
 # - validates the Flux Provider and Alert, alerts/flux, with kubeconform against the Flux CRD schemas, after
 #   substituting the cluster-config variables, and checks the Provider's address comes from cluster-config
-# - lints the configuration repositories' alerts workflow, alerts/config-repo-workflow.yaml, with actionlint
+# - lints the configuration repositories' alerts workflow, alerts/config-repo-workflow.yaml, with actionlint, and checks
+#   it accepts Grafana's, Alertmanager's and Flux's events, and matches the example in alert-issues.yaml
 # - checks the alert workflows run on self-hosted runners, not GitHub-hosted ones
 # Needs Python 3, installs kubeconform and actionlint with bin/ci-tools.sh.
 # Usage: bin/ci-alert-issues.sh
-# Version: 1.3
+# Version: 1.4
 
 set -euo pipefail
 
@@ -54,6 +55,14 @@ echo "--- actionlint the configuration repositories' alerts workflow"
 mkdir -p "${work}/repo/.github/workflows"
 cp "${ROOT_DIR}/alerts/config-repo-workflow.yaml" "${work}/repo/.github/workflows/alerts.yaml"
 (cd "${work}/repo" && git init -q && actionlint) || fail "actionlint alerts/config-repo-workflow.yaml"
+condition="$(yq '.jobs.alert-issues.if' "${ROOT_DIR}/alerts/config-repo-workflow.yaml")"
+for accepted in "github.event.action == 'grafana-alert'" "github.event.action == 'alertmanager-alert'" \
+    "contains(github.event.action, '/')"; do
+    [[ "${condition}" == *"${accepted}"* ]] ||
+        fail "alerts/config-repo-workflow.yaml doesn't accept the events matching ${accepted}"
+done
+grep -qF "#       if: ${condition}" "${ROOT_DIR}/.github/workflows/alert-issues.yaml" ||
+    fail ".github/workflows/alert-issues.yaml's example caller doesn't match alerts/config-repo-workflow.yaml's if"
 
 echo "--- Check the alert workflows run on self-hosted runners"
 # Every workflow runs on the self-hosted runner scale sets, never on GitHub-hosted runners

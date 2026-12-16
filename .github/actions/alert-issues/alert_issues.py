@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Turns alerts, sent to a repository as repository_dispatch events, into GitHub issues for the Claude agent.
 
-Grafana's webhook contact points, whose custom payload pc-dae/observability's grafana chart provisions, and Flux's
-notification-controller, with a githubdispatch Provider, send the events. For each alert in an event:
+Grafana's webhook contact points, whose custom payload pc-dae/observability's grafana chart provisions, Alertmanager,
+whose receiver sends its webhook data as an alertmanager-alert event, and Flux's notification-controller, with a
+githubdispatch Provider, send the events. For each alert in an event:
 
 - firing, no open issue for it: opens an issue, labelled with the alert label and the agent's label. The issue is opened
   by the Claude agent's GitHub App, so it starts the agent.
@@ -42,13 +43,15 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.0"
+VERSION = "2.1"
 
 MARKER = "<!-- alert-fingerprint: {} -->"
 MARKER_RE = re.compile(r"<!-- alert-fingerprint: ([A-Za-z0-9_.:-]{1,128}) -->")
 FINGERPRINT_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 # Flux reasons that mean an object it reported an error for has recovered
 FLUX_RECOVERED = re.compile(r"(Succeeded|Ready)$")
+# The sources that send alerts in the webhook format, Alertmanager's, with an alerts list, and their names in issues
+WEBHOOK_SOURCES = {"grafana": "Grafana", "alertmanager": "Alertmanager"}
 MAX_TITLE = 200
 MAX_BODY = 60000
 
@@ -91,14 +94,17 @@ def table(values):
     return "\n".join(["| Name | Value |", "| --- | --- |"] + rows)
 
 
-def grafana_alerts(payload):
+def webhook_alerts(payload):
+    """The alerts in a Grafana or Alertmanager payload, both of which have Alertmanager's webhook fields."""
+    source = str(payload.get("source") or "grafana").lower()
+    source_name = WEBHOOK_SOURCES.get(source) or text(source, 50)
     alerts = []
     for a in payload.get("alerts") or []:
         if not isinstance(a, dict):
             continue
         fingerprint = str(a.get("fingerprint") or "")
         if not FINGERPRINT_RE.match(fingerprint):
-            print(f"::warning::Skipping a Grafana alert without a valid fingerprint: {fingerprint!r}")
+            print(f"::warning::Skipping a {source_name} alert without a valid fingerprint: {fingerprint!r}")
             continue
         labels = a.get("labels") or {}
         annotations = a.get("annotations") or {}
@@ -118,8 +124,11 @@ def grafana_alerts(payload):
                 ("Silence", "silenceURL"),
             )
         ]
+        # The kubernetes-mixin rules set runbook_url, it is linked when it is an http(s) URL and listed otherwise
+        runbook = link("Runbook", annotations.get("runbook_url"))
+        links.append(runbook)
         details = [
-            f"**Source:** Grafana, receiver `{text(payload.get('receiver'), 100)}`",
+            f"**Source:** {source_name}, receiver `{text(payload.get('receiver'), 100)}`",
             f"**Status:** {status}, since {text(a.get('startsAt'), 40)}"
             + (f", ended {text(a.get('endsAt'), 40)}" if status == "resolved" else ""),
         ]
@@ -130,10 +139,10 @@ def grafana_alerts(payload):
         if any(links):
             details += ["", " · ".join(l for l in links if l)]
         details += ["", "**Labels**", "", table(labels)]
-        other = {k: v for k, v in annotations.items() if k not in ("summary", "description")}
+        other = {k: v for k, v in annotations.items() if k not in ("summary", "description") and not (k == "runbook_url" and runbook)}
         if other:
             details += ["", "**Annotations**", "", table(other)]
-        alerts.append(Alert("grafana", fingerprint, status, title, "\n".join(details)))
+        alerts.append(Alert(source, fingerprint, status, title, "\n".join(details)))
     return alerts
 
 
@@ -180,11 +189,11 @@ def parse(event):
     payload = event.get("client_payload") or {}
     if not isinstance(payload, dict):
         raise ValueError("the event's client_payload isn't an object")
-    if payload.get("source") == "grafana" or "alerts" in payload:
-        return grafana_alerts(payload)
+    if payload.get("source") in WEBHOOK_SOURCES or "alerts" in payload:
+        return webhook_alerts(payload)
     if "involvedObject" in payload:
         return flux_alerts(payload, event_type)
-    raise ValueError(f"an event, {event_type!r}, that isn't from Grafana or Flux")
+    raise ValueError(f"an event, {event_type!r}, that isn't from Grafana, Alertmanager or Flux")
 
 
 class GitHub:
