@@ -19,7 +19,7 @@ region: ""
 # pushes each version to Docker Hub when it merges.
 runnerImage: ""
 runnerImageRepository: paulcarltondae/arc-runner
-runnerImageTag: 0.6.0
+runnerImageTag: 0.6.1
 # Corporate/zscaler CA trust, injected at runtime from a cluster ConfigMap (not baked into the image).
 # On OpenShift use the inject-trusted-cabundle ConfigMap (e.g. corp-ca) which is a COMPLETE bundle.
 # On Kind use custom-ca (corporate-only) with completeBundle: false.

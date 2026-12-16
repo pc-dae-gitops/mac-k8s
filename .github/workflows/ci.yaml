@@ -58,6 +58,11 @@ jobs:
         with:
           fetch-depth: 0
       - run: bin/ci-arc-runner-image.sh
+      - name: Test images/arc-runner/apt-get-update.sh, which retries apt-get update
+        run: |
+          bin/ci-tools.sh shellcheck
+          PATH="${HOME}/.local/bin:${PATH}" shellcheck -s sh images/arc-runner/apt-get-update.sh
+          bin/ci-arc-runner-apt-test.sh
       - name: The version, images/arc-runner/VERSION, is raised when the image changes
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}

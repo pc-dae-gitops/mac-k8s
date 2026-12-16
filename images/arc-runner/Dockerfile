@@ -36,7 +36,9 @@ ARG MCP_GRAFANA_VERSION=2.7.0
 ARG MCP_GRAFANA_SHA256_AMD64=7effe16905cfae78590bea387109fe26cfc0a1d03e79ad2dd260f8b1f0ab9025
 ARG MCP_GRAFANA_SHA256_ARM64=2a5032d79419fd6fd5d84a3ebd3c83400ebc6da6dd5d0ba95ca060b0f22b67b4
 
-RUN apt-get update -y \
+# apt-get-update.sh retries apt-get update, e.g. while Ubuntu's mirrors sync, it's bind mounted so it isn't in the image
+RUN --mount=type=bind,source=apt-get-update.sh,target=/tmp/apt-get-update.sh \
+    sh /tmp/apt-get-update.sh \
     && apt-get install -y --no-install-recommends ca-certificates curl unzip tar gzip xz-utils \
     && rm -rf /var/lib/apt/lists/*
 
@@ -128,7 +130,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT=1 \
     ImageOS=ubuntu22
 
-RUN apt-get update -y \
+RUN --mount=type=bind,source=apt-get-update.sh,target=/tmp/apt-get-update.sh \
+    sh /tmp/apt-get-update.sh \
     && apt-get install -y --no-install-recommends \
       bash \
       build-essential \
