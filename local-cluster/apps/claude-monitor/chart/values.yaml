@@ -8,7 +8,7 @@
 imageOverride: ""
 image:
   repository: paulcarltondae/claude-monitor
-  tag: "0.1.0"
+  tag: "0.2.0"
   pullPolicy: IfNotPresent
 # The image pull secret, global.corp.imagePullSecretName when empty
 imagePullSecretName: ""

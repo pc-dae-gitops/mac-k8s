@@ -57,17 +57,17 @@ ALERTS_TOKEN=e2e-token "${MONITOR}" -config "${work}/config.yaml" 2> "${work}/mo
 pids+=("$!")
 monitor="http://127.0.0.1:${port}"
 for _ in $(seq 50); do
-    curl -fsS -o /dev/null "${monitor}/healthz" 2>/dev/null && break
+    curl --noproxy '*' -fsS -o /dev/null "${monitor}/healthz" 2>/dev/null && break
     sleep 0.1
 done
 
 # post <body> [<token>], prints the HTTP status
 function post() {
-    curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer ${2:-e2e-token}" \
+    curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer ${2:-e2e-token}" \
         -H 'Content-Type: application/json' --data "$1" "${monitor}/alerts"
 }
 function state() {
-    curl -fsS "${github}/_state" | jq -r "$1"
+    curl --noproxy '*' -fsS "${github}/_state" | jq -r "$1"
 }
 # group <status> <alertname> <severity>, an Alertmanager notification for a group of one alert
 function group() {
@@ -83,7 +83,7 @@ function group() {
 [[ "$(state '.issues | length')" == "1" ]] || fail "expected one issue, got $(state '.issues | length')"
 [[ "$(state '.issues["1"].title')" == "[e2e] HighErrorRate is firing" ]] || fail "unexpected title $(state '.issues["1"].title')"
 [[ "$(state '.issues["1"].labels | map(.name) | join(",")')" == "claude-monitor,claude,needs-human" ]] ||
-    fail "a critical alert should be for the agent and a human, labels $(state '.issues["1"].labels | map(.name) | join(","))"
+    fail "a critical alert should be for the agent and a human, labels $(state '.issues["1"].labels | map(.name) | join(",")')"
 state '.issues["1"].body' | grep -q '<!-- claude-monitor cluster=e2e source=alerts key=alerts/' || fail "the issue has no marker"
 state '.issues["1"].body' | grep -q 'https://example.com/runbook' || fail "the issue has no runbook link"
 
@@ -100,7 +100,7 @@ state '.issues["1"].body' | grep -q 'https://example.com/runbook' || fail "the i
 [[ "$(state '.comments["1"][1]')" == "**Resolved**"* ]] || fail "the resolve didn't comment on the issue"
 
 [[ "$(post "$(group firing HighErrorRate critical)" wrong)" == "401" ]] || fail "a wrong token wasn't refused"
-[[ "$(curl -fsS "${monitor}/status" | jq '.bridge.decisions | length')" -ge 4 ]] || fail "the status page doesn't show the decisions"
+[[ "$(curl --noproxy '*' -fsS "${monitor}/status" | jq '.bridge.decisions | length')" -ge 4 ]] || fail "the status page doesn't show the decisions"
 
 if [[ "${failures}" -gt 0 ]]; then
     echo "--- the monitor's log" >&2
