@@ -68,9 +68,10 @@ your push starts. This applies to every change, code, scripts, charts, workflows
   finish, e.g. `gh pr checks <number> --watch --interval 30`, or `gh run list --commit <sha>` and
   `gh run watch <run id>` for a branch without a pull request. When one fails, read it with
   `gh run view <run id> --log-failed`, fix the cause, push and wait again. When the failure is transient, e.g. a lost
-  runner or a network or registry timeout, start the checks again with an empty commit,
-  `git commit --allow-empty -m "Rerun the checks"`, at most twice, your token can't rerun jobs. Don't finish while a
-  check is running, or failing for a cause you can fix.
+  runner or a network or registry timeout, rerun the run's failed jobs with `gh run rerun <run id> --failed`, at most
+  twice per run, and wait for them again. Don't push empty commits to start the checks again. If the rerun is refused,
+  e.g. HTTP 403 because the App hasn't been given Actions write, say so on the pull request and ask a human to rerun
+  it. Don't finish while a check is running, or failing for a cause you can fix.
 - When a check still fails and you can't fix it, say so on the pull request and on the issue it is for: which check,
   the run's link, the cause as far as you found it, and what a human needs to do, e.g. rerun it or fix the runner.
 - Say in the pull request what you ran in the runner, what CI checks you added or changed, and the CI result. If

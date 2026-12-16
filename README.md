@@ -255,7 +255,7 @@ How it works:
   outside the pod: the ServiceAccount's read-only RBAC, the App token's permissions and the ruleset's human approval.
 - The agent verifies a change in the runner, adds the CI checks that prove it, pushes, which starts CD and so CI, and
   fixes what CI finds, see Verifying changes in `.github/actions/claude-agent/agent-policy.md`.
-- The agent's GitHub App token for its own repository has contents, pull request and issue write. For the other
+- The agent's GitHub App token for its own repository has contents, pull request, issue and actions write. For the other
   repositories, `cross-repo-targets`, it gets a token that reads their contents and pull requests and raises issues,
   with `read-repo` and `repo-gh` to use it, it can't push to them. When another repository needs a change, the agent
   raises an issue there with `raise-issue`, and that repository's agent makes it. It can also raise issues on its own
@@ -303,8 +303,9 @@ To add it to a repository, add `.github/workflows/claude-review.yaml`, as in thi
 There is no separate monitor of workflow runs, whoever starts a run looks after it:
 
 - **The agent's pushes.** The agent waits for the checks its pushes start, reads the failed jobs' logs, fixes the
-  cause and pushes again. For a transient failure it starts the checks again with an empty commit, its App token can't
-  rerun jobs. When it can't fix a failure it says so on the pull request and the issue it is for, see Verifying changes
+  cause and pushes again. For a transient failure it reruns the failed jobs with `gh run rerun --failed`, at most twice
+  per run, rather than pushing an empty commit, which needs the App's Actions read and write permission, see Set up.
+  When it can't fix a failure it says so on the pull request and the issue it is for, see Verifying changes
   in `.github/actions/claude-agent/agent-policy.md`.
 - **The merge job's merges.** After merging an approved pull request, the merge job in `claude-agent.yaml` runs
   `watch-merge-runs`, which waits up to `merge-watch-minutes`, 60 by default, for the merge commit's `push` and
@@ -330,8 +331,9 @@ repository's workflow runs on it whichever cluster runs it. Only one cluster may
 ### Set up
 
 1. Create a GitHub App for the agent, e.g. `pc-dae-claude-agent`, the reusable workflow's default `app-slug`. Give it
-   these repository permissions: Contents, Issues, Pull requests and Workflows read and write; Actions, Checks and
-   Metadata read. Workflows lets the agent change `.github/workflows` in its pull requests, which a human reviews like
+   these repository permissions: Actions, Contents, Issues, Pull requests and Workflows read and write; Checks and
+   Metadata read. Actions write lets the agent rerun its pull requests' failed jobs with `gh run rerun`, it also lets
+   the App cancel and delete runs, delete logs and caches and dispatch workflows. Workflows lets the agent change `.github/workflows` in its pull requests, which a human reviews like
    any other change, but a workflow on the agent's branch can run before that review, with the repository's secrets.
    Don't give it Administration. It needs no webhook. Install it on the `pc-dae`, `pc-dae-voters` and
    `pc-dae-gitops` organisations, for the repositories in `cross-repo-targets`. Generate a private key.

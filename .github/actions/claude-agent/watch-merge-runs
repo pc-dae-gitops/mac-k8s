@@ -98,8 +98,9 @@ ${list}
 
 Read the failed jobs' logs with \`gh run view <run id> --log-failed\`, and the change with \`gh pr diff ${pr}\`. If the
 failure is in the change, or something it needs, fix it with a pull request, adding the CI check that would have caught
-it on the pull request. If it is transient, e.g. a lost runner or a network or registry timeout, say so in a comment
-and ask a human to rerun the failed jobs. For a fix needed in the cluster or another repository, follow your policy.
+it on the pull request. If it is transient, e.g. a lost runner or a network or registry timeout, rerun the failed
+jobs with \`gh run rerun <run id> --failed\`, at most twice, watch them, and say what happened in a comment. For a fix
+needed in the cluster or another repository, follow your policy.
 
 <!-- claude-merge-watch: ${sha} -->
 EOF
