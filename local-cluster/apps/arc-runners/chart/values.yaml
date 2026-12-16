@@ -19,7 +19,7 @@ region: ""
 # pushes each version to Docker Hub when it merges.
 runnerImage: ""
 runnerImageRepository: paulcarltondae/arc-runner
-runnerImageTag: 0.5.0
+runnerImageTag: 0.5.1
 # Corporate/zscaler CA trust, injected at runtime from a cluster ConfigMap (not baked into the image).
 # On OpenShift use the inject-trusted-cabundle ConfigMap (e.g. corp-ca) which is a COMPLETE bundle.
 # On Kind use custom-ca (corporate-only) with completeBundle: false.
@@ -142,8 +142,9 @@ runner:
     port: 1234
     # The rootless image's user, which its /etc/subuid and /etc/subgid map
     uid: 1000
-    # BuildKit's state and cache, an emptyDir, so it's discarded with the pod
-    cacheSize: 20Gi
+    # BuildKit's state and cache, an emptyDir, so it's discarded with the pod. The arc-runner image's two-platform build
+    # took more than 20Gi, which got the runner pod evicted
+    cacheSize: 60Gi
     resources:
       requests:
         cpu: 500m
