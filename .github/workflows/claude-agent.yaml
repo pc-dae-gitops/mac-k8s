@@ -20,11 +20,12 @@
 #         CLAUDE_AGENT_APP_ID: ${{ secrets.CLAUDE_AGENT_APP_ID }}
 #         CLAUDE_AGENT_APP_PRIVATE_KEY: ${{ secrets.CLAUDE_AGENT_APP_PRIVATE_KEY }}
 #
-# The agent answers questions with comments and makes changes with pull requests from claude/ branches. It never
-# merges, the merge job merges the agent's pull requests once a human with write access has approved them, the default
-# branch's ruleset requires the approval. Only people who can write to the repository, the agents of the other
-# repositories, the Claude reviewer and the Claude monitor can start it, the authorise job checks, it can read the
-# cluster its runner is in.
+# The agent answers questions with comments and makes changes with pull requests from claude/ branches, and watches the
+# checks its pushes start. It never merges, the merge job merges the agent's pull requests once a human with write
+# access has approved them, the default branch's ruleset requires the approval, then watches the workflow runs the merge
+# starts and raises an issue for the agent when one fails. Only people who can write to the repository, the agents of
+# the other repositories and the Claude reviewer can start it, the authorise job checks, it can read the cluster its
+# runner is in.
 name: Claude agent
 
 on:
@@ -63,6 +64,10 @@ on:
         description: Merge the agent's pull requests once a human with write access approves them
         type: boolean
         default: true
+      merge-watch-minutes:
+        description: How long the merge job watches the runs a merge starts, at most 80, the job's timeout is 90
+        type: number
+        default: 60
       # Claude Opus, for multi-file changes, workflows and cluster diagnosis. A caller can pass another, or "" for
       # Claude Code's default for the OAuth token's account
       model:
@@ -105,12 +110,6 @@ jobs:
           (github.event.action == 'labeled' && github.event.label.name == inputs.label-trigger)
         )
       ) || (
-        github.event_name == 'issue_comment' &&
-        github.event.comment.user.login == format('{0}[bot]', inputs.app-slug) &&
-        contains(github.event.comment.body, '<!-- claude-monitor -->') &&
-        (contains(github.event.issue.labels.*.name, inputs.label-trigger) ||
-          (github.event.issue.pull_request && github.event.issue.user.login == format('{0}[bot]', inputs.app-slug)))
-      ) || (
         (github.event_name == 'issue_comment' || github.event_name == 'pull_request_review_comment') &&
         github.event.comment.user.login != format('{0}[bot]', inputs.app-slug) &&
         (
@@ -142,14 +141,12 @@ jobs:
           EVENT: ${{ github.event_name }}
           ACTION: ${{ github.event.action }}
           REVIEW_BODY: ${{ github.event.review.body }}
-          COMMENT_BODY: ${{ github.event.comment.body }}
         run: |
-          # Issues the other repositories' agents and the Claude monitor raise, the reviews claude-reviewer.yaml posts
-          # and the monitor's hand-off comments, marked in their body, the bot has no repository permission to check
+          # Issues the agents raise, e.g. the other repositories' agents and the merge job, and the reviews
+          # claude-reviewer.yaml posts, marked in their body, the bot has no repository permission to check
           if [[ "${ACTOR}" == "${AGENT_BOT}" ]]; then
             if [[ "${EVENT}" == "issues" && "${ACTION}" == "opened" ]] ||
-               [[ "${EVENT}" == "pull_request_review" && "${REVIEW_BODY}" == *"<!-- claude-reviewer -->"* ]] ||
-               [[ "${EVENT}" == "issue_comment" && "${COMMENT_BODY}" == *"<!-- claude-monitor -->"* ]]; then
+               [[ "${EVENT}" == "pull_request_review" && "${REVIEW_BODY}" == *"<!-- claude-reviewer -->"* ]]; then
               allowed=true
             else
               allowed=false
@@ -196,7 +193,8 @@ jobs:
           extra-allowed-tools: ${{ inputs.extra-allowed-tools }}
 
   # Not Claude, merges the agent's pull request once a human with write access approves it, the ruleset's required
-  # approval and checks still apply
+  # approval and checks still apply. Then watches the workflow runs the merge starts on the default branch, e.g. CD, and
+  # when one fails raises an issue for the agent to fix it, see watch-merge-runs
   merge:
     needs: authorise
     if: >-
@@ -209,7 +207,8 @@ jobs:
       startsWith(github.event.pull_request.head.ref, inputs.branch-prefix) &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ${{ inputs.runner != '' && inputs.runner || format('claude-{0}-{1}', github.repository_owner, github.event.repository.name) }}
-    timeout-minutes: 10
+    # Watching the merge's runs takes up to merge-watch-minutes
+    timeout-minutes: 90
     concurrency:
       group: claude-agent-merge-${{ github.repository }}-${{ github.event.pull_request.number }}
       cancel-in-progress: true
@@ -246,3 +245,24 @@ jobs:
           Approve it again once that's fixed, or merge it yourself."
             exit 1
           fi
+
+      - name: Get the agent's scripts
+        uses: actions/checkout@v4
+        with:
+          repository: pc-dae-gitops/mac-k8s
+          ref: main
+          sparse-checkout: .github/actions/claude-agent
+          path: .claude-agent-scripts
+          persist-credentials: false
+
+      # The App's token can read actions and write issues and pull request comments. An issue the App opens starts the
+      # agent, raise-issue adds the agent's label after
+      - name: Watch the merge's workflow runs
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR: ${{ github.event.pull_request.number }}
+          WATCH_MINUTES: ${{ inputs.merge-watch-minutes }}
+          CLAUDE_AGENT_LABEL: ${{ inputs.label-trigger }}
+        run: |
+          scripts=.claude-agent-scripts/.github/actions/claude-agent
+          RAISE_ISSUE="${scripts}/raise-issue" "${scripts}/watch-merge-runs" "${PR}"

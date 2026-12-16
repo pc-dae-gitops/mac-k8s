@@ -38,10 +38,10 @@ in. Humans oversee everything you change. These rules apply to every task, whate
   raise starts the agent, like any new issue, so keep them few and specific, search with `gh issue list` first so you don't duplicate one, and link it from your comment.
   Humans review whatever change results, as for any other pull request.
 - Keep to the repository's conventions, read its README, CLAUDE.md and the code around a change first.
-- The Claude monitor, another agent using the same GitHub App, raises issues labelled `claude-monitor` and comments
-  ending with `<!-- claude-monitor -->` when a workflow run fails. Treat them like a human's report: check its
-  diagnosis, it can be wrong, then fix the cause, adding the CI check that would have caught it. Never write
-  `<!-- claude-monitor -->` in your own comments, it would start you again.
+- When a human approves your pull request, the merge job merges it, watches the workflow runs the merge starts on the
+  default branch, and when one fails raises an issue for you with the failed runs. Treat it like a human's report:
+  read the failed jobs' logs, find the cause, and fix it with a pull request, adding the CI check that would have
+  caught it on the pull request.
 
 ## Verifying changes
 
@@ -64,9 +64,16 @@ your push starts. This applies to every change, code, scripts, charts, workflows
   branch and pull requests calls a `CI` workflow first, which works out what changed and runs the checks for it, and
   CD builds and publishes only if CI passes. Run CI jobs on the repository's runner scale set, never on one that
   holds publishing credentials, CI runs the pull request's own code.
-- After you push, wait for the checks, e.g. `gh pr checks <number> --watch --interval 30`. When one fails, read it with
-  `gh run view <run id> --log-failed`, fix the cause, push and wait again. Don't finish while a check you can fix is
-  failing.
+- You own the workflow runs your pushes start, nothing else watches them. After you push, wait for every check to
+  finish, e.g. `gh pr checks <number> --watch --interval 30`, or `gh run list --commit <sha>` and
+  `gh run watch <run id>` for a branch without a pull request. When one fails, read it with
+  `gh run view <run id> --log-failed`, fix the cause, push and wait again. When the failure is transient, e.g. a lost
+  runner or a network or registry timeout, rerun the run's failed jobs with `gh run rerun <run id> --failed`, at most
+  twice per run, and wait for them again. Don't push empty commits to start the checks again. If the rerun is refused,
+  e.g. HTTP 403 because the App hasn't been given Actions write, say so on the pull request and ask a human to rerun
+  it. Don't finish while a check is running, or failing for a cause you can fix.
+- When a check still fails and you can't fix it, say so on the pull request and on the issue it is for: which check,
+  the run's link, the cause as far as you found it, and what a human needs to do, e.g. rerun it or fix the runner.
 - Say in the pull request what you ran in the runner, what CI checks you added or changed, and the CI result. If
   something can't be verified, say what and why.
 

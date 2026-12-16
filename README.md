@@ -214,7 +214,7 @@ scale set. `bin/ci-changes.sh` works out what a change touches and CI runs the c
 | `images/arc-runner` | `bin/ci-arc-runner-image.sh`: `hadolint`, the pinned docker CLI and buildx downloads for amd64 and arm64, and a `docker login` without a daemon |
 | `bin/kind-cluster.sh`, `bin/envs.sh`, `bin/lib.sh`, `bin/test`, `resources/kind*` | `shellcheck`, and `bin/test/kind-cluster-test.sh` renders the kind configuration with stub `kind`, `docker` and `kubectl` |
 | `.github/workflows`, `.github/actions` | `actionlint`, with the runner labels in `.github/actionlint.yaml` |
-| `.github/actions` | `bin/ci-claude-actions.sh`: `shellcheck` on the actions' scripts, and tests of the Claude monitor's scripts with a stub `gh` |
+| `.github/actions` | `bin/ci-claude-actions.sh`: `shellcheck` on the actions' scripts, and tests of the Claude agent's `raise-issue` and `watch-merge-runs` with a stub `gh` |
 | `bin/ci-*.sh`, `ci.yaml` | all of the above, `shellcheck` and `bin/ci-changes-test.sh` |
 
 ## Claude agent
@@ -226,7 +226,7 @@ runner in the cluster, so it can diagnose the cluster's problems.
 | Part | What it does |
 | ---- | ------------ |
 | `.github/workflows/claude.yaml`, in each repository | Calls the reusable workflow on issue, comment and review events |
-| `.github/workflows/claude-agent.yaml` | The reusable workflow. The `agent` job runs the agent, the `merge` job merges the agent's pull requests once a human approves them |
+| `.github/workflows/claude-agent.yaml` | The reusable workflow. The `agent` job runs the agent, the `merge` job merges the agent's pull requests once a human approves them, then watches the runs the merge starts |
 | `.github/actions/claude-agent` | The composite action the `agent` job runs: gets the agent's GitHub tokens, installs its policy, `agent-policy.md`, as `~/.claude/CLAUDE.md`, and runs claude-code-action |
 | `local-cluster/apps/arc-runners` | The `claude-<owner>-<repository>` runner scale sets, with `clusterReader`, `runner.envFromSecrets` and `runner.serviceAccountName: claude-runner-sa` |
 | `images/arc-runner` | The runner image, with kubectl, flux, helm, gh, openssl and the docker CLI and buildx, and JDK 21, Maven, Go, Node.js and a C compiler to build and test changes. and `sudo`, which works only on the Claude runners, so the agent installs other tools it needs |
@@ -255,7 +255,7 @@ How it works:
   outside the pod: the ServiceAccount's read-only RBAC, the App token's permissions and the ruleset's human approval.
 - The agent verifies a change in the runner, adds the CI checks that prove it, pushes, which starts CD and so CI, and
   fixes what CI finds, see Verifying changes in `.github/actions/claude-agent/agent-policy.md`.
-- The agent's GitHub App token for its own repository has contents, pull request and issue write. For the other
+- The agent's GitHub App token for its own repository has contents, pull request, issue and actions write. For the other
   repositories, `cross-repo-targets`, it gets a token that reads their contents and pull requests and raises issues,
   with `read-repo` and `repo-gh` to use it, it can't push to them. When another repository needs a change, the agent
   raises an issue there with `raise-issue`, and that repository's agent makes it. It can also raise issues on its own
@@ -298,48 +298,23 @@ doesn't share its blind spots, before a human reviews it.
 To add it to a repository, add `.github/workflows/claude-review.yaml`, as in this repository's, next to its
 `claude.yaml`. It uses the same secrets and runner. Set `model` to use another model.
 
-### Claude monitor
+### Workflow failures
 
-The Claude monitor looks after a repository's workflow runs. When one fails, it finds out why, and retries it, has the
-Claude agent fix it, or explains it, so failures are dealt with without a human watching every run.
+There is no separate monitor of workflow runs, whoever starts a run looks after it:
 
-| Part | What it does |
-| ---- | ------------ |
-| `.github/workflows/monitor.yaml`, in each repository | Calls the reusable workflow when a watched workflow completes, hourly, and on demand |
-| `.github/workflows/claude-monitor.yaml` | The reusable workflow: the `find` job checks for failed runs to handle, the `monitor` job handles them on the repository's Claude runner |
-| `.github/actions/claude-monitor` | The composite action: finds the runs again, installs `monitor-policy.md` and the monitor's tools, runs claude-code-action, `claude-sonnet-5-5` by default, and records the runs as handled |
-
-- A failed run of a workflow the caller lists in `workflow_run` starts the monitor at once. The hourly sweep catches
-  the rest: other workflows, reruns, which don't start it, and events GitHub dropped. Every run sweeps the last
-  `lookback-hours`, six by default, so nothing is missed, and one runs at a time per repository.
-- `find-failed-runs` lists the failed runs, `failure`, `timed_out` or `startup_failure`, that haven't been handled. It
-  skips the monitor's own runs, runs of a fork's code, and runs a newer run of the same workflow on the same branch has
-  superseded, e.g. a CI failure fixed by the next push. Runs for issues and comments, e.g. the agent's, each count.
-- For each run, the monitor reads the failed jobs' logs, the commit and the pull request, and the cluster if the
-  runners look at fault, then:
-  - **retries** a transient failure, a lost runner or a network or registry error, with `rerun-run`, at most
-    `max-attempts` attempts, three by default
-  - **raises an issue** labelled `claude` and `claude-monitor` with `monitor-issue`, for a failure on the default branch
-    that needs a fix, and the agent opens the pull request. A repeat of the same failure is added to the open issue
-  - **hands it to the agent** on the agent's own pull request with `monitor-comment --agent`
-  - **explains it** on a human's pull request, or the issue a failed agent run was for, with `monitor-comment`
-  - **raises an issue on another repository** with `raise-issue`, labelled `claude`, e.g. here for a failure in the
-    shared workflows
-- `record-runs` posts what it did on the repository's "Claude monitor log" issue, labelled `claude-monitor-log`, with a
-  `<!-- claude-monitor-handled: <run>/<attempt> -->` marker per run, which `find-failed-runs` reads, so a run is handled
-  once, even when the monitor fails. Close the log issue to start a new one.
-- The monitor's App token is limited to reading contents and actions and writing issues and pull request comments, it
-  can't push. Retries use the workflow's `GITHUB_TOKEN`, with `actions: write`, the App only reads actions. Like the
-  agent, it runs without permission prompts, and can only read the cluster.
-- Limits stop loops: `max-open-issues`, five open `claude-monitor` issues, `max-handoffs`, three hand-offs per issue or
-  pull request, and `max-attempts`. The hand-off comments carry `<!-- claude-monitor -->`, which `claude-agent.yaml`
-  accepts from the App on issues labelled `claude` and the agent's own pull requests, as it does the reviewer's reviews.
-
-To add it to a repository, add `.github/workflows/monitor.yaml`, as in this repository's, listing the repository's
-workflows by name in `workflow_run`. It uses the same secrets and runner as the agent.
-
-Later, the monitor will also watch the clusters' health, from their metrics, logs and alerts, and raise issues for
-what it finds.
+- **The agent's pushes.** The agent waits for the checks its pushes start, reads the failed jobs' logs, fixes the
+  cause and pushes again. For a transient failure it reruns the failed jobs with `gh run rerun --failed`, at most twice
+  per run, rather than pushing an empty commit, which needs the App's Actions read and write permission, see Set up.
+  When it can't fix a failure it says so on the pull request and the issue it is for, see Verifying changes
+  in `.github/actions/claude-agent/agent-policy.md`.
+- **The merge job's merges.** After merging an approved pull request, the merge job in `claude-agent.yaml` runs
+  `watch-merge-runs`, which waits up to `merge-watch-minutes`, 60 by default, for the merge commit's `push` and
+  `workflow_run` runs on the default branch, e.g. CD. When one fails, `failure`, `timed_out` or `startup_failure`, it
+  raises an issue with `raise-issue`, labelled `claude`, which starts the agent to fix it, and links it on the pull
+  request. A rerun of the job doesn't raise a second issue for the same merge commit. Runs still going at the deadline
+  are listed on the pull request for a human. Cancelled runs, e.g. by a newer run's concurrency group, aren't failures.
+- **Humans' pushes and merges.** The human who pushed or merged watches the runs, as they would without the agent, and
+  can ask the agent for help with `@claude`.
 
 ### Where the runners run
 
@@ -356,8 +331,9 @@ repository's workflow runs on it whichever cluster runs it. Only one cluster may
 ### Set up
 
 1. Create a GitHub App for the agent, e.g. `pc-dae-claude-agent`, the reusable workflow's default `app-slug`. Give it
-   these repository permissions: Contents, Issues, Pull requests and Workflows read and write; Actions, Checks and
-   Metadata read. Workflows lets the agent change `.github/workflows` in its pull requests, which a human reviews like
+   these repository permissions: Actions, Contents, Issues, Pull requests and Workflows read and write; Checks and
+   Metadata read. Actions write lets the agent rerun its pull requests' failed jobs with `gh run rerun`, it also lets
+   the App cancel and delete runs, delete logs and caches and dispatch workflows. Workflows lets the agent change `.github/workflows` in its pull requests, which a human reviews like
    any other change, but a workflow on the agent's branch can run before that review, with the repository's secrets.
    Don't give it Administration. It needs no webhook. Install it on the `pc-dae`, `pc-dae-voters` and
    `pc-dae-gitops` organisations, for the repositories in `cross-repo-targets`. Generate a private key.
