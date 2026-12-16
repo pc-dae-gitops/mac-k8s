@@ -11,7 +11,7 @@ Grafana alert rules ──webhook, custom payload──┐
                                                 ├─> repository_dispatch on the alerts repository
 Flux notification-controller ──githubdispatch──┘        │
                                                         v
-                              alerts.yaml ─> mac-k8s .github/workflows/alert-issues.yaml (ubuntu-latest)
+        alerts.yaml ─> mac-k8s .github/workflows/alert-issues.yaml (the alerts repository's self-hosted runners)
                                                         │  the Claude agent's GitHub App
                                                         v
                          issue on aws-eks-voters, voters, ... labelled alert and claude ─> the Claude agent
@@ -78,16 +78,22 @@ These are for a human, the agent can't create repositories, secrets or tokens.
    `alerts-repo-workflow.yaml` as `.github/workflows/alerts.yaml`. Set its `default-repo` and `allowed-repos`.
    Give it the `CLAUDE_AGENT_APP_ID` and `CLAUDE_AGENT_APP_PRIVATE_KEY` secrets, as for the agent's repositories. A
    separate repository means the token Grafana and Flux hold can only write to it, not to the configuration repository.
-2. **The Claude agent App** must be installed on every repository alerts are raised on, with Issues read and write and
+2. **The runner scale set.** The workflow runs on the alerts repository's self-hosted runners,
+   `<owner>-<repository>-runners`, e.g. `pc-dae-gitops-alerts-runners`, or the scale set in its `runner` input, never
+   on GitHub-hosted runners. Add the scale set to the `apps.yaml` of the cluster that runs the agent's runners, the
+   Kind cluster, like the other repositories' `*-local-runners` apps, with the alerts repository as `githubConfigUrl`,
+   and install the runners' GitHub App on the alerts repository. The job only calls the GitHub API, so the scale set
+   needs no `clusterReader`, `envFromSecrets` or BuildKit.
+3. **The Claude agent App** must be installed on every repository alerts are raised on, with Issues read and write and
    Pull requests read, as it is for the agent. The workflow mints a token for one repository per run.
-3. **The token for Grafana and Flux.** A fine-grained personal access token, or one owned by a machine user, with
+4. **The token for Grafana and Flux.** A fine-grained personal access token, or one owned by a machine user, with
    Contents read and write on the alerts repository only, which `repository_dispatch` needs. App tokens expire after
    an hour, so Grafana can't hold one. Put it in Vault, and from there in the `GITHUB_ALERTS_TOKEN` environment
    variable of Grafana and the `token` key of the `github-alerts` secret in `flux-system`.
-4. **Grafana.** Provision `grafana/contact-point.yaml` and `grafana/notification-policy.yaml`, with the alerts
+5. **Grafana.** Provision `grafana/contact-point.yaml` and `grafana/notification-policy.yaml`, with the alerts
    repository in the contact point's `url`, and alert rules, see below. Add a `repo` label to rules whose alerts belong
    to another repository, e.g. the voters app's.
-5. **Flux.** Apply `flux/provider.yaml` with the alerts repository's `address` and the `repo` for the cluster's
+6. **Flux.** Apply `flux/provider.yaml` with the alerts repository's `address` and the `repo` for the cluster's
    configuration repository.
 
 The Grafana, Flux and rule changes belong in the configuration repository, and the observability charts.
@@ -103,6 +109,10 @@ Detection is only as good as the rules:
   stopping arriving.
 - **If Grafana is down nothing is raised.** Acceptable for a development cluster. If not, have Grafana ping an external
   heartbeat service.
+- **The responding cluster is separate from the watched ones.** The workflow and the agent run on the Kind cluster's
+  runners, which read the watched clusters and the observability backends. Alerts about a watched cluster are handled
+  while it is broken, but while the Kind cluster is down no alert is handled: the runs queue until its runners are
+  back, and GitHub cancels a job that waits more than 24 hours for a runner.
 
 ## Kind clusters
 

@@ -16,8 +16,10 @@
 #         CLAUDE_AGENT_APP_ID: ${{ secrets.CLAUDE_AGENT_APP_ID }}
 #         CLAUDE_AGENT_APP_PRIVATE_KEY: ${{ secrets.CLAUDE_AGENT_APP_PRIVATE_KEY }}
 #
-# It runs on GitHub's hosted runners, not the self-hosted ones, which run in the clusters being watched, so alerts about
-# a broken cluster are still handled. It only calls the GitHub API.
+# It runs on the alerts repository's self-hosted runner scale set, <owner>-<repository>-runners, e.g.
+# pc-dae-gitops-alerts-runners, unless the runner input names another, never on GitHub-hosted runners. Run that scale
+# set on the cluster that runs the agent's runners, the Kind cluster, not on a cluster being watched, so alerts about a
+# broken cluster are still handled. It only calls the GitHub API, so the scale set needs no cluster access.
 name: Alert issues
 
 on:
@@ -44,6 +46,10 @@ on:
         description: Open no new issue while this many alert issues are open, 0 for no limit
         type: number
         default: 10
+      runner:
+        description: The self-hosted runner scale set, <owner>-<repository>-runners of the calling repository when empty
+        type: string
+        default: ""
     secrets:
       CLAUDE_AGENT_APP_ID:
         required: true
@@ -55,7 +61,7 @@ permissions: {}
 jobs:
   alert-issues:
     if: github.event_name == 'repository_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner != '' && inputs.runner || format('{0}-{1}-runners', github.repository_owner, github.event.repository.name) }}
     timeout-minutes: 10
     # One run at a time per Grafana notification group or Flux object, so two notifications for the same alert can't
     # both open an issue. A newer notification replaces a pending one, it carries the alerts' latest state
