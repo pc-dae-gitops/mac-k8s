@@ -351,15 +351,10 @@ repositories when the fix belongs there.
 
 ### Where the runners run
 
-Each repository has one runner scale set, `claude-<owner>-<repository>`, e.g. `claude-pc-dae-observability`. The
-repository's workflow runs on it whichever cluster runs it. Only one cluster may run a repository's scale set:
-
-- Without an EKS cluster, the kind cluster runs them, from its configuration repository's
-  `local-cluster/apps/inputs/apps.yaml`, e.g. `pc-dae-gitops/paulc-dae-mba`'s.
-- With an EKS cluster, `setup.sh --target eks`, the EKS cluster runs them, from `target-cluster/apps/inputs/apps.yaml`.
-  They aren't in `local-cluster/apps/inputs/apps.yaml`, so the kind cluster doesn't run them, e.g. in
-  `pc-dae-gitops/aws-eks-voters`. Move them back to `local-cluster`, with the kind registry's `runnerImage` and
-  `region: local`, when the EKS cluster is destroyed.
+Each repository has one runner scale set, `claude-<owner>-<repository>`, e.g. `claude-pc-dae-observability`, which
+the repository's workflow runs on. The kind cluster always runs them, from its configuration repository's
+`local-cluster/apps/inputs/apps.yaml`, e.g. `pc-dae-gitops/aws-eks-voters`'s, so the agent reads the kind cluster. An
+EKS cluster, `setup.sh --target eks`, never runs them, so a repository's scale set runs in only one cluster.
 
 ### Set up
 
@@ -383,9 +378,9 @@ repository's workflow runs on it whichever cluster runs it. Only one cluster may
    a repository has none.
 4. The CD workflow pushes the runner image to Docker Hub, see [CD](#cd). To build it by hand, `make push` or
    `make kind-push`, for a kind cluster's local registry, in `images/arc-runner`.
-5. Add the `claude-<owner>-<repository>` apps to the cluster's apps.yaml, as in `pc-dae-gitops/aws-eks-voters`'s
-   `target-cluster/apps/inputs/apps.yaml`. Run `deploy-apps.sh`, in the folder with the cluster's `.envrc`, e.g.
-   `target-cluster` for EKS, with `CLAUDE_CODE_OAUTH_TOKEN` set. It writes the token to the cluster's Vault, at
+5. Add the `claude-<owner>-<repository>` apps to the kind cluster's apps.yaml, as in `pc-dae-gitops/aws-eks-voters`'s
+   `local-cluster/apps/inputs/apps.yaml`. Run `deploy-apps.sh`, in the configuration repository's top level folder,
+   with `CLAUDE_CODE_OAUTH_TOKEN` set. It writes the token to the cluster's Vault, at
    `apps/<app>/claude-code-oauth-token`, from which External Secrets creates the runner's `claude-code-oauth-token`
    secret. Run it again when the token changes.
 6. Add `.github/workflows/claude.yaml` to each repository, see the top of `.github/workflows/claude-agent.yaml`.
