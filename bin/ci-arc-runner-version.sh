@@ -3,9 +3,11 @@
 # Checks the arc-runner image's version, images/arc-runner/VERSION, which the Makefile and the CD workflow tag the image
 # with: that it is x.y.z, that the arc-runners chart's default runnerImageTag is that version, and, given a base commit,
 # that a change to what goes into the image, anything in images/arc-runner except the Makefile, VERSION and Markdown,
-# raises it, so the CD workflow's release on main doesn't reuse a version already on Docker Hub.
+# raises it by one semantic version step, a patch (x.y.z+1), minor (x.y+1.0) or major (x+1.0.0) release, so the CD
+# workflow's release on main doesn't reuse a version already on Docker Hub, see Image versions in
+# .github/actions/claude-agent/agent-policy.md.
 # Usage: bin/ci-arc-runner-version.sh [<base commit> [<head commit>]]
-# Version: 1.0
+# Version: 1.1
 
 set -euo pipefail
 
@@ -49,8 +51,23 @@ if [[ -z "${base_version}" ]]; then
     echo "ok ${VERSION_FILE} is new"
     exit 0
 fi
-if [[ "${version}" == "${base_version}" ||
-    "$(printf '%s\n%s\n' "${base_version}" "${version}" | sort -V | tail -1)" != "${version}" ]]; then
-    fail "the image changed, $(paste -sd, - <<<"${image_changes}"), but ${VERSION_FILE}, ${version}, isn't above ${base_version}, raise it"
+if [[ ! "${base_version}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+    echo "ok ${VERSION_FILE} was ${base_version}, not x.y.z, so any x.y.z is a raise"
+    exit 0
 fi
-echo "ok the image changed and ${VERSION_FILE} went from ${base_version} to ${version}"
+major="${BASH_REMATCH[1]}" minor="${BASH_REMATCH[2]}" patch="${BASH_REMATCH[3]}"
+# 10# so a leading zero isn't read as octal
+patch_release="${major}.${minor}.$((10#${patch} + 1))"
+minor_release="${major}.$((10#${minor} + 1)).0"
+major_release="$((10#${major} + 1)).0.0"
+case "${version}" in
+    "${patch_release}") step="patch" ;;
+    "${minor_release}") step="minor" ;;
+    "${major_release}") step="major" ;;
+    *)
+        fail "the image changed, $(paste -sd, - <<<"${image_changes}"), but ${VERSION_FILE}, ${version}, isn't" \
+            "the next patch, minor or major release after ${base_version}: ${patch_release}, ${minor_release} or" \
+            "${major_release}. If the base moved on, merge it and raise its version"
+        ;;
+esac
+echo "ok the image changed and ${VERSION_FILE} went from ${base_version} to ${version}, a ${step} release"
