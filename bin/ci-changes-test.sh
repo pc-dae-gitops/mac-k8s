@@ -101,7 +101,7 @@ head="$(commit .github/workflows/alert-issues.yaml)"
 expect "${base}" "${head}" "$(outputs false false false true false false true false)"
 
 base="${head}"
-head="$(commit alerts/grafana/contact-point.yaml)"
+head="$(commit alerts/flux/provider.yaml)"
 expect "${base}" "${head}" "$(outputs false false false false false false true false)"
 
 # Other scripts in bin aren't the CI scripts

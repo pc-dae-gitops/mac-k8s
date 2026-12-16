@@ -37,19 +37,31 @@ from cluster to configuration repository is in Grafana's notification policy, no
 contact point per configuration repository, whose URL names it, and the notification policy routes each
 `cluster`, or each environment with a regular expression, to its repository's contact point. Alerts without a
 `cluster` label, e.g. a rule's No data or Error alerts, go to the policy's default, e.g. a dev environment's
-repository. Flux needs no mapping: each cluster's `Provider` points at its own configuration repository.
+repository. Flux needs no mapping: each cluster's `Provider` points at its own configuration repository, from the
+cluster's `cluster-config`.
+
+## Grafana's contact points and notification policy
+
+These are Grafana configuration, so they belong in pc-dae/observability's `grafana` chart, which deploys Grafana, not
+here. [pc-dae/observability#12](https://github.com/pc-dae/observability/issues/12) adds them as chart values: one
+contact point per configuration repository, with its name, uid and repository, the clusters routed to each, the
+default, and the grouping and timings. Each configuration repository's grafana app sets them for its environment, e.g.
+from its `cluster-config`'s `GitHubOrg`, `GitHubRepo` and `clusterName`.
+
+The contract between them is the dispatch request the contact point's custom payload renders: `event_type:
+grafana-alert` and a `client_payload` with `source`, `group`, `receiver`, `status` and `alerts`.
+[`../.github/actions/alert-issues/testdata`](../.github/actions/alert-issues/testdata) holds three requests that
+Grafana's alerting library rendered from the template: firing, a grouped resolve and an alert without a `cluster`
+label. `alert_issues.py` is tested on them, and the grafana chart's payload test renders the same cases.
 
 ## Files
 
 | File | Purpose |
 | --- | --- |
-| [`grafana/contact-point.yaml`](grafana/contact-point.yaml) | Grafana provisioning: the `github-aws-eks-voters` webhook contact point, whose custom payload is the `repository_dispatch` request. Copy it for each configuration repository. Needs Grafana 12 or later |
-| [`grafana/notification-policy.yaml`](grafana/notification-policy.yaml) | Grafana provisioning: routes each cluster's alerts to its configuration repository's contact point, grouped by `cluster`, with the raise, repeat and resolve timings |
-| [`flux/provider.yaml`](flux/provider.yaml) | A Flux `githubdispatch` `Provider` and `Alert` for the sources, Kustomizations and HelmReleases, sending to the cluster's own configuration repository |
+| [`flux/provider.yaml`](flux/provider.yaml) | A Flux `githubdispatch` `Provider` and `Alert` for the sources, Kustomizations and HelmReleases. It sends to the cluster's own configuration repository, `https://${GitHubServer}/${GitHubOrg}/${GitHubRepo}`, substituted from `cluster-config` |
 | [`config-repo-workflow.yaml`](config-repo-workflow.yaml) | A configuration repository's alerts workflow, `.github/workflows/alerts.yaml` there |
-| [`payload-test`](payload-test) | Renders the contact point's payload with Grafana's alerting library, the code Grafana runs |
 | [`../.github/workflows/alert-issues.yaml`](../.github/workflows/alert-issues.yaml) | The reusable workflow a configuration repository's alerts workflow calls |
-| [`../.github/actions/alert-issues`](../.github/actions/alert-issues) | Its action, `alert_issues.py`, and the script's tests |
+| [`../.github/actions/alert-issues`](../.github/actions/alert-issues) | Its action, `alert_issues.py`, the script's tests and the Grafana payloads in `testdata` |
 
 ## What happens to an alert
 
@@ -101,10 +113,12 @@ These are for a human, the agent can't create secrets or tokens. For each config
    branch's ruleset still stops it changing the default branch, and every change still needs a human's review, but
    keep the token to the repositories alerts go to, and rotate it like any other credential. A separate repository
    for the events would avoid this, at the cost of another repository and workflow.
-4. **Grafana.** Provision `grafana/contact-point.yaml`, one contact point per configuration repository, with its
-   `url`, and `grafana/notification-policy.yaml`, with a route per cluster or environment, and alert rules, see below.
-5. **Flux.** In each cluster, apply `flux/provider.yaml` with the cluster's configuration repository as the
-   `Provider`'s `address`. `${clusterName}` is substituted from `cluster-config`.
+4. **Grafana.** Turn on the grafana chart's GitHub contact points in the configuration repository's grafana app, once
+   pc-dae/observability#12 adds them, with a contact point for the repository and the clusters routed to it, and add
+   alert rules, see below.
+5. **Flux.** In each cluster, apply `flux/provider.yaml` unchanged. Its `Provider`'s `address` and `${clusterName}`
+   are substituted from the cluster's `cluster-config`, so it sends to the repository the cluster's configuration
+   comes from.
 
 The Grafana, Flux and rule changes belong in the configuration repository, and the observability charts.
 
@@ -137,7 +151,7 @@ Grafana, rather than running a stack of its own.
 bin/ci-alert-issues.sh
 ```
 
-renders the payload with Grafana's library, `alerts/payload-test`, tests `alert_issues.py` against a stub GitHub API
-and on the rendered payloads, checks the Flux manifests with `kubeconform` and the configuration repositories' alerts
-workflow with `actionlint`. CI runs it when any of these files change. `payload-test` pins Grafana's alerting library in its
-`go.mod`, update it with Grafana.
+tests `alert_issues.py` against a stub GitHub API and on the Grafana payloads in its `testdata`. It also checks the
+Flux manifests with `kubeconform`, after substituting the `cluster-config` variables, and checks that the `Provider`'s
+address comes from `cluster-config`. It lints the configuration repositories' alerts workflow with `actionlint`. CI
+runs it when any of these files change.

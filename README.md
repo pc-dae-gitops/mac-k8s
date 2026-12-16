@@ -216,7 +216,7 @@ what a change touches and CI runs the checks for it:
 | `bin/kind-cluster.sh`, `bin/envs.sh`, `bin/lib.sh`, `bin/test`, `resources/kind*` | `shellcheck`, and `bin/test/kind-cluster-test.sh` renders the kind configuration with stub `kind`, `docker` and `kubectl` |
 | `.github/workflows`, `.github/actions` | `actionlint`, with the runner labels in `.github/actionlint.yaml` |
 | `.github/actions` | `bin/ci-claude-actions.sh`: `shellcheck` on the actions' scripts, and tests of the Claude agent's `raise-issue` and `watch-merge-runs` with a stub `gh` |
-| `.github/actions/alert-issues`, `.github/workflows/alert-issues.yaml`, `alerts` | `bin/ci-alert-issues.sh`: renders the Grafana contact point's payload with Grafana's alerting library, tests `alert_issues.py` against a stub GitHub API and on the rendered payloads, `kubeconform` on the Flux `Provider` and `Alert`, and `actionlint` on the configuration repositories' alerts workflow |
+| `.github/actions/alert-issues`, `.github/workflows/alert-issues.yaml`, `alerts` | `bin/ci-alert-issues.sh`: tests `alert_issues.py` against a stub GitHub API and on Grafana's rendered payloads in its `testdata`, `kubeconform` on the Flux `Provider` and `Alert` and a check that its address comes from `cluster-config`, and `actionlint` on the configuration repositories' alerts workflow |
 | `bin/ci-*.sh`, `ci.yaml` | all of the above, `shellcheck`, `bin/ci-changes-test.sh` and `bin/ci-arc-runner-version-test.sh` |
 
 ### CD
@@ -342,8 +342,8 @@ There is no separate monitor of workflow runs, whoever starts a run looks after 
 ### Alerts
 
 Grafana alerts and Flux reconcile failures become issues for the agent, which diagnoses and fixes them, see
-[`alerts/README.md`](alerts/README.md). Grafana does the detection and the raise, repeat and resolve timing, its webhook
-contact points and Flux's `githubdispatch` provider send `repository_dispatch` events straight to the configuration
+[`alerts/README.md`](alerts/README.md). Grafana does the detection and the raise, repeat and resolve timing. Its webhook
+contact points, provisioned by pc-dae/observability's grafana chart, and Flux's `githubdispatch` provider send `repository_dispatch` events straight to the configuration
 repository of the cluster an alert is about, chosen by its `cluster` label, whose alerts workflow calls
 `.github/workflows/alert-issues.yaml`. That opens an issue there with the agent's App for a new alert, comments while it
 is still firing and closes the issue when it resolves. The agent there diagnoses it, and raises issues on other

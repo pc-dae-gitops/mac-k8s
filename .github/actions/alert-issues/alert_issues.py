@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Turns alerts, sent to a repository as repository_dispatch events, into GitHub issues for the Claude agent.
 
-Grafana's webhook contact point, with the custom payload in alerts/grafana/contact-point.yaml, and Flux's
+Grafana's webhook contact points, whose custom payload pc-dae/observability's grafana chart provisions, and Flux's
 notification-controller, with a githubdispatch Provider, send the events. For each alert in an event:
 
 - firing, no open issue for it: opens an issue, labelled with the alert label and the agent's label. The issue is opened

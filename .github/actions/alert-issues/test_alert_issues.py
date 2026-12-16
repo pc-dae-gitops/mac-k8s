@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Tests alert_issues.py against a stub GitHub API, an HTTP server holding issues, comments, labels and pull requests in
-memory. Run: python3 -I .github/actions/alert-issues/test_alert_issues.py, with PAYLOAD_DIR set to also check the
-Grafana payloads alerts/payload-test rendered."""
+memory, and on the Grafana payloads in testdata. Run: python3 -I .github/actions/alert-issues/test_alert_issues.py"""
 
 import glob
 import io
@@ -286,13 +285,14 @@ class CliTest(unittest.TestCase):
 
 
 class RenderedPayloadTest(unittest.TestCase):
-    """The requests alerts/payload-test rendered with Grafana's library, as GitHub turns them into events."""
+    """Dispatch requests that Grafana's alerting library rendered from the contact point's custom payload, as GitHub
+    turns them into events. testdata/grafana-*.json is the contract with the contact point in pc-dae/observability's
+    grafana chart: firing, a grouped resolve, and an alert without a cluster label. Update them together."""
 
     def test_rendered_payloads(self):
-        directory = os.environ.get("PAYLOAD_DIR")
-        if not directory:
-            self.skipTest("PAYLOAD_DIR isn't set")
-        files = sorted(glob.glob(os.path.join(directory, "*.json")))
+        directory = os.path.join(HERE, "testdata")
+        files = sorted(glob.glob(os.path.join(directory, "grafana-*.json")))
+        self.assertEqual(len(files), 3, files)
         self.assertTrue(files, f"no payloads in {directory}")
         for path in files:
             with open(path, encoding="utf-8") as f:

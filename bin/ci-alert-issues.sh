@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 
 # Checks the alert to issue pieces, see alerts/README.md:
-# - renders the Grafana contact point's custom payload, alerts/grafana/contact-point.yaml, with Grafana's own alerting
-#   library, alerts/payload-test, and checks it is the repository_dispatch request GitHub expects
-# - tests .github/actions/alert-issues/alert_issues.py against a stub GitHub API, and on the rendered payloads
-# - validates the Flux Provider and Alert, alerts/flux, with kubeconform against the Flux CRD schemas
+# - tests .github/actions/alert-issues/alert_issues.py against a stub GitHub API, and on the Grafana payloads in its
+#   testdata, which Grafana's alerting library rendered from the contact point in pc-dae/observability's grafana chart
+# - validates the Flux Provider and Alert, alerts/flux, with kubeconform against the Flux CRD schemas, after
+#   substituting the cluster-config variables, and checks the Provider's address comes from cluster-config
 # - lints the configuration repositories' alerts workflow, alerts/config-repo-workflow.yaml, with actionlint
 # - checks the alert workflows run on self-hosted runners, not GitHub-hosted ones
-# Needs Go and Python 3, installs kubeconform and actionlint with bin/ci-tools.sh.
+# Needs Python 3, installs kubeconform and actionlint with bin/ci-tools.sh.
 # Usage: bin/ci-alert-issues.sh
-# Version: 1.2
+# Version: 1.3
 
 set -euo pipefail
 
@@ -28,21 +28,26 @@ function fail() {
     failures=$((failures + 1))
 }
 
-echo "--- Render the Grafana payload with Grafana's alerting library"
-mkdir -p "${work}/payloads"
-(cd "${ROOT_DIR}/alerts/payload-test" && PAYLOAD_OUT="${work}/payloads" go test -count=1 -v ./...) ||
-    fail "alerts/payload-test"
-
 echo "--- Test alert_issues.py"
-PAYLOAD_DIR="${work}/payloads" python3 -I "${ROOT_DIR}/.github/actions/alert-issues/test_alert_issues.py" ||
-    fail "alert_issues.py tests"
-if [[ -z "$(ls -A "${work}/payloads")" ]]; then
-    fail "no rendered payloads to test alert_issues.py on"
-fi
+python3 -I "${ROOT_DIR}/.github/actions/alert-issues/test_alert_issues.py" || fail "alert_issues.py tests"
 
 echo "--- kubeconform the Flux Provider and Alert"
+# Flux's postBuild substitutes these from the cluster's cluster-config ConfigMap, e.g. pc-dae-gitops/aws-eks-voters'.
+# The ${...} are Flux's variables, not the shell's
+mkdir -p "${work}/flux"
+# shellcheck disable=SC2016
+{
+    sed -e 's/\${GitHubServer}/github.com/g' -e 's/\${GitHubOrg}/example-org/g' -e 's/\${GitHubRepo}/example-repo/g' \
+        -e 's/\${clusterName}/example-cluster/g' "${ROOT_DIR}/alerts/flux/provider.yaml" >"${work}/flux/provider.yaml"
+    if grep -n '\${' "${work}/flux/provider.yaml"; then
+        fail "alerts/flux/provider.yaml uses a variable that isn't in cluster-config"
+    fi
+}
 kubeconform -strict -summary -schema-location default -schema-location "${CRD_SCHEMAS}" \
-    "${ROOT_DIR}/alerts/flux" || fail "kubeconform alerts/flux"
+    "${work}/flux" || fail "kubeconform alerts/flux"
+address="$(yq 'select(.kind == "Provider") | .spec.address' "${ROOT_DIR}/alerts/flux/provider.yaml")"
+[[ "${address}" == "https://\${GitHubServer}/\${GitHubOrg}/\${GitHubRepo}" ]] ||
+    fail "the Flux Provider's address is ${address}, not the cluster's configuration repository from cluster-config"
 
 echo "--- actionlint the configuration repositories' alerts workflow"
 # actionlint only lints files in a .github/workflows directory
