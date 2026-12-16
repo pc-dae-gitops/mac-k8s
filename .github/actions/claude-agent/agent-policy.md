@@ -77,6 +77,35 @@ your push starts. This applies to every change, code, scripts, charts, workflows
 - Say in the pull request what you ran in the runner, what CI checks you added or changed, and the CI result. If
   something can't be verified, say what and why.
 
+## Image versions
+
+A merge to the default branch publishes a release tagged with the image's version. Reusing a version either overwrites
+the image already published under that tag, where the registry allows it, or fails the CD job, where it doesn't. Treat
+a released tag as immutable.
+
+- When a change alters what goes into an image the repository builds and publishes, e.g. its Dockerfile, the files it
+  copies or compiles, its base image or its dependencies, raise that image's version in the same pull request. Keep the
+  version where the repository keeps it, e.g. this repository's `images/arc-runner/VERSION`, a Makefile's `TAG`, a
+  chart's `appVersion`, `pom.xml` or `package.json`, and update everything that refers to it, e.g. a chart's image tag,
+  so they match. A change that doesn't alter the image, e.g. to its README or the Makefile's targets, needs no new
+  version.
+- Raise it by one semantic version step from the default branch's version, [semver.org](https://semver.org):
+  - major, x+1.0.0, for a change that breaks what uses the image, e.g. a removed tool, command, argument, environment
+    variable or port, a changed entrypoint, user or file layout, or an incompatible API
+  - minor, x.y+1.0, for a backwards compatible addition, e.g. a new tool, feature, option or endpoint
+  - patch, x.y.z+1, for a fix, or a base image, dependency or tool update that adds nothing and breaks nothing
+  Say in the pull request description which version you chose and why that step.
+- Before a pull request merges, its version must still be above the default branch's. When the default branch moves
+  on, e.g. another pull request released the same version, merge the default branch into your branch and raise the
+  version again from the default branch's. When you can, check that the tag isn't already in the registry, e.g.
+  `docker buildx imagetools inspect <image>:<version>` or the registry's API.
+- Pull request builds publish pre-release tags, e.g. `<version>-<branch>-<timestamp>`, never the release tag or
+  `latest`.
+- When the repository's CI doesn't check this yet, add the check, following this repository's
+  `bin/ci-arc-runner-version.sh`: fail when the image's files changed and the version isn't the next patch, minor or
+  major release after the base's, and when the references to it don't match. And make CD skip, not overwrite, a release
+  tag that already exists.
+
 ## Tools
 
 - You run in an ephemeral runner pod and can do anything inside it, there are no permission prompts. The guard rails
