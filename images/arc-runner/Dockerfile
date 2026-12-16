@@ -29,6 +29,12 @@ ARG NODE_VERSION=26.15.0
 # the runner pod, docker login works without one
 ARG DOCKER_VERSION=29.10.2
 ARG BUILDX_VERSION=0.39.1
+# Grafana's MCP server, so the Claude agent can query metrics, logs and alerts read-only through Grafana's data sources,
+# see the Claude agent's observability section in pc-dae-gitops/mac-k8s's README. The SHA-256 of each platform's
+# release archive, from the release's mcp-grafana_<version>_checksums.txt, change them with the version
+ARG MCP_GRAFANA_VERSION=2.7.0
+ARG MCP_GRAFANA_SHA256_AMD64=7effe16905cfae78590bea387109fe26cfc0a1d03e79ad2dd260f8b1f0ab9025
+ARG MCP_GRAFANA_SHA256_ARM64=2a5032d79419fd6fd5d84a3ebd3c83400ebc6da6dd5d0ba95ca060b0f22b67b4
 
 RUN apt-get update -y \
     && apt-get install -y --no-install-recommends ca-certificates curl unzip tar gzip xz-utils \
@@ -41,8 +47,10 @@ RUN case "${TARGETOS}" in \
       *) echo "unsupported operating system: ${TARGETOS}" >&2; exit 1 ;; \
     esac \
     && case "${TARGETARCH}" in \
-      amd64) RUNNER_ARCH=x64; TOOL_ARCH=amd64; JDK_ARCH=x64; DOCKER_ARCH=x86_64 ;; \
-      arm64) RUNNER_ARCH=arm64; TOOL_ARCH=arm64; JDK_ARCH=aarch64; DOCKER_ARCH=aarch64 ;; \
+      amd64) RUNNER_ARCH=x64; TOOL_ARCH=amd64; JDK_ARCH=x64; DOCKER_ARCH=x86_64; \
+        MCP_GRAFANA_ARCH=x86_64; MCP_GRAFANA_SHA256="${MCP_GRAFANA_SHA256_AMD64}" ;; \
+      arm64) RUNNER_ARCH=arm64; TOOL_ARCH=arm64; JDK_ARCH=aarch64; DOCKER_ARCH=aarch64; \
+        MCP_GRAFANA_ARCH=arm64; MCP_GRAFANA_SHA256="${MCP_GRAFANA_SHA256_ARM64}" ;; \
       *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
     esac \
     && mkdir -p /opt/runner /opt/tools \
@@ -79,6 +87,12 @@ RUN case "${TARGETOS}" in \
     && curl -fsSL -o /opt/cli-plugins/docker-buildx \
       "https://github.com/docker/buildx/releases/download/v${BUILDX_VERSION}/buildx-v${BUILDX_VERSION}.linux-${TOOL_ARCH}" \
     && chmod 755 /opt/cli-plugins/docker-buildx \
+    && curl -fsSL -o mcp-grafana.tar.gz \
+      "https://github.com/grafana/mcp-grafana/releases/download/v${MCP_GRAFANA_VERSION}/mcp-grafana_Linux_${MCP_GRAFANA_ARCH}.tar.gz" \
+    && echo "${MCP_GRAFANA_SHA256}  mcp-grafana.tar.gz" | sha256sum -c - \
+    && mkdir -p mcp-grafana \
+    && tar -xzf mcp-grafana.tar.gz -C mcp-grafana mcp-grafana \
+    && install -m 755 mcp-grafana/mcp-grafana /opt/tools/mcp-grafana \
     && mkdir -p /opt/jdk /opt/maven /opt/go /opt/node \
     && curl -fsSL -o jdk.tar.gz \
       "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-$(echo "${JDK_VERSION}" | sed 's/+/%2B/')/OpenJDK21U-jdk_${JDK_ARCH}_linux_hotspot_$(echo "${JDK_VERSION}" | tr + _).tar.gz" \
@@ -140,7 +154,7 @@ RUN apt-get update -y \
 
 COPY --from=build /opt/runner/ /home/runner/
 COPY --from=build /opt/tools/helm /opt/tools/yq /opt/tools/kubectl /opt/tools/flux /opt/tools/gh /opt/tools/docker \
-  /usr/local/bin/
+  /opt/tools/mcp-grafana /usr/local/bin/
 COPY --from=build /opt/cli-plugins/docker-buildx /usr/local/lib/docker/cli-plugins/docker-buildx
 COPY --from=build /opt/jdk/ /opt/jdk/
 COPY --from=build /opt/maven/ /opt/maven/

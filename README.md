@@ -251,7 +251,7 @@ runner in the cluster, so it can diagnose the cluster's problems.
 | `.github/workflows/claude-agent.yaml` | The reusable workflow. The `agent` job runs the agent, the `merge` job merges the agent's pull requests once a human approves them, then watches the runs the merge starts |
 | `.github/actions/claude-agent` | The composite action the `agent` job runs: gets the agent's GitHub tokens, installs its policy, `agent-policy.md`, as `~/.claude/CLAUDE.md`, and runs claude-code-action |
 | `local-cluster/apps/arc-runners` | The `claude-<owner>-<repository>` runner scale sets, with `clusterReader`, `runner.envFromSecrets` and `runner.serviceAccountName: claude-runner-sa` |
-| `images/arc-runner` | The runner image, with kubectl, flux, helm, gh, openssl and the docker CLI and buildx, and JDK 21, Maven, Go, Node.js and a C compiler to build and test changes. and `sudo`, which works only on the Claude runners, so the agent installs other tools it needs |
+| `images/arc-runner` | The runner image, with kubectl, flux, helm, gh, openssl, mcp-grafana and the docker CLI and buildx, and JDK 21, Maven, Go, Node.js and a C compiler to build and test changes. and `sudo`, which works only on the Claude runners, so the agent installs other tools it needs |
 | `bin/claude-agent-github.sh` | Adds the GitHub App's secrets, the default branch ruleset and the pull request restrictions to the repositories |
 
 How it works:
@@ -349,6 +349,49 @@ repository's workflow runs on it whichever cluster runs it. Only one cluster may
   They aren't in `local-cluster/apps/inputs/apps.yaml`, so the kind cluster doesn't run them, e.g. in
   `pc-dae-gitops/aws-eks-voters`. Move them back to `local-cluster`, with the kind registry's `runnerImage` and
   `region: local`, when the EKS cluster is destroyed.
+
+### Metrics, logs and alerts
+
+The agent queries metrics and logs, read only, through Grafana's MCP server,
+[mcp-grafana](https://github.com/grafana/mcp-grafana), which is in the runner image from 0.6.0. It goes through
+Grafana's data sources for everything, `query_prometheus` for metrics, whichever Prometheus compatible backend that is,
+e.g. VictoriaMetrics or Mimir, and `query_loki_logs` for logs, so a backend can change without changing the agent.
+
+Each runner scale set talks to one Grafana, the environment's or the cluster's own, whichever holds the telemetry of
+the clusters its repository is about. The configuration repository's `apps.yaml` sets it for each
+`claude-<owner>-<repository>` app, with the chart's `runner.extraEnv` and `runner.envFromSecrets`:
+
+```yaml
+        secrets:
+          claude-grafana-viewer-token:
+            GRAFANA_SERVICE_ACCOUNT_TOKEN: ${CLAUDE_GRAFANA_VIEWER_TOKEN}
+        ...
+              runner:
+                envFromSecrets:
+                  - claude-code-oauth-token
+                  - claude-grafana-viewer-token
+                extraEnv:
+                  # Grafana's ingress, e.g. the EKS cluster's when the runners are on the kind cluster
+                  - name: CLAUDE_AGENT_GRAFANA_URL
+                    value: https://grafana.${targetDnsSuffix}
+```
+
+| Variable | Meaning |
+| --- | --- |
+| `CLAUDE_AGENT_GRAFANA_URL` | Grafana's ingress URL. Unset, the agent has no MCP server, e.g. for a repository whose agent shouldn't see the telemetry |
+| `GRAFANA_SERVICE_ACCOUNT_TOKEN` | The token of a Grafana service account with the Viewer role, from a secret. Not written to the MCP configuration, mcp-grafana inherits it |
+| `CLAUDE_AGENT_GRAFANA_CA_FILE` | Optional, the CA certificate file for the ingress's certificate, when the runner's trust store doesn't have it, e.g. with the chart's `customCA` mounted without `completeBundle` |
+
+Use the ingress URL, not the Service, so it works when Grafana is on another cluster. Create the service account in
+Grafana, Administration, Users and access, Service accounts, with the Viewer role, add a token, and set
+`CLAUDE_GRAFANA_VIEWER_TOKEN` to it before running `deploy-apps.sh`.
+
+The action's `mcp-config` writes the MCP configuration, passed to Claude Code with `--mcp-config`, and the agent's
+"This run" instructions say which Grafana it has. mcp-grafana runs with `--disable-write`, which removes every tool
+that creates, changes or deletes something, e.g. dashboards, alert rules, silences, annotations and incidents, and
+`--disable-api`, which removes the raw API and data source proxy tool. The Viewer token is the real guard rail:
+Grafana refuses a Viewer's writes whatever the client. The agent's policy says how to triage the `alert` issues raised
+from Grafana and Flux alerts, and never to silence or change an alert rule to close one.
 
 ### Set up
 

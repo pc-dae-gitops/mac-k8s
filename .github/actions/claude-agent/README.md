@@ -10,6 +10,7 @@ of the repository's README.
 | ---- | ------- |
 | `action.yml` | Gets the agent's GitHub tokens, installs its policy and `raise-issue`, and runs claude-code-action |
 | `agent-policy.md` | The agent's rules, installed as `~/.claude/CLAUDE.md` on the runner |
+| `mcp-config` | Writes the agent's MCP configuration, Grafana's read-only MCP server when the runner's `CLAUDE_AGENT_GRAFANA_URL` is set, see Metrics, logs and alerts in the repository's README |
 | `mint-issue-tokens.sh` | Mints the tokens for the other repositories, contents and pull requests read and issues write, the App's private key stays in this step |
 | `pr-review-comments` | Lets the agent read a pull request's reviews and inline comments, read-only, it is denied `gh api` |
 | `read-repo` | Lets the agent clone another repository, read-only, into an ignored directory in its workspace |
