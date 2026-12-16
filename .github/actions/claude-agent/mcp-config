@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+
+# Writes the Claude agent's MCP configuration, for claude --mcp-config, and prints its path. Grafana's MCP server,
+# mcp-grafana, is the agent's one way into the observability stack: metrics and logs through Grafana's data sources,
+# whichever backends they are, e.g. VictoriaMetrics or Mimir, and Loki, and Grafana's alerts and dashboards.
+# usage: mcp-config <output file>
+#
+# The runner scale set's environment, set in the configuration repository's apps.yaml, says which stack:
+#   CLAUDE_AGENT_GRAFANA_URL       Grafana's ingress URL, e.g. https://grafana.<dnsSuffix>. Unset, no MCP servers,
+#                                  nothing is written or printed
+#   GRAFANA_SERVICE_ACCOUNT_TOKEN  A Viewer service account's token, from the runner's envFromSecrets. mcp-grafana
+#                                  inherits it from Claude Code's environment, it is never written to the file
+#   CLAUDE_AGENT_GRAFANA_CA_FILE   Optional, the CA certificate file that issued the ingress's certificate, when the
+#                                  runner's trust store doesn't have it
+#
+# Read only: --disable-write removes every tool that creates, changes or deletes something in Grafana, and
+# --disable-api removes grafana_api_request, the raw API and data source proxy, which could get round that. The Viewer
+# token is the real guard rail, Grafana refuses a Viewer's writes whatever the client.
+# Problems are warnings, so the agent still runs, without the server, when the stack is misconfigured.
+
+set -euo pipefail
+
+if [[ $# -ne 1 ]]; then
+    echo "usage: mcp-config <output file>" >&2
+    exit 2
+fi
+out="$1"
+rm -f "${out}"
+
+url="${CLAUDE_AGENT_GRAFANA_URL:-}"
+[[ -n "${url}" ]] || exit 0
+
+function warn() {
+    echo "::warning::$*" >&2
+}
+
+if [[ ! "${url}" =~ ^https?://[^[:space:]/]+(/[^[:space:]]*)?$ ]]; then
+    warn "CLAUDE_AGENT_GRAFANA_URL, ${url}, isn't an http(s) URL, the agent has no Grafana MCP server"
+    exit 0
+fi
+bin="${MCP_GRAFANA:-mcp-grafana}"
+if ! command -v "${bin}" > /dev/null; then
+    warn "${bin} isn't installed, the runner image is older than 0.6.0, the agent has no Grafana MCP server"
+    exit 0
+fi
+[[ -n "${GRAFANA_SERVICE_ACCOUNT_TOKEN:-}" ]] ||
+    warn "GRAFANA_SERVICE_ACCOUNT_TOKEN isn't set, the Grafana MCP server only gets what Grafana shows anonymous users"
+
+args=(--disable-write --disable-api)
+ca="${CLAUDE_AGENT_GRAFANA_CA_FILE:-}"
+if [[ -n "${ca}" ]]; then
+    if [[ -r "${ca}" ]]; then
+        args+=(--tls-ca-file "${ca}")
+    else
+        warn "CLAUDE_AGENT_GRAFANA_CA_FILE, ${ca}, isn't readable, the Grafana MCP server uses the system's CAs"
+    fi
+fi
+
+mkdir -p "$(dirname -- "${out}")"
+# jq's --args would read the arguments as its own options
+args_json="$(printf '%s\n' "${args[@]}" | jq -R . | jq -sc .)"
+jq -n --arg command "$(command -v "${bin}")" --arg url "${url%/}" --argjson args "${args_json}" '{
+    mcpServers: {
+        grafana: {
+            type: "stdio",
+            command: $command,
+            args: $args,
+            env: {GRAFANA_URL: $url}
+        }
+    }
+}' > "${out}"
+echo "${out}"

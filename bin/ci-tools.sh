@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 
 # Installs the pinned tools the CI scripts use into ~/.local/bin, from each tool's own releases, if they aren't there.
-# Usage: bin/ci-tools.sh <tool>... (kubeconform, hadolint, actionlint, shellcheck)
-# Version: 1.1
+# mcp-grafana is the version the arc-runner image pins, checked against the image's SHA-256, so the tests run what the
+# image has.
+# Usage: bin/ci-tools.sh <tool>... (kubeconform, hadolint, actionlint, shellcheck, mcp-grafana)
+# Version: 1.2
 
 set -euo pipefail
 
@@ -11,12 +13,17 @@ HADOLINT_VERSION="${HADOLINT_VERSION:-2.16.1}"
 ACTIONLINT_VERSION="${ACTIONLINT_VERSION:-1.7.12}"
 SHELLCHECK_VERSION="${SHELLCHECK_VERSION:-0.12.0}"
 
+ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." &>/dev/null && pwd)"
+function image_arg() {
+    sed -n "s/^ARG $1=//p" "${ROOT_DIR}/images/arc-runner/Dockerfile" | head -1
+}
+
 BIN_DIR="${HOME}/.local/bin"
 mkdir -p "${BIN_DIR}"
 
 case "$(uname -m)" in
-    x86_64 | amd64) arch=amd64; hadolint_arch=x86_64; shellcheck_arch=x86_64 ;;
-    aarch64 | arm64) arch=arm64; hadolint_arch=arm64; shellcheck_arch=aarch64 ;;
+    x86_64 | amd64) arch=amd64; hadolint_arch=x86_64; shellcheck_arch=x86_64; mcp_grafana_arch=x86_64 ;;
+    aarch64 | arm64) arch=arm64; hadolint_arch=arm64; shellcheck_arch=aarch64; mcp_grafana_arch=arm64 ;;
     *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
 esac
 
@@ -44,6 +51,14 @@ for tool in "$@"; do
             curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.${shellcheck_arch}.tar.gz" \
                 | tar -xz -C "${tmp}"
             install -m 755 "${tmp}/shellcheck-v${SHELLCHECK_VERSION}/shellcheck" "${BIN_DIR}/shellcheck" ;;
+        mcp-grafana)
+            version="$(image_arg MCP_GRAFANA_VERSION)"
+            sha256="$(image_arg "MCP_GRAFANA_SHA256_${arch^^}")"
+            curl -fsSL -o "${tmp}/mcp-grafana.tar.gz" \
+                "https://github.com/grafana/mcp-grafana/releases/download/v${version}/mcp-grafana_Linux_${mcp_grafana_arch}.tar.gz"
+            echo "${sha256}  ${tmp}/mcp-grafana.tar.gz" | sha256sum -c --quiet -
+            tar -xzf "${tmp}/mcp-grafana.tar.gz" -C "${tmp}" mcp-grafana
+            install -m 755 "${tmp}/mcp-grafana" "${BIN_DIR}/mcp-grafana" ;;
         *) echo "unknown tool: ${tool}" >&2; exit 1 ;;
     esac
 done

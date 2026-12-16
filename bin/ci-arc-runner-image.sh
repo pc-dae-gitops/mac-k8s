@@ -2,10 +2,11 @@
 
 # Checks the arc-runner image, images/arc-runner: lints its Dockerfile with hadolint, and checks the pinned docker CLI and
 # buildx plugin it downloads exist for both of its platforms, linux/amd64 and linux/arm64, and run, with a client-side
-# docker login, which needs no Docker daemon, as in the runner pod. The CI runners have no Docker daemon to build the
-# image itself, build it with make in images/arc-runner. Installs hadolint with bin/ci-tools.sh.
+# docker login, which needs no Docker daemon, as in the runner pod. Checks the pinned mcp-grafana's SHA-256 for both
+# platforms are those in the release's checksums file, and that it runs. The CI runners have no Docker daemon to build
+# the image itself, build it with make in images/arc-runner. Installs hadolint and mcp-grafana with bin/ci-tools.sh.
 # Usage: bin/ci-arc-runner-image.sh
-# Version: 1.0
+# Version: 1.1
 
 set -euo pipefail
 
@@ -76,5 +77,29 @@ if ! grep -qi "unauthorized\|incorrect username or password" <<<"${login}"; then
     exit 1
 fi
 echo "ok docker login without a daemon reaches the registry"
+
+mcp_grafana_version="$(arg MCP_GRAFANA_VERSION)"
+echo "--- mcp-grafana ${mcp_grafana_version}'s pinned SHA-256"
+curl -fsSL -o "${work}/mcp-grafana-checksums.txt" \
+    "https://github.com/grafana/mcp-grafana/releases/download/v${mcp_grafana_version}/mcp-grafana_${mcp_grafana_version}_checksums.txt"
+for pair in AMD64:x86_64 ARM64:arm64; do
+    pinned="$(arg "MCP_GRAFANA_SHA256_${pair%%:*}")"
+    asset="mcp-grafana_Linux_${pair##*:}.tar.gz"
+    released="$(awk -v asset="${asset}" '$2 == asset {print $1}' "${work}/mcp-grafana-checksums.txt")"
+    if [[ -z "${pinned}" || "${pinned}" != "${released}" ]]; then
+        echo "FAIL: MCP_GRAFANA_SHA256_${pair%%:*}, ${pinned:-not set}, isn't ${asset}'s SHA-256 in the release, ${released:-not listed}" >&2
+        exit 1
+    fi
+    echo "ok ${asset} ${pinned}"
+done
+
+echo "--- mcp-grafana runs, as installed in the image"
+"${ROOT_DIR}/bin/ci-tools.sh" mcp-grafana
+got="$(mcp-grafana --version)"
+if [[ "${got}" != "${mcp_grafana_version}" ]]; then
+    echo "FAIL: mcp-grafana --version is ${got}, not ${mcp_grafana_version}" >&2
+    exit 1
+fi
+echo "ok mcp-grafana ${got}"
 
 echo "arc-runner image checks passed"

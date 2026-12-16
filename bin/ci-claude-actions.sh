@@ -3,9 +3,10 @@
 # Checks the Claude actions' scripts, .github/actions/*/: shellcheck on every bash script, then tests the Claude
 # agent's scripts with a stub gh, which logs its calls and answers from files: raise-issue, which labels the issues it
 # raises with the agent's label, and watch-merge-runs, which watches a merge's workflow runs and raises an issue when
-# one fails. Needs jq, installs shellcheck with bin/ci-tools.sh.
+# one fails. Tests mcp-config, which writes the agent's MCP configuration, and starts the image's mcp-grafana with it to
+# check it lists the query tools and no write tools. Needs jq, installs shellcheck and mcp-grafana with bin/ci-tools.sh.
 # Usage: bin/ci-claude-actions.sh
-# Version: 2.0
+# Version: 2.1
 
 set -euo pipefail
 
@@ -13,7 +14,7 @@ ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." &>/dev/null && pwd)"
 ACTIONS="${ROOT_DIR}/.github/actions"
 AGENT="${ACTIONS}/claude-agent"
 
-"${ROOT_DIR}/bin/ci-tools.sh" shellcheck
+"${ROOT_DIR}/bin/ci-tools.sh" shellcheck mcp-grafana
 PATH="${HOME}/.local/bin:${PATH}"
 
 work="$(mktemp -d)"
@@ -171,6 +172,81 @@ logged "gh run list" && fail "watch-merge-runs: watched runs for a pull request 
 rc=0; "${WATCH}" 12x 2> /dev/null || rc=$?
 [[ "${rc}" -eq 2 ]] || fail "watch-merge-runs: accepted a bad pull request number"
 unset POLL_SECONDS SETTLE_POLLS WATCH_MINUTES RAISE_ISSUE GH_TOKEN
+
+echo "--- mcp-config"
+MCP="${AGENT}/mcp-config"
+cfg="${work}/mcp/mcp.json"
+unset CLAUDE_AGENT_GRAFANA_URL GRAFANA_SERVICE_ACCOUNT_TOKEN CLAUDE_AGENT_GRAFANA_CA_FILE MCP_GRAFANA
+mkdir -p "${work}/mcp"
+echo '{}' > "${cfg}"
+got="$("${MCP}" "${cfg}" 2> "${work}/err")" || fail "mcp-config: failed without CLAUDE_AGENT_GRAFANA_URL"
+[[ -z "${got}" ]] || fail "mcp-config: printed ${got} without CLAUDE_AGENT_GRAFANA_URL, the agent would get a server"
+[[ -e "${cfg}" ]] && fail "mcp-config: left an old configuration without CLAUDE_AGENT_GRAFANA_URL"
+[[ -s "${work}/err" ]] && fail "mcp-config: warned without CLAUDE_AGENT_GRAFANA_URL, it is optional"
+export CLAUDE_AGENT_GRAFANA_URL=https://grafana.example.com/ GRAFANA_SERVICE_ACCOUNT_TOKEN=glsa_not-a-real-token
+printf 'ca' > "${work}/ca.crt"
+got="$(CLAUDE_AGENT_GRAFANA_CA_FILE="${work}/ca.crt" "${MCP}" "${cfg}" 2> "${work}/err")" ||
+    fail "mcp-config: failed with a URL and token"
+[[ "${got}" == "${cfg}" ]] || fail "mcp-config: printed ${got}, not the configuration's path"
+[[ -s "${work}/err" ]] && fail "mcp-config: warned with a URL, token and CA: $(cat "${work}/err")"
+jq -e --arg bin "$(command -v mcp-grafana)" --arg ca "${work}/ca.crt" '
+    (.mcpServers | keys) == ["grafana"] and
+    .mcpServers.grafana.type == "stdio" and
+    .mcpServers.grafana.command == $bin and
+    .mcpServers.grafana.args == ["--disable-write", "--disable-api", "--tls-ca-file", $ca] and
+    .mcpServers.grafana.env == {GRAFANA_URL: "https://grafana.example.com"}' "${cfg}" > /dev/null ||
+    fail "mcp-config: unexpected configuration: $(cat "${cfg}")"
+grep -qF "not-a-real-token" "${cfg}" && fail "mcp-config: wrote the token to the configuration"
+got="$(GRAFANA_SERVICE_ACCOUNT_TOKEN='' "${MCP}" "${cfg}" 2> "${work}/err")" || fail "mcp-config: failed without a token"
+[[ "${got}" == "${cfg}" ]] || fail "mcp-config: no configuration without a token, Grafana may allow anonymous viewers"
+grep -q "GRAFANA_SERVICE_ACCOUNT_TOKEN isn't set" "${work}/err" || fail "mcp-config: didn't warn the token isn't set"
+CLAUDE_AGENT_GRAFANA_CA_FILE="${work}/missing.crt" "${MCP}" "${cfg}" > /dev/null 2> "${work}/err" ||
+    fail "mcp-config: failed with a missing CA file"
+grep -q "isn't readable" "${work}/err" || fail "mcp-config: didn't warn the CA file isn't readable"
+jq -e '.mcpServers.grafana.args == ["--disable-write", "--disable-api"]' "${cfg}" > /dev/null ||
+    fail "mcp-config: passed a missing CA file to mcp-grafana"
+for bad in grafana.example.com "ftp://grafana.example.com" "https://grafana example.com"; do
+    got="$(CLAUDE_AGENT_GRAFANA_URL="${bad}" "${MCP}" "${cfg}" 2> "${work}/err")" || fail "mcp-config: failed with ${bad}"
+    [[ -z "${got}" && ! -e "${cfg}" ]] || fail "mcp-config: configured Grafana at ${bad}, not an http(s) URL"
+    grep -q "isn't an http(s) URL" "${work}/err" || fail "mcp-config: didn't warn ${bad} isn't an http(s) URL"
+done
+got="$(MCP_GRAFANA=no-such-mcp-grafana "${MCP}" "${cfg}" 2> "${work}/err")" || fail "mcp-config: failed without mcp-grafana"
+[[ -z "${got}" && ! -e "${cfg}" ]] || fail "mcp-config: configured a server that isn't installed"
+grep -q "isn't installed" "${work}/err" || fail "mcp-config: didn't warn mcp-grafana isn't installed"
+rc=0; "${MCP}" 2> /dev/null || rc=$?
+[[ "${rc}" -eq 2 ]] || fail "mcp-config: exit ${rc} without an output file, not 2"
+
+echo "--- mcp-grafana's tools, started as the configuration says"
+"${MCP}" "${cfg}" > /dev/null
+# Lists the tools of the server in $cfg, with the args given, or the configuration's. It needs no Grafana to list them
+function mcp_tools() {
+    local command
+    command="$(jq -r .mcpServers.grafana.command "${cfg}")"
+    local -a args
+    if [[ $# -gt 0 ]]; then args=("$@"); else mapfile -t args < <(jq -r '.mcpServers.grafana.args[]' "${cfg}"); fi
+    {
+        printf '%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}' \
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+        sleep 5
+    } | GRAFANA_URL="$(jq -r .mcpServers.grafana.env.GRAFANA_URL "${cfg}")" timeout 30 "${command}" "${args[@]}" 2> /dev/null |
+        jq -r 'select(.id == 2) | .result.tools[].name' | sort
+}
+writes='^(create|update|delete|add|install|save)_|_write$|^grafana_api_request$'
+mcp_tools --disable-api=false > "${work}/all-tools"
+grep -Eq "${writes}" "${work}/all-tools" ||
+    fail "mcp-grafana: no write tools without --disable-write, the check below can't tell, update its pattern"
+mcp_tools > "${work}/tools"
+for tool in list_datasources query_prometheus list_prometheus_metric_names query_loki_logs list_loki_label_values \
+    alerting_rules_read search_dashboards; do
+    grep -qx "${tool}" "${work}/tools" || fail "mcp-grafana: the agent's server doesn't list ${tool}"
+done
+if grep -E "${writes}" "${work}/tools"; then
+    fail "mcp-grafana: the agent's server lists the write tools above"
+fi
+echo "ok $(wc -l < "${work}/tools") read-only tools, of $(wc -l < "${work}/all-tools")"
+unset CLAUDE_AGENT_GRAFANA_URL GRAFANA_SERVICE_ACCOUNT_TOKEN
 
 if [[ "${failures}" -gt 0 ]]; then
     echo "${failures} check(s) failed" >&2

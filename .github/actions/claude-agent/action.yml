@@ -100,7 +100,11 @@ runs:
         TOKEN_DIR: ${{ runner.temp }}/claude-agent/issue-tokens
       run: bash "${GITHUB_ACTION_PATH}/mint-issue-tokens.sh"
 
+    # The agent's MCP servers: Grafana's, read only, when the runner scale set's CLAUDE_AGENT_GRAFANA_URL is set, see
+    # mcp-config. The URL comes from the configuration repository's apps.yaml, the Viewer token from the runner's
+    # envFromSecrets, mcp-grafana inherits it and it isn't written to the configuration
     - name: Install the agent's policy and raise-issue
+      id: policy
       shell: bash
       env:
         ISSUE_TARGETS: ${{ steps.issue-tokens.outputs.issue-targets }}
@@ -114,6 +118,13 @@ runs:
         install -m 755 "${GITHUB_ACTION_PATH}/read-repo" "${HOME}/.local/bin/read-repo"
         install -m 755 "${GITHUB_ACTION_PATH}/repo-gh" "${HOME}/.local/bin/repo-gh"
         install -m 755 "${GITHUB_ACTION_PATH}/push-branch" "${HOME}/.local/bin/push-branch"
+        mcp_config="$(bash "${GITHUB_ACTION_PATH}/mcp-config" "${RUNNER_TEMP}/claude-agent/mcp.json")"
+        echo "mcp-config=${mcp_config}" >> "${GITHUB_OUTPUT}"
+        if [[ -n "${mcp_config}" ]]; then
+          observability="Grafana at ${CLAUDE_AGENT_GRAFANA_URL}, through the grafana MCP server's read-only tools"
+        else
+          observability="none, CLAUDE_AGENT_GRAFANA_URL isn't set for this runner scale set"
+        fi
         {
           echo "CLAUDE_AGENT_ISSUE_TOKEN_DIR=${RUNNER_TEMP}/claude-agent/issue-tokens"
           echo "CLAUDE_AGENT_ISSUE_TARGETS=${ISSUE_TARGETS}"
@@ -131,6 +142,7 @@ runs:
           echo "- Cluster: ${CLAUDE_AGENT_CLUSTER:-unknown}"
           echo "- Configuration repository: ${CLAUDE_AGENT_CONFIG_REPO:-unknown}"
           echo "- Repositories you can read and raise issues on: ${ISSUE_TARGETS:-none}"
+          echo "- Observability: ${observability}"
           echo "- Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
         } > "${HOME}/.claude/CLAUDE.md"
 
@@ -159,6 +171,7 @@ runs:
         MODEL: ${{ inputs.model }}
         MAX_TURNS: ${{ inputs.max-turns }}
         EXTRA_TOOLS: ${{ inputs.extra-allowed-tools }}
+        MCP_CONFIG: ${{ steps.policy.outputs.mcp-config }}
         ISSUE_NUMBER: ${{ github.event.issue.number }}
         ISSUE_TITLE: ${{ github.event.issue.title }}
         ISSUE_BODY: ${{ github.event.issue.body }}
@@ -234,6 +247,7 @@ runs:
           echo "--max-turns ${MAX_TURNS}"
           [[ -n "${MODEL}" ]] && echo "--model ${MODEL}"
           echo "--permission-mode bypassPermissions"
+          [[ -n "${MCP_CONFIG}" ]] && echo "--mcp-config ${MCP_CONFIG}"
           echo "--disallowedTools \"${disallowed}\""
           echo "CLAUDE_AGENT_EOF"
         } >> "${GITHUB_OUTPUT}"

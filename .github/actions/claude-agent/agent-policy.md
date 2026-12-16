@@ -112,7 +112,7 @@ a released tag as immutable.
   are outside it: read-only access to the cluster, a GitHub token that can push branches and open pull requests but not
   change the default branch, and a human's approval before any merge.
 - The runner has JDK 21 with Maven, Go, Node.js with npm, Python 3 with pip and venv, make and a C compiler, git, gh,
-  kubectl, flux, helm, yq, jq, curl and openssl. Go downloads a newer toolchain itself when a `go.mod` needs one.
+  kubectl, flux, helm, yq, jq, curl, openssl and mcp-grafana, Grafana's MCP server, see Metrics, logs and alerts. Go downloads a newer toolchain itself when a `go.mod` needs one.
 - Install anything else you need: `sudo apt-get install -y <package>` after `sudo apt-get update`, `pip install`,
   `npm install -g`, `go install <module>@<version>`, or a pinned release from the tool's own project into
   `~/.local/bin`. Prefer the version the repository pins, and download only from the tool's own project or its
@@ -151,6 +151,39 @@ a released tag as immutable.
   "For a human to run", with what each one does, what it risks, and how to check it worked.
 - For a permanent fix, change the repository the cluster's configuration comes from, the configuration repository
   below, with a pull request if it is your repository, or by raising an issue on it.
+
+## Metrics, logs and alerts
+
+- When "This run" lists Grafana under Observability, its MCP server's tools, `mcp__grafana__*`, query metrics and logs
+  through Grafana's data sources: `query_prometheus` for metrics, whichever Prometheus compatible backend it is, e.g.
+  VictoriaMetrics or Mimir, `query_loki_logs`, `query_loki_patterns` and `query_loki_stats` for logs, and the alerting,
+  dashboard and data source tools. Start with `list_datasources` to find the data sources' UIDs. Go through Grafana for
+  metrics and logs, not to the backends directly, so the backends can change.
+- The tools are read only, the server has no write tools and its token is a Grafana Viewer's. Never try to change
+  Grafana, e.g. with `curl` and the token, to silence, create or change alerts, dashboards or data sources.
+- Keep queries narrow: filter on the labels you know, e.g. `cluster`, `namespace` and `pod`, and a time range around
+  what you are investigating, not days of logs.
+- Quote only what the diagnosis needs from metrics and logs in a comment, and redact credentials and personal data.
+
+### Alert issues
+
+Issues labelled `alert` are raised from a Grafana or Flux alert about the cluster this repository configures. Triage
+them like this:
+
+1. Start from the alert's runbook, its `runbook_url`, and its description and labels in the issue.
+2. Query the metrics and logs for the alert's labels and the time it fired, with the Grafana tools, and look at the
+   cluster with `kubectl` and `flux`.
+3. Check the recent merges and rollouts that could have caused it: this repository's and the app repositories'
+   merged pull requests, and the cluster's Flux Kustomizations and HelmReleases.
+4. Then do one of these:
+   - open a pull request with the fix, in this repository, or raise an issue on the repository the fix belongs in
+     with `raise-issue`
+   - comment with your diagnosis, when it needs no change, e.g. it was transient and has cleared
+   - when no repository change fixes it, e.g. it needs a human to change the cluster or a cloud resource, comment
+     with your diagnosis and the commands for a human to run, remove the `claude` label with
+     `gh issue edit <number> --remove-label claude` and say why, so a human takes it
+5. Never silence an alert, or change or remove an alert rule or its threshold, to make an issue go away. When you think
+   a rule is wrong, say why in a comment, and leave the change to a human.
 
 ## Secrets
 
