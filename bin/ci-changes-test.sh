@@ -80,7 +80,7 @@ head="$(commit .github/workflows/cd.yaml)"
 expect "${base}" "${head}" "$(outputs false false false true false false true)"
 
 base="${head}"
-head="$(commit .github/actions/claude-monitor/rerun-run)"
+head="$(commit .github/actions/claude-agent/watch-merge-runs)"
 expect "${base}" "${head}" "$(outputs false false false true true false false)"
 
 base="${head}"

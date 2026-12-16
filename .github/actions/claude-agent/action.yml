@@ -106,6 +106,7 @@ runs:
         ISSUE_TARGETS: ${{ steps.issue-tokens.outputs.issue-targets }}
         BRANCH_PREFIX: ${{ inputs.branch-prefix }}
         DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        AGENT_LABEL: ${{ inputs.label-trigger }}
       run: |
         mkdir -p "${HOME}/.local/bin" "${HOME}/.claude"
         install -m 755 "${GITHUB_ACTION_PATH}/raise-issue" "${HOME}/.local/bin/raise-issue"
@@ -118,6 +119,7 @@ runs:
           echo "CLAUDE_AGENT_ISSUE_TARGETS=${ISSUE_TARGETS}"
           echo "CLAUDE_AGENT_BRANCH_PREFIX=${BRANCH_PREFIX}"
           echo "CLAUDE_AGENT_DEFAULT_BRANCH=${DEFAULT_BRANCH}"
+          echo "CLAUDE_AGENT_LABEL=${AGENT_LABEL}"
         } >> "${GITHUB_ENV}"
         # User level instructions, Claude Code reads them as well as the repository's CLAUDE.md
         {
@@ -205,16 +207,14 @@ runs:
                 "${ISSUE_IS_PR}" == "true" && "${ISSUE_AUTHOR}" == "${AGENT_BOT}" ]]; then
           # A comment on the agent's own pull request, it's for the agent, no trigger phrase needed
           prompt="A new comment has been added to your pull request #${ISSUE_NUMBER} in ${GITHUB_REPOSITORY}. Read the conversation with
-        gh pr view ${ISSUE_NUMBER} --comments, and its reviews with pr-review-comments ${ISSUE_NUMBER}, and act on the latest comment from a human,
-        or from the Claude monitor, its comments end with <!-- claude-monitor --> and report a failed workflow run.
+        gh pr view ${ISSUE_NUMBER} --comments, and its reviews with pr-review-comments ${ISSUE_NUMBER}, and act on the latest comment from a human.
         Follow the policy in your user instructions. If it asks for a change, make it on the pull request's branch, commit and
         push to it, then reply with gh pr comment ${ISSUE_NUMBER} --body-file."
         elif [[ "${GITHUB_EVENT_NAME}" == "issue_comment" && "${COMMENT_BODY}" != *"${TRIGGER}"* &&
                 ",${ISSUE_LABELS}," == *",${LABEL},"* ]]; then
           # A comment on an issue with the label, no trigger phrase needed while the label is on it
           prompt="A new comment has been added to issue #${ISSUE_NUMBER} in ${GITHUB_REPOSITORY}, which has the ${LABEL} label. Read the
-        issue and its comments with gh issue view ${ISSUE_NUMBER} --comments, and act on the latest comment from a human,
-        or from the Claude monitor, its comments end with <!-- claude-monitor --> and report a failed workflow run.
+        issue and its comments with gh issue view ${ISSUE_NUMBER} --comments, and act on the latest comment from a human.
         Follow the policy in your user instructions, and reply with a comment on the issue, or a pull request if it asks for a change."
         fi
         {
