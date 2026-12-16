@@ -9,7 +9,11 @@ BASE_IMAGE  ?= $(if $(CORP_MIRROR),$(CORP_MIRROR)/dotnet/runtime-deps:8.0-jammy,
 EXTRA_BUILD_ARGS ?=
 BUILD_ARGS  = --build-arg BASE_IMAGE=$(BASE_IMAGE) $(EXTRA_BUILD_ARGS)
 IMAGE       ?= $(REGISTRY)/$(IMAGE_REPO)
-TAG         ?= 0.5.0
+# The image's version, in VERSION, which CI checks is bumped when the image changes, see bin/ci-arc-runner-version.sh
+TAG         ?= $(shell cat VERSION)
+# Also tag the image latest, false for a pre-release, e.g. the CD workflow's pull request builds
+LATEST      ?= true
+TAGS        = -t $(IMAGE):$(TAG) $(if $(filter true,$(LATEST)),-t $(IMAGE):latest)
 KIND_REGISTRY_PORT ?= 5001
 KIND_IMAGE ?= localhost:$(KIND_REGISTRY_PORT)/arc-runner:$(TAG)
 PLATFORMS   ?= linux/amd64
@@ -25,7 +29,7 @@ help: ## Show this help
 
 build: ## Build a single $(PLATFORMS) image locally into Docker
 	docker buildx build --load --provenance=false --platform $(PLATFORMS) $(BUILD_ARGS) \
-		-t $(IMAGE):$(TAG) -t $(IMAGE):latest .
+		$(TAGS) .
 
 builder: ## Create the multi-platform buildx builder if missing
 	@docker buildx inspect $(BUILDER) >/dev/null 2>&1 || \
@@ -42,7 +46,7 @@ login: ## Log in to $(REGISTRY) (uses CORP_REGISTRY_USER/TOKEN, or NEXUS_USER/NE
 
 push: builder ## Build for $(PLATFORMS) and push to $(REGISTRY)
 	docker buildx build --builder $(BUILDER) --platform $(PLATFORMS) $(BUILD_ARGS) --push \
-		-t $(IMAGE):$(TAG) -t $(IMAGE):latest .
+		$(TAGS) .
 
 kind-push: ## Build and push the image to the local kind registry (localhost:$(KIND_REGISTRY_PORT))
 	docker buildx build --load --provenance=false $(BUILD_ARGS) -t $(KIND_IMAGE) .

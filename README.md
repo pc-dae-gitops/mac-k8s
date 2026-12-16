@@ -205,17 +205,37 @@ Docker Desktop's VM, kind's host on a Mac, registers them. On other nodes, regis
 
 ### CI
 
-`.github/workflows/ci.yaml` runs on pull requests and pushes to any branch, on the `pc-dae-gitops-mac-k8s-runners`
-scale set. `bin/ci-changes.sh` works out what a change touches and CI runs the checks for it:
+`.github/workflows/ci.yaml` runs on pushes to any branch but `main`, and the CD workflow, below, calls it first on
+pull requests and pushes to `main`, on the `pc-dae-gitops-mac-k8s-runners` scale set. `bin/ci-changes.sh` works out
+what a change touches and CI runs the checks for it:
 
 | Change | Check |
 | --- | --- |
-| `local-cluster/apps/arc-runners` | `bin/ci-arc-runners-chart.sh`: `helm lint`, `helm template` with BuildKit off and on, through the upstream chart, `kubeconform`, and checks the sidecar is only there when it's on |
-| `images/arc-runner` | `bin/ci-arc-runner-image.sh`: `hadolint`, the pinned docker CLI and buildx downloads for amd64 and arm64, and a `docker login` without a daemon |
+| `local-cluster/apps/arc-runners` | `bin/ci-arc-runners-chart.sh`: `helm lint`, `helm template` with BuildKit off and on, through the upstream chart, `kubeconform`, and checks the sidecar is only there when it's on. `bin/ci-arc-runner-version.sh` checks `runnerImageTag` is `images/arc-runner/VERSION` |
+| `images/arc-runner` | `bin/ci-arc-runner-image.sh`: `hadolint`, the pinned docker CLI and buildx downloads for amd64 and arm64, and a `docker login` without a daemon. `bin/ci-arc-runner-version.sh`: `VERSION` is `x.y.z`, the chart's `runnerImageTag`, and raised when anything in the image but the `Makefile`, `VERSION` and Markdown changes |
 | `bin/kind-cluster.sh`, `bin/envs.sh`, `bin/lib.sh`, `bin/test`, `resources/kind*` | `shellcheck`, and `bin/test/kind-cluster-test.sh` renders the kind configuration with stub `kind`, `docker` and `kubectl` |
 | `.github/workflows`, `.github/actions` | `actionlint`, with the runner labels in `.github/actionlint.yaml` |
 | `.github/actions` | `bin/ci-claude-actions.sh`: `shellcheck` on the actions' scripts, and tests of the Claude agent's `raise-issue` and `watch-merge-runs` with a stub `gh` |
-| `bin/ci-*.sh`, `ci.yaml` | all of the above, `shellcheck` and `bin/ci-changes-test.sh` |
+| `bin/ci-*.sh`, `ci.yaml` | all of the above, `shellcheck`, `bin/ci-changes-test.sh` and `bin/ci-arc-runner-version-test.sh` |
+
+### CD
+
+`.github/workflows/cd.yaml` builds the runner image, `images/arc-runner`, for `linux/amd64` and `linux/arm64`, and
+pushes it to Docker Hub, `docker.io/paulcarltondae/arc-runner`, when `images/arc-runner` or `cd.yaml` changes. It runs
+on pull requests from this repository and pushes to `main`, calls CI first and builds only if CI passes:
+
+- A pull request pushes a pre-release, `<version>-<branch>-<yymmdd-hhmmss>`, e.g.
+  `0.5.0-claude-issue-45-arc-runner-cd-261215-171500`, a new tag for each push to its branch, so a change can be tried
+  before it merges. It isn't tagged `latest`.
+- A push to `main`, the merge, pushes the release, `<version>` and `latest`. It doesn't overwrite a version that is
+  already on Docker Hub.
+
+`<version>` is `images/arc-runner/VERSION`, which the `Makefile` tags the image with too. Raise it, and the arc-runners
+chart's `runnerImageTag`, when the image changes, CI checks both. The image job runs on the `cd-pc-dae-gitops-mac-k8s`
+scale set, which has `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN` and the BuildKit sidecar, see
+[Building images on the CD runners](#building-images-on-the-cd-runners), the other jobs on
+`pc-dae-gitops-mac-k8s-runners`. A kind cluster with the `mirror` extra can use `paulcarltondae/arc-runner:<version>`
+rather than `localhost:5001/arc-runner:<version>`, it pulls it through its Docker Hub cache, with no `make kind-push`.
 
 ## Claude agent
 
@@ -348,7 +368,8 @@ repository's workflow runs on it whichever cluster runs it. Only one cluster may
    add `.github/CODEOWNERS` to each repository naming the humans who approve, e.g. `* @paul-carlton`, as this
    repository's does: then the agent's App can't approve anyone's pull request in their place. The script warns when
    a repository has none.
-4. Build and push the runner image: `make push` for EKS, `make kind-push` for kind, in `images/arc-runner`.
+4. The CD workflow pushes the runner image to Docker Hub, see [CD](#cd). To build it by hand, `make push` or
+   `make kind-push`, for a kind cluster's local registry, in `images/arc-runner`.
 5. Add the `claude-<owner>-<repository>` apps to the cluster's apps.yaml, as in `pc-dae-gitops/aws-eks-voters`'s
    `target-cluster/apps/inputs/apps.yaml`. Run `deploy-apps.sh`, in the folder with the cluster's `.envrc`, e.g.
    `target-cluster` for EKS, with `CLAUDE_CODE_OAUTH_TOKEN` set. It writes the token to the cluster's Vault, at
