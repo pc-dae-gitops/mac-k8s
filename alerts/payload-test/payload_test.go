@@ -1,4 +1,4 @@
-// Renders the github-alerts contact point's custom payload, ../grafana/contact-point.yaml, with Grafana's own alerting
+// Renders the first contact point's custom payload, ../grafana/contact-point.yaml, with Grafana's own alerting
 // library, the code Grafana's webhook notifier runs, and checks it is the repository_dispatch request GitHub expects.
 // Writes each rendered request to $PAYLOAD_OUT/<case>.json when set, bin/ci-alert-issues.sh passes them to
 // alert_issues.py's tests.
@@ -33,8 +33,7 @@ type provisioning struct {
 				Method  string            `yaml:"httpMethod"`
 				Headers map[string]string `yaml:"headers"`
 				Payload struct {
-					Template string            `yaml:"template"`
-					Vars     map[string]string `yaml:"vars"`
+					Template string `yaml:"template"`
 				} `yaml:"payload"`
 			} `yaml:"settings"`
 		} `yaml:"receivers"`
@@ -45,7 +44,6 @@ type dispatch struct {
 	EventType     string `json:"event_type"`
 	ClientPayload struct {
 		Source   string `json:"source"`
-		Repo     string `json:"repo"`
 		Group    string `json:"group"`
 		Receiver string `json:"receiver"`
 		Status   string `json:"status"`
@@ -78,43 +76,37 @@ func TestContactPointPayload(t *testing.T) {
 	cases := []struct {
 		name        string
 		groupLabels model.LabelSet
-		vars        map[string]string
 		alerts      []*types.Alert
-		wantRepo    string
 		wantStatus  []string
 	}{
 		{
 			name:        "firing",
-			groupLabels: model.LabelSet{"alertname": "KubePodCrashLooping", "repo": "pc-dae-voters/voters"},
+			groupLabels: model.LabelSet{"alertname": "KubePodCrashLooping", "cluster": "voters", "namespace": "voters"},
 			alerts: []*types.Alert{{Alert: model.Alert{
-				Labels: model.LabelSet{"alertname": "KubePodCrashLooping", "namespace": "voters",
-					"pod": "voters-api-0", "repo": "pc-dae-voters/voters"},
+				Labels: model.LabelSet{"alertname": "KubePodCrashLooping", "cluster": "voters", "namespace": "voters",
+					"pod": "voters-api-0"},
 				Annotations:  model.LabelSet{"summary": "Pod is crash looping", "description": "Restarted 5 times\nsee @someone"},
 				StartsAt:     start,
 				GeneratorURL: "https://grafana.example.com/alerting/grafana/abc/view",
 			}}},
-			wantRepo:   "pc-dae-voters/voters",
 			wantStatus: []string{"firing"},
 		},
 		{
-			name:        "resolved-default-repo",
-			groupLabels: model.LabelSet{"alertname": "NodeNotReady"},
+			name:        "resolved-grouped",
+			groupLabels: model.LabelSet{"alertname": "NodeNotReady", "cluster": "voters"},
 			alerts: []*types.Alert{
-				{Alert: model.Alert{Labels: model.LabelSet{"alertname": "NodeNotReady", "node": "a"},
+				{Alert: model.Alert{Labels: model.LabelSet{"alertname": "NodeNotReady", "cluster": "voters", "node": "a"},
 					StartsAt: start, EndsAt: start.Add(time.Minute)}},
-				{Alert: model.Alert{Labels: model.LabelSet{"alertname": "NodeNotReady", "node": "b"},
+				{Alert: model.Alert{Labels: model.LabelSet{"alertname": "NodeNotReady", "cluster": "voters", "node": "b"},
 					StartsAt: start, EndsAt: start.Add(time.Minute)}},
 			},
-			wantRepo:   "",
 			wantStatus: []string{"resolved", "resolved"},
 		},
 		{
-			name:        "vars-repo",
+			name:        "no-cluster-label",
 			groupLabels: model.LabelSet{"alertname": "DatasourceNoData"},
-			vars:        map[string]string{"repo": "pc-dae-gitops/mac-k8s"},
 			alerts: []*types.Alert{{Alert: model.Alert{Labels: model.LabelSet{"alertname": "DatasourceNoData"},
 				StartsAt: start}}},
-			wantRepo:   "pc-dae-gitops/mac-k8s",
 			wantStatus: []string{"firing"},
 		},
 	}
@@ -123,16 +115,12 @@ func TestContactPointPayload(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			tmpl := templates.ForTests(t)
 			tmpl.ExternalURL, _ = url.Parse("https://grafana.example.com")
-			vars := r.Settings.Payload.Vars
-			if c.vars != nil {
-				vars = c.vars
-			}
 			sender := receivers.MockNotificationService()
 			n := webhook.New(webhook.Config{
 				URL:          r.Settings.URL,
 				HTTPMethod:   r.Settings.Method,
 				ExtraHeaders: r.Settings.Headers,
-				Payload:      webhook.CustomPayload{Template: r.Settings.Payload.Template, Vars: vars},
+				Payload:      webhook.CustomPayload{Template: r.Settings.Payload.Template},
 			}, receivers.Metadata{}, tmpl, sender, &images.UnavailableProvider{}, log.NewNopLogger(), 1)
 
 			// The clock is after the resolved alerts' EndsAt and before the firing ones'
@@ -143,7 +131,7 @@ func TestContactPointPayload(t *testing.T) {
 			}
 			ctx := notify.WithGroupKey(context.Background(), "{}/{}:"+c.groupLabels.String())
 			ctx = notify.WithGroupLabels(ctx, c.groupLabels)
-			ctx = notify.WithReceiverName(ctx, "github-alerts")
+			ctx = notify.WithReceiverName(ctx, "github-aws-eks-voters")
 			if ok, err := n.Notify(ctx, c.alerts...); err != nil || !ok {
 				t.Fatalf("Notify: %v %v", ok, err)
 			}
@@ -165,10 +153,11 @@ func TestContactPointPayload(t *testing.T) {
 			if d.EventType != "grafana-alert" || d.ClientPayload.Source != "grafana" {
 				t.Errorf("event_type %q, source %q", d.EventType, d.ClientPayload.Source)
 			}
-			if d.ClientPayload.Repo != c.wantRepo {
-				t.Errorf("repo %q, want %q", d.ClientPayload.Repo, c.wantRepo)
+			// The repository is the one the contact point's url dispatches to, the payload doesn't choose it
+			if _, ok := cp["repo"]; ok {
+				t.Errorf("client_payload has a repo, the configuration repository the url names handles the alert")
 			}
-			if d.ClientPayload.Group == "" || d.ClientPayload.Receiver != "github-alerts" {
+			if d.ClientPayload.Group == "" || d.ClientPayload.Receiver != "github-aws-eks-voters" {
 				t.Errorf("group %q, receiver %q", d.ClientPayload.Group, d.ClientPayload.Receiver)
 			}
 			if len(d.ClientPayload.Alerts) != len(c.wantStatus) {

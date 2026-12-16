@@ -5,11 +5,11 @@
 #   library, alerts/payload-test, and checks it is the repository_dispatch request GitHub expects
 # - tests .github/actions/alert-issues/alert_issues.py against a stub GitHub API, and on the rendered payloads
 # - validates the Flux Provider and Alert, alerts/flux, with kubeconform against the Flux CRD schemas
-# - lints the alerts repository's workflow, alerts/alerts-repo-workflow.yaml, with actionlint
+# - lints the configuration repositories' alerts workflow, alerts/config-repo-workflow.yaml, with actionlint
 # - checks the alert workflows run on self-hosted runners, not GitHub-hosted ones
 # Needs Go and Python 3, installs kubeconform and actionlint with bin/ci-tools.sh.
 # Usage: bin/ci-alert-issues.sh
-# Version: 1.1
+# Version: 1.2
 
 set -euo pipefail
 
@@ -44,15 +44,15 @@ echo "--- kubeconform the Flux Provider and Alert"
 kubeconform -strict -summary -schema-location default -schema-location "${CRD_SCHEMAS}" \
     "${ROOT_DIR}/alerts/flux" || fail "kubeconform alerts/flux"
 
-echo "--- actionlint the alerts repository's workflow"
+echo "--- actionlint the configuration repositories' alerts workflow"
 # actionlint only lints files in a .github/workflows directory
 mkdir -p "${work}/repo/.github/workflows"
-cp "${ROOT_DIR}/alerts/alerts-repo-workflow.yaml" "${work}/repo/.github/workflows/alerts.yaml"
-(cd "${work}/repo" && git init -q && actionlint) || fail "actionlint alerts/alerts-repo-workflow.yaml"
+cp "${ROOT_DIR}/alerts/config-repo-workflow.yaml" "${work}/repo/.github/workflows/alerts.yaml"
+(cd "${work}/repo" && git init -q && actionlint) || fail "actionlint alerts/config-repo-workflow.yaml"
 
 echo "--- Check the alert workflows run on self-hosted runners"
 # Every workflow runs on the self-hosted runner scale sets, never on GitHub-hosted runners
-for workflow in "${ROOT_DIR}/.github/workflows/alert-issues.yaml" "${ROOT_DIR}/alerts/alerts-repo-workflow.yaml"; do
+for workflow in "${ROOT_DIR}/.github/workflows/alert-issues.yaml" "${ROOT_DIR}/alerts/config-repo-workflow.yaml"; do
     if grep -nE 'runs-on:.*(ubuntu|windows|macos)-' "${workflow}"; then
         fail "${workflow#"${ROOT_DIR}/"} runs on a GitHub-hosted runner"
     fi

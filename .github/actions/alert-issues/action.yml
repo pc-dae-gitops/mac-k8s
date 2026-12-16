@@ -2,8 +2,9 @@ name: Alert issues
 description: >-
   Turns the alerts in a repository_dispatch event, from Grafana or Flux, into issues for the Claude agent: opens an
   issue for a new alert, comments while it is still firing and closes the issue when it resolves. The issues are opened
-  by the Claude agent's GitHub App, so they start the agent. Used by the reusable workflow
-  .github/workflows/alert-issues.yaml, see alerts/README.md in pc-dae-gitops/mac-k8s.
+  by the Claude agent's GitHub App, so they start the agent, on the repository the events were sent to, the cluster's
+  configuration repository. Used by the reusable workflow .github/workflows/alert-issues.yaml, see alerts/README.md in
+  pc-dae-gitops/mac-k8s.
 
 inputs:
   app-id:
@@ -12,13 +13,6 @@ inputs:
   app-private-key:
     description: The Claude agent GitHub App's private key
     required: true
-  default-repo:
-    description: owner/repo, the repository for alerts without a repo label or Flux repo metadata
-    required: true
-  allowed-repos:
-    description: owner/repo repositories alerts may also be raised on, separated by spaces or newlines
-    required: false
-    default: ""
   alert-label:
     description: The label on the issues it raises, which it uses to find them again
     required: false
@@ -39,14 +33,6 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Work out the repository the alerts are for
-      id: target
-      shell: bash
-      env:
-        DEFAULT_REPO: ${{ inputs.default-repo }}
-        ALLOWED_REPOS: ${{ inputs.allowed-repos }}
-      run: python3 -I "${GITHUB_ACTION_PATH}/alert_issues.py" target | tee -a "${GITHUB_OUTPUT}"
-
     # Issues opened with GITHUB_TOKEN don't start other workflows, the agent's App's issues start the agent
     - name: Get the agent's token for the repository
       id: app-token
@@ -54,8 +40,8 @@ runs:
       with:
         app-id: ${{ inputs.app-id }}
         private-key: ${{ inputs.app-private-key }}
-        owner: ${{ steps.target.outputs.owner }}
-        repositories: ${{ steps.target.outputs.name }}
+        owner: ${{ github.repository_owner }}
+        repositories: ${{ github.event.repository.name }}
         permission-issues: write
         permission-pull-requests: read
 
@@ -63,7 +49,7 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ steps.app-token.outputs.token }}
-        TARGET_REPO: ${{ steps.target.outputs.repo }}
+        TARGET_REPO: ${{ github.repository }}
         ALERT_LABEL: ${{ inputs.alert-label }}
         AGENT_LABEL: ${{ inputs.agent-label }}
         CLOSE_ON_RESOLVE: ${{ inputs.close-on-resolve }}

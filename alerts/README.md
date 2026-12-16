@@ -4,37 +4,51 @@
 # Alerts to issues
 
 Alerts become GitHub issues for the Claude agent, which investigates them and fixes them with pull requests. There is
-no service to run in the cluster:
+no service to run in the cluster and no repository in between: alerts go straight to the configuration repository of
+the cluster they are about.
 
 ```text
-Grafana alert rules ──webhook, custom payload──┐
-                                                ├─> repository_dispatch on the alerts repository
-Flux notification-controller ──githubdispatch──┘        │
-                                                        v
-        alerts.yaml ─> mac-k8s .github/workflows/alert-issues.yaml (the alerts repository's self-hosted runners)
-                                                        │  the Claude agent's GitHub App
-                                                        v
-                         issue on aws-eks-voters, voters, ... labelled alert and claude ─> the Claude agent
+Grafana alert rules ──webhook, custom payload, contact point chosen by the cluster label──┐
+                                                                                            ├─> repository_dispatch on
+Flux notification-controller ──githubdispatch, to its own cluster's repository────────────┘   the configuration repository
+                                                                                                    │
+                  .github/workflows/alerts.yaml ─> mac-k8s .github/workflows/alert-issues.yaml       │
+                  (the repository's self-hosted runners, on the Kind cluster)  <────────────────────┘
+                                                                    │  the Claude agent's GitHub App
+                                                                    v
+                  issue on the configuration repository, labelled alert and claude ─> the Claude agent there,
+                  which raises issues on other repositories, e.g. pc-dae-voters/voters, when the fix belongs there
 ```
 
 - **Grafana** does the detection, and the timing: a rule's pending period and the notification policy's `group_wait`
   delay raising an alert, `repeat_interval` repeats it while it fires, a rule's keep firing for delays its resolution.
 - **Flux** reports failed reconciliations directly, with no metrics needed.
-- **The workflow** turns each alert into an issue: it opens one for a new alert, comments while the alert is still
-  firing, and closes the issue when it resolves.
-- **The agent** does the diagnosis. Its workflow starts on issues its own App opens, and ignores its App's later
-  comments and closing, so the status updates don't restart it.
+- **The workflow** turns each alert into an issue on the repository the event was sent to: it opens one for a new
+  alert, comments while the alert is still firing, and closes the issue when it resolves.
+- **The agent** does the diagnosis, and decides what to do: fix the configuration, or raise an issue on the repository
+  the fix belongs in, e.g. an application's. Its workflow starts on issues its own App opens, and ignores its App's
+  later comments and closing, so the status updates don't restart it.
+
+## Which repository an alert goes to
+
+Every metric and log already has a `cluster` label: VictoriaMetrics' `externalLabels` and Loki's `clusterName` in
+pc-dae/observability, from the OTel `k8s.cluster.name` attribute. So nothing needs adding to the telemetry. The mapping
+from cluster to configuration repository is in Grafana's notification policy, not in the payload template: there is one
+contact point per configuration repository, whose URL names it, and the notification policy routes each
+`cluster`, or each environment with a regular expression, to its repository's contact point. Alerts without a
+`cluster` label, e.g. a rule's No data or Error alerts, go to the policy's default, e.g. a dev environment's
+repository. Flux needs no mapping: each cluster's `Provider` points at its own configuration repository.
 
 ## Files
 
 | File | Purpose |
 | --- | --- |
-| [`grafana/contact-point.yaml`](grafana/contact-point.yaml) | Grafana provisioning: the `github-alerts` webhook contact point, whose custom payload is the `repository_dispatch` request. Needs Grafana 12 or later |
-| [`grafana/notification-policy.yaml`](grafana/notification-policy.yaml) | Grafana provisioning: sends every alert to `github-alerts`, grouped by `repo`, with the raise, repeat and resolve timings |
-| [`flux/provider.yaml`](flux/provider.yaml) | A Flux `githubdispatch` `Provider` and `Alert` for the sources, Kustomizations and HelmReleases |
-| [`alerts-repo-workflow.yaml`](alerts-repo-workflow.yaml) | The alerts repository's workflow, `.github/workflows/alerts.yaml` there |
+| [`grafana/contact-point.yaml`](grafana/contact-point.yaml) | Grafana provisioning: the `github-aws-eks-voters` webhook contact point, whose custom payload is the `repository_dispatch` request. Copy it for each configuration repository. Needs Grafana 12 or later |
+| [`grafana/notification-policy.yaml`](grafana/notification-policy.yaml) | Grafana provisioning: routes each cluster's alerts to its configuration repository's contact point, grouped by `cluster`, with the raise, repeat and resolve timings |
+| [`flux/provider.yaml`](flux/provider.yaml) | A Flux `githubdispatch` `Provider` and `Alert` for the sources, Kustomizations and HelmReleases, sending to the cluster's own configuration repository |
+| [`config-repo-workflow.yaml`](config-repo-workflow.yaml) | A configuration repository's alerts workflow, `.github/workflows/alerts.yaml` there |
 | [`payload-test`](payload-test) | Renders the contact point's payload with Grafana's alerting library, the code Grafana runs |
-| [`../.github/workflows/alert-issues.yaml`](../.github/workflows/alert-issues.yaml) | The reusable workflow the alerts repository calls |
+| [`../.github/workflows/alert-issues.yaml`](../.github/workflows/alert-issues.yaml) | The reusable workflow a configuration repository's alerts workflow calls |
 | [`../.github/actions/alert-issues`](../.github/actions/alert-issues) | Its action, `alert_issues.py`, and the script's tests |
 
 ## What happens to an alert
@@ -57,44 +71,40 @@ room.
 Flux error events fire, and its info events with a reason ending `Succeeded` or `Ready`, e.g.
 `ReconciliationSucceeded`, resolve. Other Flux info events are ignored.
 
-The issue asks the agent to investigate and fix the cause, and allows it to judge: to say the alert is transient,
-already being fixed or not worth a change, or to remove the `claude` label when a human should look at it.
+The issue asks the agent to investigate and fix the cause, or raise an issue on the repository the fix belongs in, and
+allows it to judge: to say the alert is transient, already being fixed or not worth a change, or to remove the `claude`
+label when a human should look at it.
 
 **Duplicates.** The workflow's concurrency group is the Grafana notification group, or the Flux object, so two
 notifications for the same alert are handled one after the other and the second finds the first's issue. GitHub keeps
 at most one pending run per group: a newer notification replaces a pending one, which is safe because Grafana's
 notification for a group carries the latest state of all its alerts.
 
-**Routing.** An alert goes to the repository in its `repo` label, or the contact point's `repo` variable, or for Flux
-the `Alert`'s `eventMetadata.repo`, else the workflow's `default-repo`. The repository must be `default-repo` or one of
-`allowed-repos`, so whoever can send events can't raise issues anywhere else. The notification policy groups by `repo`,
-so a notification is for one repository.
-
 ## Set up
 
-These are for a human, the agent can't create repositories, secrets or tokens.
+These are for a human, the agent can't create secrets or tokens. For each configuration repository, e.g.
+`pc-dae-gitops/aws-eks-voters`:
 
-1. **The alerts repository.** Create an empty repository, e.g. `pc-dae-gitops/alerts`, and add
-   `alerts-repo-workflow.yaml` as `.github/workflows/alerts.yaml`. Set its `default-repo` and `allowed-repos`.
-   Give it the `CLAUDE_AGENT_APP_ID` and `CLAUDE_AGENT_APP_PRIVATE_KEY` secrets, as for the agent's repositories. A
-   separate repository means the token Grafana and Flux hold can only write to it, not to the configuration repository.
-2. **The runner scale set.** The workflow runs on the alerts repository's self-hosted runners,
-   `<owner>-<repository>-runners`, e.g. `pc-dae-gitops-alerts-runners`, or the scale set in its `runner` input, never
-   on GitHub-hosted runners. Add the scale set to the `apps.yaml` of the cluster that runs the agent's runners, the
-   Kind cluster, like the other repositories' `*-local-runners` apps, with the alerts repository as `githubConfigUrl`,
-   and install the runners' GitHub App on the alerts repository. The job only calls the GitHub API, so the scale set
-   needs no `clusterReader`, `envFromSecrets` or BuildKit.
-3. **The Claude agent App** must be installed on every repository alerts are raised on, with Issues read and write and
-   Pull requests read, as it is for the agent. The workflow mints a token for one repository per run.
-4. **The token for Grafana and Flux.** A fine-grained personal access token, or one owned by a machine user, with
-   Contents read and write on the alerts repository only, which `repository_dispatch` needs. App tokens expire after
-   an hour, so Grafana can't hold one. Put it in Vault, and from there in the `GITHUB_ALERTS_TOKEN` environment
-   variable of Grafana and the `token` key of the `github-alerts` secret in `flux-system`.
-5. **Grafana.** Provision `grafana/contact-point.yaml` and `grafana/notification-policy.yaml`, with the alerts
-   repository in the contact point's `url`, and alert rules, see below. Add a `repo` label to rules whose alerts belong
-   to another repository, e.g. the voters app's.
-6. **Flux.** Apply `flux/provider.yaml` with the alerts repository's `address` and the `repo` for the cluster's
-   configuration repository.
+1. **The alerts workflow.** Add `config-repo-workflow.yaml` as `.github/workflows/alerts.yaml`. The repository already
+   has the `CLAUDE_AGENT_APP_ID` and `CLAUDE_AGENT_APP_PRIVATE_KEY` secrets for the agent, and the Claude agent App,
+   with Issues read and write and Pull requests read, which the workflow needs.
+2. **The runner scale set.** The workflow runs on the repository's own self-hosted runners,
+   `<owner>-<repository>-runners`, e.g. `pc-dae-gitops-aws-eks-voters-runners`, or the scale set in its `runner`
+   input, never on GitHub-hosted runners. That scale set already runs on the Kind cluster, which runs the agent's
+   runners and isn't a cluster being watched. The job only calls the GitHub API, so it needs no `clusterReader`,
+   `envFromSecrets` or BuildKit.
+3. **The token for Grafana and Flux.** A fine-grained personal access token, or one owned by a machine user, with
+   Contents read and write on the configuration repositories only, which `repository_dispatch` needs. App tokens
+   expire after an hour, so Grafana can't hold one. Put it in Vault, and from there in the `GITHUB_ALERTS_TOKEN`
+   environment variable of Grafana and the `token` key of the `github-alerts` secret in `flux-system`. **Contents
+   write also lets the token push branches and tags to those repositories**, not only send events: the default
+   branch's ruleset still stops it changing the default branch, and every change still needs a human's review, but
+   keep the token to the repositories alerts go to, and rotate it like any other credential. A separate repository
+   for the events would avoid this, at the cost of another repository and workflow.
+4. **Grafana.** Provision `grafana/contact-point.yaml`, one contact point per configuration repository, with its
+   `url`, and `grafana/notification-policy.yaml`, with a route per cluster or environment, and alert rules, see below.
+5. **Flux.** In each cluster, apply `flux/provider.yaml` with the cluster's configuration repository as the
+   `Provider`'s `address`. `${clusterName}` is substituted from `cluster-config`.
 
 The Grafana, Flux and rule changes belong in the configuration repository, and the observability charts.
 
@@ -128,6 +138,6 @@ bin/ci-alert-issues.sh
 ```
 
 renders the payload with Grafana's library, `alerts/payload-test`, tests `alert_issues.py` against a stub GitHub API
-and on the rendered payloads, checks the Flux manifests with `kubeconform` and the alerts repository's workflow with
-`actionlint`. CI runs it when any of these files change. `payload-test` pins Grafana's alerting library in its
+and on the rendered payloads, checks the Flux manifests with `kubeconform` and the configuration repositories' alerts
+workflow with `actionlint`. CI runs it when any of these files change. `payload-test` pins Grafana's alerting library in its
 `go.mod`, update it with Grafana.

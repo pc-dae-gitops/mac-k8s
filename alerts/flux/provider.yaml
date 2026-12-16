@@ -1,7 +1,9 @@
-# Flux notification-controller: sends failed reconciliations to the alerts repository as repository_dispatch events,
-# see alerts/README.md. The workflow raises an issue for an error event and closes it when the object next reconciles
-# successfully. The github-alerts secret's token key holds the same fine-grained token as Grafana's, Contents read and
-# write on the alerts repository only.
+# Flux notification-controller: sends failed reconciliations straight to the cluster's configuration repository as
+# repository_dispatch events, see alerts/README.md. Its alerts workflow raises an issue for an error event, and closes
+# it when the object next reconciles successfully. The github-alerts secret's token key holds the same fine-grained
+# token as Grafana's, Contents read and write on the configuration repositories only. Set address to the repository
+# the cluster's configuration comes from. ${clusterName} is the cluster's name, its Grafana cluster label, substituted
+# by the Kustomization's postBuild from cluster-config, as for the configuration repository's other manifests.
 apiVersion: notification.toolkit.fluxcd.io/v1beta3
 kind: Provider
 metadata:
@@ -9,7 +11,7 @@ metadata:
   namespace: flux-system
 spec:
   type: githubdispatch
-  address: https://github.com/pc-dae-gitops/alerts
+  address: https://github.com/pc-dae-gitops/aws-eks-voters
   secretRef:
     name: github-alerts
 ---
@@ -42,6 +44,6 @@ spec:
     - "stored artifact"
     - "no changes since last reconcil"
     - "^Health check passed"
-  # The repository the issues go to, the workflow's default-repo when not set
+  # The cluster, in the issue's title and metadata, so the agent knows which cluster to look at
   eventMetadata:
-    repo: pc-dae-gitops/aws-eks-voters
+    cluster: ${clusterName}

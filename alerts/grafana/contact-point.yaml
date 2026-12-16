@@ -1,19 +1,21 @@
-# Grafana alerting provisioning: a webhook contact point that sends alerts to the alerts repository as
-# repository_dispatch events, see alerts/README.md. Its workflow calls .github/workflows/alert-issues.yaml, which raises
-# the issues for the Claude agent. Needs Grafana 12 or later, for the custom payload.
-# GITHUB_ALERTS_TOKEN: a fine-grained token with Contents read and write on the alerts repository only, from a secret in
-# Grafana's environment. Grafana expands $VAR in provisioning files.
+# Grafana alerting provisioning: a webhook contact point per configuration repository, which sends alerts straight to
+# that repository as repository_dispatch events, see alerts/README.md. Its alerts workflow, alerts/config-repo-workflow.yaml,
+# calls .github/workflows/alert-issues.yaml, which raises the issues there for the Claude agent. The notification policy,
+# notification-policy.yaml, picks the contact point from the alert's cluster label. Needs Grafana 12 or later, for the
+# custom payload. For another repository, e.g. a prod environment's, copy the contact point with its name, uid and url.
+# GITHUB_ALERTS_TOKEN: a fine-grained token with Contents read and write on the configuration repositories only, from a
+# secret in Grafana's environment. Grafana expands $VAR in provisioning files.
 # alerts/payload-test renders the payload template with Grafana's own alerting library, CI runs it.
 apiVersion: 1
 contactPoints:
   - orgId: 1
-    name: github-alerts
+    name: github-aws-eks-voters
     receivers:
-      - uid: github-alerts
+      - uid: github-aws-eks-voters
         type: webhook
         disableResolveMessage: false
         settings:
-          url: https://api.github.com/repos/pc-dae-gitops/alerts/dispatches
+          url: https://api.github.com/repos/pc-dae-gitops/aws-eks-voters/dispatches
           httpMethod: POST
           # GitHub allows 10 top level client_payload properties, the alerts are in one, this keeps the event small
           maxAlerts: 10
@@ -23,9 +25,6 @@ contactPoints:
             Accept: application/vnd.github+json
             X-GitHub-Api-Version: "2022-11-28"
           payload:
-            vars:
-              # The repository for alerts without a repo label, empty for the workflow's default-repo
-              repo: ""
             template: |-
               {{- $alerts := coll.Slice -}}
               {{- range .Alerts -}}
@@ -46,7 +45,6 @@ contactPoints:
                     "event_type" "grafana-alert"
                     "client_payload" (coll.Dict
                       "source" "grafana"
-                      "repo" (or .GroupLabels.repo .Vars.repo)
                       "group" .GroupKey
                       "receiver" .Receiver
                       "status" .Status

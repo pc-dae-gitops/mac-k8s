@@ -110,9 +110,9 @@ def handler_for(stub):
     return Handler
 
 
-def grafana(*alerts, repo=None):
+def grafana(*alerts):
     return {"action": "grafana-alert", "client_payload": {
-        "source": "grafana", "repo": repo or "", "group": "g", "receiver": "github-alerts", "alerts": list(alerts)}}
+        "source": "grafana", "group": "g", "receiver": "github-aws-eks-voters", "alerts": list(alerts)}}
 
 
 def galert(fp, status="firing", **labels):
@@ -122,10 +122,10 @@ def galert(fp, status="firing", **labels):
             "generatorURL": "https://grafana.example.com/alerting/x/view", "silenceURL": "javascript:alert(1)"}
 
 
-def flux(severity, reason, name="apps", repo=None):
+def flux(severity, reason, name="apps", cluster=None):
     meta = {"revision": "main@sha1:abc"}
-    if repo:
-        meta["repo"] = repo
+    if cluster:
+        meta["cluster"] = cluster
     return {"action": f"Kustomization/{name}.flux-system", "client_payload": {
         "involvedObject": {"kind": "Kustomization", "namespace": "flux-system", "name": name},
         "severity": severity, "reason": reason, "message": "kustomize build failed", "metadata": meta,
@@ -229,6 +229,14 @@ class AlertIssuesTest(unittest.TestCase):
         self.assertEqual(self.handle(flux("info", "Progressing")), [])
         self.assertEqual(self.handle(flux("info", "ReconciliationSucceeded"))[0][0], "closed")
 
+    def test_flux_cluster_in_title(self):
+        self.handle(flux("error", "BuildFailed", cluster="voters"))
+        self.assertIn("flux-system/apps is failing on voters: BuildFailed", self.stub.issues[0]["title"])
+
+    def test_issue_lets_the_agent_raise_issues_elsewhere(self):
+        self.handle(grafana(galert("eeee000000000001")))
+        self.assertIn("raise an issue there", self.stub.issues[0]["body"])
+
     def test_flux_info_without_issue(self):
         self.assertEqual(self.handle(flux("info", "ReconciliationSucceeded"))[0][0], "ignored")
 
@@ -237,39 +245,44 @@ class AlertIssuesTest(unittest.TestCase):
             ai.parse({"action": "x", "client_payload": {"foo": 1}})
 
 
-class TargetTest(unittest.TestCase):
-    def test_default(self):
-        self.assertEqual(ai.target(grafana(galert("a1")), REPO, []), REPO)
+class CliTest(unittest.TestCase):
+    """alert_issues.py handle, as the action runs it, raises the issues on the repository the event was sent to."""
 
-    def test_repo_label_allowed(self):
-        self.assertEqual(ai.target(grafana(galert("a1"), repo="pc-dae-voters/voters"), REPO,
-                                   ["pc-dae-voters/voters"]), "pc-dae-voters/voters")
-
-    def test_repo_not_allowed(self):
-        with self.assertRaises(ValueError):
-            ai.target(grafana(galert("a1"), repo="evil/repo"), REPO, ["pc-dae-voters/voters"])
-
-    def test_flux_metadata(self):
-        self.assertEqual(ai.target(flux("error", "x", repo="pc-dae-gitops/mac-k8s"), REPO, ["pc-dae-gitops/mac-k8s"]),
-                         "pc-dae-gitops/mac-k8s")
-
-    def test_ignored_flux_event_still_has_a_target(self):
-        self.assertEqual(ai.target(flux("info", "Progressing"), REPO, []), REPO)
-
-    def test_cli(self):
+    def setUp(self):
+        self.stub = Stub()
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(self.stub))
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-            json.dump(grafana(galert("a1"), repo="pc-dae-voters/voters"), f)
-        env = dict(os.environ, GITHUB_EVENT_PATH=f.name, DEFAULT_REPO=REPO, ALLOWED_REPOS="pc-dae-voters/voters")
-        out = subprocess.run([sys.executable, "-I", os.path.join(HERE, "alert_issues.py"), "target"],
-                             env=env, capture_output=True, text=True)
+            json.dump(grafana(galert("ffff000000000001")), f)
+        self.event = f.name
+        self.env = dict(os.environ, GITHUB_EVENT_PATH=f.name, GH_TOKEN="test-token", GITHUB_REPOSITORY=REPO,
+                        GITHUB_API_URL=f"http://127.0.0.1:{self.server.server_port}")
+        self.env.pop("TARGET_REPO", None)
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        os.unlink(self.event)
+
+    def run_cli(self, *args):
+        return subprocess.run([sys.executable, "-I", os.path.join(HERE, "alert_issues.py"), *args],
+                              env=self.env, capture_output=True, text=True)
+
+    def test_handle_raises_on_the_calling_repository(self):
+        out = self.run_cli("handle")
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertEqual(out.stdout, "repo=pc-dae-voters/voters\nowner=pc-dae-voters\nname=voters\n")
-        env["ALLOWED_REPOS"] = ""
-        out = subprocess.run([sys.executable, "-I", os.path.join(HERE, "alert_issues.py"), "target"],
-                             env=env, capture_output=True, text=True)
+        self.assertEqual(out.stdout.strip(), "opened ffff000000000001 #100")
+        self.assertTrue(all(c[1].startswith(f"/repos/{REPO}/") for c in self.stub.calls), self.stub.calls)
+
+    def test_invalid_repository_fails(self):
+        self.env["GITHUB_REPOSITORY"] = "not a repo"
+        out = self.run_cli("handle")
         self.assertEqual(out.returncode, 1)
         self.assertIn("::error::", out.stderr)
-        os.unlink(f.name)
+        self.assertEqual(self.stub.calls, [])
+
+    def test_usage(self):
+        self.assertEqual(self.run_cli("target").returncode, 2)
 
 
 class RenderedPayloadTest(unittest.TestCase):
@@ -291,8 +304,6 @@ class RenderedPayloadTest(unittest.TestCase):
                 self.assertRegex(a.fingerprint, r"^[0-9a-f]{16}$")
                 self.assertIn(a.status, ("firing", "resolved"))
                 self.assertTrue(a.title.startswith("Alert "), a.title)
-            repo = request["client_payload"]["repo"] or REPO
-            self.assertEqual(ai.target(event, REPO, [repo]), repo)
 
 
 if __name__ == "__main__":

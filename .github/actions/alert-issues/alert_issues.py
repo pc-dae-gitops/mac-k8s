@@ -16,19 +16,17 @@ It opens no new issue while MAX_OPEN_ISSUES alert issues are open, so an alert s
 Each issue's body holds the alert's fingerprint in an HTML comment, which finds it again. Only the standard library is
 used, so it runs on any runner with Python 3.
 
+The issues are raised on the repository the events were sent to, the cluster's configuration repository. The agent
+there diagnoses the alert, and raises issues on other repositories, e.g. an application's, when the fix belongs there.
+
 Usage:
-  alert_issues.py target   prints repo=<owner/repo>, owner=<owner> and name=<repo> lines, for $GITHUB_OUTPUT: the
-                           repository the event's alerts are for, its repo setting, else DEFAULT_REPO. Fails unless the
-                           repository is in ALLOWED_REPOS
   alert_issues.py handle   raises, updates and closes the issues on TARGET_REPO
 
 Environment:
   GITHUB_EVENT_PATH  the repository_dispatch event
   GITHUB_API_URL     default https://api.github.com
-  GH_TOKEN           handle: a token that can write issues and read pull requests on TARGET_REPO
-  DEFAULT_REPO       target: the repository for events without a repo setting
-  ALLOWED_REPOS      target: space separated owner/repo repositories alerts may go to, DEFAULT_REPO is always allowed
-  TARGET_REPO        handle: the repository, from target
+  GH_TOKEN           a token that can write issues and read pull requests on TARGET_REPO
+  TARGET_REPO        owner/repo, the repository the events were sent to, default GITHUB_REPOSITORY
   ALERT_LABEL        default alert
   AGENT_LABEL        default claude
   CLOSE_ON_RESOLVE   default true
@@ -44,12 +42,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "1.0"
+VERSION = "2.0"
 
 MARKER = "<!-- alert-fingerprint: {} -->"
 MARKER_RE = re.compile(r"<!-- alert-fingerprint: ([A-Za-z0-9_.:-]{1,128}) -->")
 FINGERPRINT_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
-REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 # Flux reasons that mean an object it reported an error for has recovered
 FLUX_RECOVERED = re.compile(r"(Succeeded|Ready)$")
 MAX_TITLE = 200
@@ -57,13 +54,12 @@ MAX_BODY = 60000
 
 
 class Alert:
-    def __init__(self, source, fingerprint, status, title, details, repo=None):
+    def __init__(self, source, fingerprint, status, title, details):
         self.source = source
         self.fingerprint = fingerprint
         self.status = status  # firing or resolved
         self.title = title
         self.details = details  # Markdown, for the issue and comments
-        self.repo = repo
 
 
 def text(value, limit=500):
@@ -137,7 +133,7 @@ def grafana_alerts(payload):
         other = {k: v for k, v in annotations.items() if k not in ("summary", "description")}
         if other:
             details += ["", "**Annotations**", "", table(other)]
-        alerts.append(Alert("grafana", fingerprint, status, title, "\n".join(details), payload.get("repo")))
+        alerts.append(Alert("grafana", fingerprint, status, title, "\n".join(details)))
     return alerts
 
 
@@ -158,7 +154,9 @@ def flux_alerts(payload, event_type):
     key = f"{kind}/{namespace}/{name}"
     fingerprint = "flux-" + hashlib.sha256(key.encode()).hexdigest()[:16]
     metadata = payload.get("metadata") or {}
-    title = f"Flux {kind} {namespace}/{name} is failing" + (f": {reason}" if reason else "")
+    cluster = metadata.get("cluster") or ""
+    title = (f"Flux {kind} {namespace}/{name} is failing" + (f" on {cluster}" if cluster else "")
+             + (f": {reason}" if reason else ""))
     details = [
         f"**Source:** Flux {text(payload.get('reportingController'), 100)}, event `{text(event_type, 200)}`",
         f"**Status:** {status}, {text(severity, 20)} event at {text(payload.get('timestamp'), 40)}",
@@ -173,7 +171,7 @@ def flux_alerts(payload, event_type):
         "",
         table(metadata),
     ]
-    return [Alert("flux", fingerprint, status, title, "\n".join(details), metadata.get("repo"))]
+    return [Alert("flux", fingerprint, status, title, "\n".join(details))]
 
 
 def parse(event):
@@ -187,21 +185,6 @@ def parse(event):
     if "involvedObject" in payload:
         return flux_alerts(payload, event_type)
     raise ValueError(f"an event, {event_type!r}, that isn't from Grafana or Flux")
-
-
-def target(event, default_repo, allowed):
-    """The one repository an event's alerts go to."""
-    repos = {a.repo or default_repo for a in parse(event)}
-    payload = event.get("client_payload") or {}
-    if not repos:
-        repos = {payload.get("repo") or default_repo}
-    if len(repos) != 1:
-        raise ValueError(f"the event's alerts are for more than one repository, {sorted(repos)}, group them by repo")
-    repo = repos.pop()
-    allowed = set(allowed) | {default_repo}
-    if not repo or not REPO_RE.match(repo) or repo.lower() not in {r.lower() for r in allowed if r}:
-        raise ValueError(f"alerts for {repo!r}, which isn't one of the allowed repositories, {sorted(allowed)}")
-    return repo
 
 
 class GitHub:
@@ -281,7 +264,8 @@ def issue_body(alert, previous):
     run = run_url()
     lines = [
         "An alert is firing. Investigate it, find the cause and fix it with a pull request, or say why no change is",
-        "needed. Alerts are a guide: if it is transient, already being fixed or not worth a change, say so. If it needs a",
+        "needed. When the fix belongs in another repository, e.g. an application's, raise an issue there and link it",
+        "here. Alerts are a guide: if it is transient, already being fixed or not worth a change, say so. If it needs a",
         "human rather than you, say so and remove the agent's label. The comments the alert workflow adds below are",
         "status updates: it comments while the alert is still firing, and closes this issue when the alert resolves,",
         "unless an open pull request refers to it or the agent's label has been removed.",
@@ -367,30 +351,24 @@ def handle(event, gh, alert_label, agent_label, close_on_resolve, max_open=10):
 
 
 def main(argv):
-    if len(argv) != 2 or argv[1] not in ("target", "handle"):
+    if len(argv) != 2 or argv[1] != "handle":
         print(__doc__, file=sys.stderr)
         return 2
     with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
         event = json.load(f)
     try:
-        if argv[1] == "target":
-            repo = target(event, os.environ.get("DEFAULT_REPO", ""), os.environ.get("ALLOWED_REPOS", "").split())
-            owner, name = repo.split("/")
-            print(f"repo={repo}\nowner={owner}\nname={name}")
-        else:
-            gh = GitHub(
-                os.environ.get("GITHUB_API_URL", "https://api.github.com"),
-                os.environ["GH_TOKEN"],
-                os.environ["TARGET_REPO"],
-            )
-            handle(
-                event,
-                gh,
-                os.environ.get("ALERT_LABEL") or "alert",
-                os.environ.get("AGENT_LABEL") or "claude",
-                (os.environ.get("CLOSE_ON_RESOLVE") or "true").lower() == "true",
-                int(os.environ.get("MAX_OPEN_ISSUES") or "10"),
-            )
+        repo = os.environ.get("TARGET_REPO") or os.environ.get("GITHUB_REPOSITORY") or ""
+        if not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", repo):
+            raise ValueError(f"TARGET_REPO or GITHUB_REPOSITORY, {repo!r}, isn't owner/repo")
+        gh = GitHub(os.environ.get("GITHUB_API_URL", "https://api.github.com"), os.environ["GH_TOKEN"], repo)
+        handle(
+            event,
+            gh,
+            os.environ.get("ALERT_LABEL") or "alert",
+            os.environ.get("AGENT_LABEL") or "claude",
+            (os.environ.get("CLOSE_ON_RESOLVE") or "true").lower() == "true",
+            int(os.environ.get("MAX_OPEN_ISSUES") or "10"),
+        )
     except (ValueError, RuntimeError) as e:
         print(f"::error::{e}", file=sys.stderr)
         return 1
