@@ -1,0 +1,51 @@
+# Flux notification-controller: sends failed reconciliations straight to the cluster's configuration repository as
+# repository_dispatch events, see alerts/README.md. Its alerts workflow raises an issue for an error event, and closes
+# it when the object next reconciles successfully. The github-alerts secret holds the alerts GitHub App's githubAppID,
+# githubAppPrivateKey and githubAppInstallationOwner, the App has Contents read and write on the configuration
+# repositories only, and notification-controller mints its installation tokens itself. The address is the repository
+# the cluster's configuration comes from, and ${clusterName} is the cluster's name, its Grafana cluster label. The
+# Kustomization's postBuild substitutes them from the cluster-config ConfigMap's GitHubServer, GitHubOrg, GitHubRepo
+# and clusterName, as for the configuration repository's other manifests, so the same file serves every cluster.
+apiVersion: notification.toolkit.fluxcd.io/v1beta3
+kind: Provider
+metadata:
+  name: github-alerts
+  namespace: flux-system
+spec:
+  type: githubdispatch
+  address: https://${GitHubServer}/${GitHubOrg}/${GitHubRepo}
+  secretRef:
+    name: github-alerts
+---
+# Error events raise or update an issue. Info events are needed so the issue closes when the object recovers, the
+# workflow ignores the info events of objects without an open issue, and those that don't mean recovery
+apiVersion: notification.toolkit.fluxcd.io/v1beta3
+kind: Alert
+metadata:
+  name: github-alerts
+  namespace: flux-system
+spec:
+  providerRef:
+    name: github-alerts
+  eventSeverity: info
+  eventSources:
+    - kind: GitRepository
+      name: "*"
+    - kind: OCIRepository
+      name: "*"
+    - kind: HelmRepository
+      name: "*"
+    - kind: HelmChart
+      name: "*"
+    - kind: Kustomization
+      name: "*"
+    - kind: HelmRelease
+      name: "*"
+  # Info events that never mean recovery, each event starts a workflow run
+  exclusionList:
+    - "stored artifact"
+    - "no changes since last reconcil"
+    - "^Health check passed"
+  # The cluster, in the issue's title and metadata, so the agent knows which cluster to look at
+  eventMetadata:
+    cluster: ${clusterName}

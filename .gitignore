@@ -3,3 +3,4 @@ local-cluster/core/charts/**/charts/
 local-cluster/core/charts/**/Chart.lock
 .tmp
 .codegraph
+__pycache__/

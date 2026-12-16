@@ -1,0 +1,71 @@
+# Reusable workflow turning alerts into issues for the Claude agent, see alerts/README.md. Grafana's webhook contact
+# points, Alertmanager's receiver and Flux's githubdispatch provider send repository_dispatch events straight to a cluster's configuration
+# repository, e.g. pc-dae-gitops/aws-eks-voters, whose workflow, alerts/config-repo-workflow.yaml, calls this one:
+#
+#   name: Alerts
+#   on:
+#     repository_dispatch:
+#   permissions: {}
+#   jobs:
+#     alert-issues:
+#       if: github.event.action == 'grafana-alert' || github.event.action == 'alertmanager-alert' || contains(github.event.action, '/')
+#       uses: pc-dae-gitops/mac-k8s/.github/workflows/alert-issues.yaml@main
+#       secrets:
+#         CLAUDE_AGENT_APP_ID: ${{ secrets.CLAUDE_AGENT_APP_ID }}
+#         CLAUDE_AGENT_APP_PRIVATE_KEY: ${{ secrets.CLAUDE_AGENT_APP_PRIVATE_KEY }}
+#
+# It raises the issues on that repository, the agent there diagnoses them and raises issues on other repositories when
+# the fix belongs there. It runs on the repository's self-hosted runner scale set, <owner>-<repository>-runners, e.g.
+# pc-dae-gitops-aws-eks-voters-runners, unless the runner input names another, never on GitHub-hosted runners. Run that
+# scale set on the cluster that runs the agent's runners, the Kind cluster, not on a cluster being watched, so alerts
+# about a broken cluster are still handled. It only calls the GitHub API, so the scale set needs no cluster access.
+name: Alert issues
+
+on:
+  workflow_call:
+    inputs:
+      alert-label:
+        type: string
+        default: alert
+      agent-label:
+        type: string
+        default: claude
+      close-on-resolve:
+        type: boolean
+        default: true
+      max-open-issues:
+        description: Open no new issue while this many alert issues are open, 0 for no limit
+        type: number
+        default: 10
+      runner:
+        description: The self-hosted runner scale set, <owner>-<repository>-runners of the calling repository when empty
+        type: string
+        default: ""
+    secrets:
+      CLAUDE_AGENT_APP_ID:
+        required: true
+      CLAUDE_AGENT_APP_PRIVATE_KEY:
+        required: true
+
+permissions: {}
+
+jobs:
+  alert-issues:
+    if: github.event_name == 'repository_dispatch'
+    runs-on: ${{ inputs.runner != '' && inputs.runner || format('{0}-{1}-runners', github.repository_owner, github.event.repository.name) }}
+    timeout-minutes: 10
+    # One run at a time per Grafana notification group or Flux object, so two notifications for the same alert can't
+    # both open an issue. A newer notification replaces a pending one, it carries the alerts' latest state
+    concurrency:
+      group: alert-issues-${{ github.repository }}-${{ github.event.action }}-${{ github.event.client_payload.group }}
+      cancel-in-progress: false
+    steps:
+      - name: Raise, update and close the alerts' issues
+        uses: pc-dae-gitops/mac-k8s/.github/actions/alert-issues@main
+        with:
+          app-id: ${{ secrets.CLAUDE_AGENT_APP_ID }}
+          app-private-key: ${{ secrets.CLAUDE_AGENT_APP_PRIVATE_KEY }}
+          alert-label: ${{ inputs.alert-label }}
+          agent-label: ${{ inputs.agent-label }}
+          close-on-resolve: ${{ inputs.close-on-resolve }}
+          max-open-issues: ${{ inputs.max-open-issues }}

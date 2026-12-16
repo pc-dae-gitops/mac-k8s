@@ -216,6 +216,7 @@ what a change touches and CI runs the checks for it:
 | `bin/kind-cluster.sh`, `bin/envs.sh`, `bin/lib.sh`, `bin/test`, `resources/kind*` | `shellcheck`, and `bin/test/kind-cluster-test.sh` renders the kind configuration with stub `kind`, `docker` and `kubectl` |
 | `.github/workflows`, `.github/actions` | `actionlint`, with the runner labels in `.github/actionlint.yaml` |
 | `.github/actions` | `bin/ci-claude-actions.sh`: `shellcheck` on the actions' scripts, and tests of the Claude agent's `raise-issue` and `watch-merge-runs` with a stub `gh` |
+| `.github/actions/alert-issues`, `.github/workflows/alert-issues.yaml`, `alerts` | `bin/ci-alert-issues.sh`: tests `alert_issues.py` against a stub GitHub API and on Grafana's rendered payloads in its `testdata`, `kubeconform` on the Flux `Provider` and `Alert` and a check that its address comes from `cluster-config`, and `actionlint` on the configuration repositories' alerts workflow |
 | `bin/ci-*.sh`, `ci.yaml` | all of the above, `shellcheck`, `bin/ci-changes-test.sh` and `bin/ci-arc-runner-version-test.sh` |
 
 ### CD
@@ -338,17 +339,22 @@ There is no separate monitor of workflow runs, whoever starts a run looks after 
 - **Humans' pushes and merges.** The human who pushed or merged watches the runs, as they would without the agent, and
   can ask the agent for help with `@claude`.
 
+### Alerts
+
+Grafana alerts and Flux reconcile failures become issues for the agent, which diagnoses and fixes them, see
+[`alerts/README.md`](alerts/README.md). Grafana does the detection and the raise, repeat and resolve timing. Its webhook
+contact points, provisioned by pc-dae/observability's grafana chart, and Flux's `githubdispatch` provider send `repository_dispatch` events straight to the configuration
+repository of the cluster an alert is about, chosen by its `cluster` label, whose alerts workflow calls
+`.github/workflows/alert-issues.yaml`. That opens an issue there with the agent's App for a new alert, comments while it
+is still firing and closes the issue when it resolves. The agent there diagnoses it, and raises issues on other
+repositories when the fix belongs there.
+
 ### Where the runners run
 
-Each repository has one runner scale set, `claude-<owner>-<repository>`, e.g. `claude-pc-dae-observability`. The
-repository's workflow runs on it whichever cluster runs it. Only one cluster may run a repository's scale set:
-
-- Without an EKS cluster, the kind cluster runs them, from its configuration repository's
-  `local-cluster/apps/inputs/apps.yaml`, e.g. `pc-dae-gitops/paulc-dae-mba`'s.
-- With an EKS cluster, `setup.sh --target eks`, the EKS cluster runs them, from `target-cluster/apps/inputs/apps.yaml`.
-  They aren't in `local-cluster/apps/inputs/apps.yaml`, so the kind cluster doesn't run them, e.g. in
-  `pc-dae-gitops/aws-eks-voters`. Move them back to `local-cluster`, with the kind registry's `runnerImage` and
-  `region: local`, when the EKS cluster is destroyed.
+Each repository has one runner scale set, `claude-<owner>-<repository>`, e.g. `claude-pc-dae-observability`, which
+the repository's workflow runs on. The kind cluster always runs them, from its configuration repository's
+`local-cluster/apps/inputs/apps.yaml`, e.g. `pc-dae-gitops/aws-eks-voters`'s, so the agent reads the kind cluster. An
+EKS cluster, `setup.sh --target eks`, never runs them, so a repository's scale set runs in only one cluster.
 
 ### Metrics, logs and alerts
 
@@ -415,9 +421,9 @@ from Grafana and Flux alerts, and never to silence or change an alert rule to cl
    a repository has none.
 4. The CD workflow pushes the runner image to Docker Hub, see [CD](#cd). To build it by hand, `make push` or
    `make kind-push`, for a kind cluster's local registry, in `images/arc-runner`.
-5. Add the `claude-<owner>-<repository>` apps to the cluster's apps.yaml, as in `pc-dae-gitops/aws-eks-voters`'s
-   `target-cluster/apps/inputs/apps.yaml`. Run `deploy-apps.sh`, in the folder with the cluster's `.envrc`, e.g.
-   `target-cluster` for EKS, with `CLAUDE_CODE_OAUTH_TOKEN` set. It writes the token to the cluster's Vault, at
+5. Add the `claude-<owner>-<repository>` apps to the kind cluster's apps.yaml, as in `pc-dae-gitops/aws-eks-voters`'s
+   `local-cluster/apps/inputs/apps.yaml`. Run `deploy-apps.sh`, in the configuration repository's top level folder,
+   with `CLAUDE_CODE_OAUTH_TOKEN` set. It writes the token to the cluster's Vault, at
    `apps/<app>/claude-code-oauth-token`, from which External Secrets creates the runner's `claude-code-oauth-token`
    secret. Run it again when the token changes.
 6. Add `.github/workflows/claude.yaml` to each repository, see the top of `.github/workflows/claude-agent.yaml`.

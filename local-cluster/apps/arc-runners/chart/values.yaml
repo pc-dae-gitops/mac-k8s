@@ -232,10 +232,6 @@ clusterReader:
     - monitoring.coreos.com
     - opentelemetry.io
     - traefik.io
-    # EKS
-    - crd.k8s.amazonaws.com
-    - elbv2.k8s.aws
-    - vpcresources.k8s.aws
     # CNIs
     - cilium.io
     - crd.projectcalico.org

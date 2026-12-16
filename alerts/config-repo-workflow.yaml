@@ -1,0 +1,24 @@
+# A configuration repository's alerts workflow, copy it to .github/workflows/alerts.yaml there, e.g. in
+# pc-dae-gitops/aws-eks-voters, see alerts/README.md. Grafana and Flux send repository_dispatch events to the
+# configuration repository of the cluster an alert is about, this calls mac-k8s's reusable workflow, which raises the
+# issues on this repository with the Claude agent's GitHub App, so the agent here diagnoses them. The repository needs
+# the CLAUDE_AGENT_APP_ID and CLAUDE_AGENT_APP_PRIVATE_KEY secrets, which it already has for the agent, and its
+# self-hosted runner scale set, <owner>-<repository>-runners, on the Kind cluster that runs the agent's runners. Set
+# runner to use another scale set.
+name: Alerts
+
+on:
+  repository_dispatch:
+
+permissions: {}
+
+jobs:
+  alert-issues:
+    # grafana-alert from Grafana's contact points, alertmanager-alert from Alertmanager's receiver,
+    # <Kind>/<name>.<namespace> from Flux's githubdispatch provider. The
+    # types filter only matches whole names, so other dispatch events, e.g. a deployment's, are skipped here
+    if: github.event.action == 'grafana-alert' || github.event.action == 'alertmanager-alert' || contains(github.event.action, '/')
+    uses: pc-dae-gitops/mac-k8s/.github/workflows/alert-issues.yaml@main
+    secrets:
+      CLAUDE_AGENT_APP_ID: ${{ secrets.CLAUDE_AGENT_APP_ID }}
+      CLAUDE_AGENT_APP_PRIVATE_KEY: ${{ secrets.CLAUDE_AGENT_APP_PRIVATE_KEY }}

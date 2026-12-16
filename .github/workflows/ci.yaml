@@ -30,6 +30,7 @@ jobs:
       workflows: ${{ steps.changes.outputs.workflows }}
       claude_actions: ${{ steps.changes.outputs.claude_actions }}
       ci_scripts: ${{ steps.changes.outputs.ci_scripts }}
+      alert_issues: ${{ steps.changes.outputs.alert_issues }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -109,6 +110,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: bin/ci-claude-actions.sh
+
+  # The alert to issue workflow, its action and the Grafana and Flux configuration in alerts/
+  alert-issues:
+    needs: changes
+    if: needs.changes.outputs.alert_issues == 'true'
+    runs-on: pc-dae-gitops-mac-k8s-runners
+    steps:
+      - uses: actions/checkout@v4
+      - run: bin/ci-alert-issues.sh
 
   ci-scripts:
     needs: changes
