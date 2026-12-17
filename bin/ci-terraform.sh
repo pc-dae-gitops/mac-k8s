@@ -3,7 +3,8 @@
 # Checks the Terraform modules tofu-controller applies, the folders under terraform, e.g. terraform/aws/eks: tofu fmt, then tofu init without the backend,
 # which tofu-controller adds, and tofu validate. Then checks the Claude agent's read-only role, terraform/aws/eks/claude-agent.tf,
 # issue #81: it has no write access, denies reading the Terraform state and secret values, and its EKS access is the
-# cluster scoped view policy. Installs OpenTofu with bin/ci-tools.sh.
+# cluster scoped view policy. Checks the EKS cluster installs the snapshot-controller add-on with the EBS CSI driver,
+# issue #85. Installs OpenTofu with bin/ci-tools.sh.
 # Usage: bin/ci-terraform.sh
 # Version: 1.0
 
@@ -53,6 +54,18 @@ grep -q 'arn:aws:iam::aws:policy/job-function/ViewOnlyAccess' "${agent}" || fail
 grep -q 'cluster-access-policy/AmazonEKSViewPolicy' "${agent}" || fail "claude-agent.tf: the EKS access isn't AmazonEKSViewPolicy"
 ! grep -q 'AmazonEKSClusterAdminPolicy\|AmazonEKSAdminPolicy\|AmazonEKSEditPolicy' "${agent}" ||
     fail "claude-agent.tf: the role has EKS write access"
+
+# The EBS CSI driver's csi-snapshotter sidecar needs the VolumeSnapshot CRDs, which the snapshot-controller add-on
+# installs, issue #85. It runs as a Deployment, so it can't be before_compute, there are no nodes yet then
+eks="${ROOT_DIR}/terraform/aws/eks/main.tf"
+if grep -q '^ *aws-ebs-csi-driver = {' "${eks}"; then
+    snapshot="$(sed -n '/^ *snapshot-controller = {/,/^ *}/p' "${eks}")"
+    if [[ -z "${snapshot}" ]]; then
+        fail "main.tf: aws-ebs-csi-driver is installed without the snapshot-controller add-on, its csi-snapshotter logs errors"
+    elif grep -q 'before_compute *= *true' <<<"${snapshot}"; then
+        fail "main.tf: the snapshot-controller add-on is a Deployment, it can't be before_compute"
+    fi
+fi
 
 if [[ "${failures}" -gt 0 ]]; then
     echo "${failures} check(s) failed" >&2
