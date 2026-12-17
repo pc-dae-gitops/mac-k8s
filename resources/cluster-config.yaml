@@ -61,3 +61,8 @@ data:
   # Used by the cluster's apps, e.g. otel sends the kind cluster's telemetry to the EKS cluster's VictoriaMetrics and
   # Loki. Empty until the target cluster's ingress domain is set
   targetDnsSuffix: "${TARGET_DNS_SUFFIX:-}"
+  # The pc-dae-claude-mon GitHub App's App ID and installation ID, GITHUB_CLAUDE_MON_APP_ID and
+  # GITHUB_CLAUDE_MON_APP_INSTALL_ID, for the grafana app's GitHub alert contact point, see alerts/README.md. Not
+  # secret, the private key is in Vault. Empty when they aren't set
+  claudeMonAppId: "${GITHUB_CLAUDE_MON_APP_ID:-}"
+  claudeMonAppInstallId: "${GITHUB_CLAUDE_MON_APP_INSTALL_ID:-}"

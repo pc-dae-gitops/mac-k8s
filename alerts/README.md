@@ -142,6 +142,13 @@ These are for a human, the agent can't create secrets or tokens. For each config
      ID**: it doesn't look it up from the owner. It isn't secret, it is the number at the end of the installation's
      settings page URL, `https://github.com/organizations/<org>/settings/installations/<id>`, in the
      `GITHUB_CLAUDE_MON_APP_INSTALL_ID` variable.
+   - **The App's IDs in cluster-config:** `setup.sh` puts `GITHUB_CLAUDE_MON_APP_ID` and
+     `GITHUB_CLAUDE_MON_APP_INSTALL_ID` in the cluster's `cluster-config` ConfigMap, from
+     [`resources/cluster-config.yaml`](../resources/cluster-config.yaml), as `claudeMonAppId` and
+     `claudeMonAppInstallId`, empty when they aren't set. The configuration repository's grafana app takes the GitHub
+     contact point's `alerting.github.app.appId` and `installationId` from them, as Flux substitutes only
+     `cluster-config` and the app's `config` in release values. Neither is secret, the private key stays in Vault. Run
+     `setup.sh` again after setting them.
 
    **Contents write also lets the App's tokens push branches and tags to those repositories**, not only send events:
    the default branch's ruleset still stops them changing the default branch, and every change still needs a human's
