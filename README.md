@@ -145,7 +145,7 @@ On Kind and Docker Desktop clusters, `local-cluster/core/charts/k8s/node-exporte
 ## Kind extras
 
 `bin/kind-cluster.sh` creates the kind cluster from `resources/kind.yaml` and the extras in `KIND_EXTRAS`, default
-`ca metrics registry mirror`. Each extra is `resources/kind-extras/<extra>.yaml`, merged into the kind configuration,
+`ca metrics registry mirror image-gc`. Each extra is `resources/kind-extras/<extra>.yaml`, merged into the kind configuration,
 and/or `<extra>.sh`, with hooks run before and after the cluster is created, see `kind-cluster.sh --help`. A cluster
 repository's own `resources/kind-extras` are used before these. kind only reads the configuration when it creates the
 cluster, so delete and recreate the cluster, `kind-cluster.sh --delete`, to change the extras.
@@ -155,13 +155,40 @@ cluster, so delete and recreate the cluster, `kind-cluster.sh --delete`, to chan
 | `ca` | Uses the CA certificate created by `ca-cert.sh` as the cluster CA |
 | `audit` | Enables API server audit logging, to `$KIND_DATA_DIR/audit` |
 | `metrics` | Exposes the control plane components' metrics and approves the kubelet serving certificates |
-| `registry` | A local image registry at `localhost:5001`, kept when clusters are deleted |
-| `mirror` | Pull through caches for docker.io, registry.k8s.io, ghcr.io and quay.io |
+| `registry` | A local image registry at `localhost:5001`, kept when clusters are deleted, with deletes on, so `bin/registry-gc.sh` can remove old images, see [Disk space on a Mac](#disk-space-on-a-mac) |
+| `mirror` | Pull through caches for docker.io, registry.k8s.io, ghcr.io and quay.io, which expire what they cache after 7 days |
+| `image-gc` | kubelet removes images a node hasn't used for `KIND_IMAGE_GC_MAX_AGE`, default `72h`, `0s` turns it off. Otherwise it only removes them when the node's disk, all of Docker's, is 85% full. Needs Kubernetes 1.30 or later |
 | `splunk` | Relabels the amd64 only Splunk image as arm64 and pushes it to the local registry, see [Observability apps](#observability-apps) |
 | `host-data` | Mounts `$KIND_HOST_DATA_DIR` read only on every node at `/var/local-host-data`, for hostPath volumes, e.g. the voters app's data folder. `KIND_HOST_DATA_DIR` must be an existing folder. Docker Desktop shares `/Users` by default. Not in the default `KIND_EXTRAS`, add it in the cluster repository's `.envrc` |
 
 `KIND_CNI=cilium` or `calico` adds the `cni-cilium` or `cni-calico` extra. `bin/test/kind-cluster-test.sh` renders the
 kind configuration with stub `kind`, `docker` and `kubectl` commands and checks the extras, CI runs it.
+
+## Disk space on a Mac
+
+Docker, the kind nodes and the mirrors can clean up after themselves once configured, the local registry and Docker's
+unused images can't:
+
+| What | Cleaned up by |
+| --- | --- |
+| Docker's own build cache, which `make build` and `make kind-push` use | Docker Desktop's `builder.gc` settings in `~/.docker/daemon.json`, Settings, Docker Engine. `defaultKeepStorage` is space it keeps, not a cap, add `defaultMaxUsedSpace`, e.g. `"builder": {"gc": {"enabled": true, "defaultMaxUsedSpace": "20GB"}}`, see [Docker's build garbage collection](https://docs.docker.com/build/cache/garbage-collection/) |
+| `images/arc-runner`'s `arc-runner-builder` cache, which `make push` uses | `make builder` caps it at `BUILD_CACHE_MAX`, default `20GB`. A builder created before it did needs `make clean` first |
+| Docker's unused images | `bin/mac-cleanup.sh`, below. `make prune` in `images/arc-runner` removes its other versions, and `make kind-push` doesn't keep the image it pushes |
+| Images on the kind nodes | The `image-gc` kind extra |
+| The pull through caches, `kind-mirror-*` | Themselves, after 7 days |
+| The local registry, `kind-registry` | `bin/registry-gc.sh` keeps the newest `KIND_REGISTRY_KEEP`, default 3, images of each repository, by when they were built, and garbage collects the rest. A registry created before deletes were on is recreated with them, keeping its images. Don't push to it while it runs |
+| The runners' caches, `runner.cache` in the arc-runners chart | `bin/mac-cleanup.sh` empties a scale set's when it's bigger than `MAC_CLEANUP_RUNNER_CACHE_MAX_MB`, default 10240 |
+| `Docker.raw`, Docker Desktop's disk on the Mac | Docker Desktop hands freed space back to macOS. Settings, Resources, Disk usage limit caps it |
+
+`bin/mac-cleanup.sh` runs `registry-gc.sh`, removes images no container uses that are older than
+`MAC_CLEANUP_IMAGE_AGE`, default `168h`, prunes every running buildx builder's cache older than that and down to
+`MAC_CLEANUP_BUILD_CACHE_MAX`, default `20gb`, and empties the runner caches that are too big. `--dry-run` prints what
+it would remove. `bin/mac-cleanup.sh --install`, run in the cluster repository's folder so it has its `.envrc`, runs it
+every Sunday at 03:00, or when the Mac next wakes, with a launchd agent, `~/Library/LaunchAgents/mn.dae.mac-k8s.cleanup.plist`,
+logging to `~/Library/Logs/mac-k8s-cleanup.log`. `--uninstall` removes it.
+
+To free space now, `docker builder prune -a` removes all of Docker's build cache, and `docker image prune -a` every
+image no container uses. The next builds are slower until the cache fills again.
 
 ## External Vault
 
@@ -203,6 +230,22 @@ Docker Desktop's VM, kind's host on a Mac, registers them. On other nodes, regis
 
 `bin/ci-arc-runners-chart.sh` and `bin/ci-arc-runner-image.sh` check the chart and the image, see CI below.
 
+### Runner resources and caches
+
+The runner container requests 1 CPU and 2Gi and is limited to 4 CPUs and 8Gi, `runner.resources`, as builds and tests
+run in it. kind's nodes each report all of Docker's VM, so the scheduler sees three times the Mac's CPUs and memory:
+keep the requests small, and `maxRunners` in step with what the Mac can run at once.
+
+`runner.cache.enabled: true` gives a scale set's runners a persistent cache for Go's modules and builds, Maven's
+repository, npm and pip, so jobs don't start with empty caches. It's a hostPath volume, by default
+`/var/local-path-provisioner/arc-runner-cache/<namespace>/<scale set>`, which on kind is the Mac's
+`$KIND_DATA_DIR/storage`, shared by all the nodes and kept when the cluster is recreated. `GOMODCACHE`, `GOCACHE`,
+`npm_config_cache`, `PIP_CACHE_DIR` and `MAVEN_OPTS` point the tools at it, a job that sets one of them itself
+replaces it. An init container, `cache-permissions`, runs as root with only `CAP_CHOWN` to give the directory to the
+runner's user, so the cluster must allow hostPath volumes and root init containers, which OpenShift's restricted SCCs
+don't. Each scale set has its own directory, but its jobs share it, so leave it off for scale sets whose jobs publish
+with credentials and also run code you don't trust, e.g. pull requests.
+
 ### CI
 
 `.github/workflows/ci.yaml` runs on pushes to any branch but `main`, and the CD workflow, below, calls it first on
@@ -211,9 +254,9 @@ what a change touches and CI runs the checks for it:
 
 | Change | Check |
 | --- | --- |
-| `local-cluster/apps/arc-runners` | `bin/ci-arc-runners-chart.sh`: `helm lint`, `helm template` with BuildKit off and on, through the upstream chart, `kubeconform`, and checks the sidecar is only there when it's on. `bin/ci-arc-runner-version.sh` checks `runnerImageTag` is `images/arc-runner/VERSION` |
-| `images/arc-runner` | `bin/ci-arc-runner-image.sh`: `hadolint`, the pinned docker CLI and buildx downloads for amd64 and arm64, and a `docker login` without a daemon. `bin/ci-arc-runner-apt-test.sh`: `apt-get-update.sh`, which the Dockerfile runs to retry `apt-get update`, e.g. while Ubuntu's mirrors sync, retries and gives up as it should, and every `apt-get install` uses it. `bin/ci-arc-runner-version.sh`: `VERSION` is `x.y.z`, the chart's `runnerImageTag`, and raised by one patch, minor or major step when anything in the image but the `Makefile`, `VERSION` and Markdown changes |
-| `bin/kind-cluster.sh`, `bin/envs.sh`, `bin/lib.sh`, `bin/test`, `resources/kind*` | `shellcheck`, and `bin/test/kind-cluster-test.sh` renders the kind configuration with stub `kind`, `docker` and `kubectl` |
+| `local-cluster/apps/arc-runners` | `bin/ci-arc-runners-chart.sh`: `helm lint`, `helm template` with BuildKit off and on, and with the runner cache, through the upstream chart, `kubeconform`, checks the sidecar and the cache are only there when they're on, and the runner's resources. `bin/ci-arc-runner-version.sh` checks `runnerImageTag` is `images/arc-runner/VERSION` |
+| `images/arc-runner` | `bin/ci-arc-runner-image.sh`: `hadolint`, the pinned docker CLI and buildx downloads for amd64 and arm64, and a `docker login` without a daemon, and that the `Makefile`'s builder caps its build cache. `bin/ci-arc-runner-apt-test.sh`: `apt-get-update.sh`, which the Dockerfile runs to retry `apt-get update`, e.g. while Ubuntu's mirrors sync, retries and gives up as it should, and every `apt-get install` uses it. `bin/ci-arc-runner-version.sh`: `VERSION` is `x.y.z`, the chart's `runnerImageTag`, and raised by one patch, minor or major step when anything in the image but the `Makefile`, `VERSION` and Markdown changes |
+| `bin/kind-cluster.sh`, `bin/envs.sh`, `bin/lib.sh`, `bin/registry-gc.sh`, `bin/mac-cleanup.sh`, `bin/test`, `resources/kind*` | `shellcheck`, `bin/test/kind-cluster-test.sh` renders the kind configuration with stub `kind`, `docker` and `kubectl`, `bin/test/registry-gc-test.sh` runs `registry-gc.sh` against a real registry, and `bin/test/mac-cleanup-test.sh` runs `mac-cleanup.sh` with stub `docker` and `launchctl` and checks the launchd agent it writes |
 | `.github/workflows`, `.github/actions` | `actionlint`, with the runner labels in `.github/actionlint.yaml` |
 | `.github/actions` | `bin/ci-claude-actions.sh`: `shellcheck` on the actions' scripts, and tests of the Claude agent's `raise-issue`, `watch-merge-runs`, `agent-status`, `new-comments` and `activity-log` with a stub `gh`, and a check that a covered run skips the action's later steps |
 | `.github/actions/alert-issues`, `.github/workflows/alert-issues.yaml`, `alerts` | `bin/ci-alert-issues.sh`: tests `alert_issues.py` against a stub GitHub API and on Grafana's rendered payloads in its `testdata`, `kubeconform` on the Flux `Provider` and `Alert` and a check that its address comes from `cluster-config`, and `actionlint` on the configuration repositories' alerts workflow |

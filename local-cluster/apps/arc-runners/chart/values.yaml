@@ -107,13 +107,42 @@ runner:
     runAsNonRoot: true
   command:
     - /home/runner/run.sh
+  # Builds and tests run in the runner container, so its limits set their speed. kind's nodes all report the Docker VM's
+  # CPUs and memory, so the requests are kept small, for the scheduler, and the limits let a job use half a Mac's
+  # 8 CPUs and 16Gi
   resources:
     requests:
-      cpu: 200m
-      memory: 512Mi
+      cpu: "1"
+      memory: 2Gi
     limits:
-      cpu: "2"
-      memory: 4Gi
+      cpu: "4"
+      memory: 8Gi
+  # A persistent cache for the runner's Go, Maven, npm and pip downloads and builds, so a job doesn't start with empty
+  # caches. Off by default, it's a hostPath volume, for kind, where /var/local-path-provisioner is the Mac's
+  # ${KIND_DATA_DIR}/storage on every node, so it survives the pods, the nodes and the cluster being recreated, and every
+  # node shares it. Each scale set has its own directory, <hostPath>/<namespace>/<runner scale set name>, so a
+  # repository's jobs never read another's cache. The jobs of one scale set share it, as they would GitHub's cache, so
+  # leave it off for scale sets whose jobs publish with credentials and run code you don't trust.
+  # The cache-permissions init container, the runner image as root with only CAP_CHOWN, makes the directory the
+  # runner's, as kubelet creates it for root. It needs a cluster that allows hostPath volumes and root init containers,
+  # not OpenShift's restricted SCCs.
+  # The environment variables point the tools at it, a job that sets one of them itself, e.g. MAVEN_OPTS, replaces it.
+  # Go trims its build cache itself, bin/mac-cleanup.sh removes a scale set's cache when it grows past a limit.
+  cache:
+    enabled: false
+    hostPath: /var/local-path-provisioner/arc-runner-cache
+    mountPath: /home/runner/_cache
+    env:
+      - name: GOMODCACHE
+        value: /home/runner/_cache/go/mod
+      - name: GOCACHE
+        value: /home/runner/_cache/go/build
+      - name: npm_config_cache
+        value: /home/runner/_cache/npm
+      - name: PIP_CACHE_DIR
+        value: /home/runner/_cache/pip
+      - name: MAVEN_OPTS
+        value: -Dmaven.repo.local=/home/runner/_cache/m2/repository
   probe:
     command:
       - /bin/sh

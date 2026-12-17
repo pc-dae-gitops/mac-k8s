@@ -51,15 +51,15 @@ mkdir -p "${test_dir}/env"
 touch "${test_dir}/env/.envrc"
 touch "${test_dir}/CA.cer" "${test_dir}/CA.key"
 
-# Runs kind-cluster.sh with the given KIND_EXTRAS and KIND_HOST_DATA_DIR, the rendered configuration is in
-# ${test_dir}/out/kind.yaml and its output in ${test_dir}/out/output
+# Runs kind-cluster.sh with the given KIND_EXTRAS and KIND_HOST_DATA_DIR, and KIND_IMAGE_GC_MAX_AGE from
+# IMAGE_GC_MAX_AGE, the rendered configuration is in ${test_dir}/out/kind.yaml and its output in ${test_dir}/out/output
 function run_kind_cluster() {
   local extras="${1}"
   local host_data_dir="${2}"
   rm -rf "${test_dir}/out" "${test_dir}/data"
   mkdir -p "${test_dir}/out"
   local status=0
-  env -u KIND_HOST_DATA_DIR \
+  env -u KIND_HOST_DATA_DIR -u KIND_IMAGE_GC_MAX_AGE \
     PATH="${test_dir}/stubs:${PATH}" \
     STUB_OUT="${test_dir}/out" \
     CLUSTER_ENV_DIR="${test_dir}/env" \
@@ -69,6 +69,7 @@ function run_kind_cluster() {
     KIND_CA_KEY="${test_dir}/CA.key" \
     KIND_EXTRAS="${extras}" \
     ${host_data_dir:+KIND_HOST_DATA_DIR="${host_data_dir}"} \
+    ${IMAGE_GC_MAX_AGE:+KIND_IMAGE_GC_MAX_AGE="${IMAGE_GC_MAX_AGE}"} \
     "${KIND_CLUSTER_SCRIPT}" > "${test_dir}/out/output" 2>&1 || status=$?
   return ${status}
 }
@@ -78,13 +79,33 @@ function mount_count() {
   CONTAINER_PATH="${container_path}" yq '[.nodes[] | select(.extraMounts[] | .containerPath == strenv(CONTAINER_PATH))] | length' "${test_dir}/out/kind.yaml"
 }
 
+# The value of a KubeletConfiguration setting in the kind configuration's kubeadmConfigPatches
+function kubelet_setting() {
+  local setting="${1}"
+  SETTING="${setting}" yq '[.kubeadmConfigPatches[] | from_yaml | select(.kind == "KubeletConfiguration" and has(strenv(SETTING))) | .[strenv(SETTING)]] | .[0]' "${test_dir}/out/kind.yaml"
+}
+
 echo "Test: default extras render"
-if run_kind_cluster "ca metrics registry mirror" ""; then
+if run_kind_cluster "ca metrics registry mirror image-gc" ""; then
   [ "$(mount_count /var/local-path-provisioner)" == "3" ] || fail "default extras: expected the storage mount on 3 nodes"
   [ "$(mount_count /etc/containerd/certs.d)" == "3" ] || fail "default extras: expected the certs.d mount on 3 nodes"
   [ "$(mount_count /var/local-host-data)" == "0" ] || fail "default extras: host-data mount should not be added"
+  [ "$(kubelet_setting imageMaximumGCAge)" == "72h" ] || fail "default extras: expected image-gc's imageMaximumGCAge 72h"
+  [ "$(kubelet_setting serverTLSBootstrap)" == "true" ] || fail "default extras: expected metrics' serverTLSBootstrap kept"
 else
   fail "default extras: kind-cluster.sh failed"; cat "${test_dir}/out/output" >&2
+fi
+
+echo "Test: the default KIND_EXTRAS include image-gc"
+# shellcheck disable=SC2016 # the $ are the script's, not this one's
+default_extras="$(sed -n 's/^export KIND_EXTRAS="${KIND_EXTRAS-\(.*\)}"$/\1/p' "${KIND_CLUSTER_SCRIPT}")"
+[[ " ${default_extras} " == *" image-gc "* ]] || fail "default KIND_EXTRAS, ${default_extras}, don't include image-gc"
+
+echo "Test: image-gc uses KIND_IMAGE_GC_MAX_AGE"
+if IMAGE_GC_MAX_AGE=168h run_kind_cluster "image-gc" ""; then
+  [ "$(kubelet_setting imageMaximumGCAge)" == "168h" ] || fail "image-gc: expected imageMaximumGCAge 168h"
+else
+  fail "image-gc: kind-cluster.sh failed"; cat "${test_dir}/out/output" >&2
 fi
 
 echo "Test: host-data mounts the folder read only on every node"

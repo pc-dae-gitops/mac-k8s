@@ -3,8 +3,10 @@
 # Installs the pinned tools the CI scripts use into ~/.local/bin, from each tool's own releases, if they aren't there.
 # mcp-grafana is the version the arc-runner image pins, checked against the image's SHA-256, so the tests run what the
 # image has.
-# Usage: bin/ci-tools.sh <tool>... (kubeconform, hadolint, actionlint, shellcheck, mcp-grafana)
-# Version: 1.2
+# registry is the distribution project's registry, the version in the registry:2 image the kind registry extra runs, for
+# bin/test/registry-gc-test.sh, checked against the release's SHA-256.
+# Usage: bin/ci-tools.sh <tool>... (kubeconform, hadolint, actionlint, shellcheck, mcp-grafana, registry)
+# Version: 1.3
 
 set -euo pipefail
 
@@ -12,6 +14,7 @@ KUBECONFORM_VERSION="${KUBECONFORM_VERSION:-0.8.0}"
 HADOLINT_VERSION="${HADOLINT_VERSION:-2.16.1}"
 ACTIONLINT_VERSION="${ACTIONLINT_VERSION:-1.7.12}"
 SHELLCHECK_VERSION="${SHELLCHECK_VERSION:-0.12.0}"
+REGISTRY_VERSION="${REGISTRY_VERSION:-2.8.3}"
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." &>/dev/null && pwd)"
 function image_arg() {
@@ -59,6 +62,14 @@ for tool in "$@"; do
             echo "${sha256}  ${tmp}/mcp-grafana.tar.gz" | sha256sum -c --quiet -
             tar -xzf "${tmp}/mcp-grafana.tar.gz" -C "${tmp}" mcp-grafana
             install -m 755 "${tmp}/mcp-grafana" "${BIN_DIR}/mcp-grafana" ;;
+        registry)
+            archive="registry_${REGISTRY_VERSION}_linux_${arch}.tar.gz"
+            base="https://github.com/distribution/distribution/releases/download/v${REGISTRY_VERSION}"
+            curl -fsSL -o "${tmp}/${archive}" "${base}/${archive}"
+            curl -fsSL -o "${tmp}/${archive}.sha256" "${base}/${archive}.sha256"
+            echo "$(awk '{print $1}' "${tmp}/${archive}.sha256")  ${tmp}/${archive}" | sha256sum -c --quiet -
+            tar -xzf "${tmp}/${archive}" -C "${tmp}" registry
+            install -m 755 "${tmp}/registry" "${BIN_DIR}/registry" ;;
         *) echo "unknown tool: ${tool}" >&2; exit 1 ;;
     esac
 done

@@ -2,7 +2,7 @@
 
 # Tests bin/ci-changes.sh on commits in a scratch git repository, checking its output for each kind of change.
 # Usage: bin/ci-changes-test.sh
-# Version: 1.6
+# Version: 1.7
 
 set -euo pipefail
 
@@ -112,6 +112,11 @@ expect "${base}" "${head}" "$(outputs false false false false false false true f
 base="${head}"
 head="$(commit bin/lib.sh)"
 expect "${base}" "${head}" "$(outputs false false true false false false true false)"
+
+# The clean-up scripts are tested with the kind cluster's
+base="${head}"
+head="$(commit bin/registry-gc.sh bin/mac-cleanup.sh)"
+expect "${base}" "${head}" "$(outputs false false true false false false false false)"
 
 # Other scripts in bin aren't the CI scripts
 base="${head}"

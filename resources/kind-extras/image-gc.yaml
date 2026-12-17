@@ -1,0 +1,8 @@
+# Removes images the nodes haven't used for ${KIND_IMAGE_GC_MAX_AGE}, see image-gc.sh. kubelet otherwise only removes
+# images when the node's disk is 85% full, and a kind node's disk is all of Docker's, so that never happens before
+# Docker's disk is full. Needs Kubernetes 1.30 or later, where imageMaximumGCAge is on by default
+cluster:
+  kubeadmConfigPatches:
+  - |
+    kind: KubeletConfiguration
+    imageMaximumGCAge: "${KIND_IMAGE_GC_MAX_AGE}"

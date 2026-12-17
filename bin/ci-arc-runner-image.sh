@@ -4,9 +4,10 @@
 # buildx plugin it downloads exist for both of its platforms, linux/amd64 and linux/arm64, and run, with a client-side
 # docker login, which needs no Docker daemon, as in the runner pod. Checks the pinned mcp-grafana's SHA-256 for both
 # platforms are those in the release's checksums file, and that it runs. The CI runners have no Docker daemon to build
-# the image itself, build it with make in images/arc-runner. Installs hadolint and mcp-grafana with bin/ci-tools.sh.
+# the image itself, build it with make in images/arc-runner. Checks the Makefile's builder caps its build cache. Installs
+# hadolint and mcp-grafana with bin/ci-tools.sh.
 # Usage: bin/ci-arc-runner-image.sh
-# Version: 1.1
+# Version: 1.2
 
 set -euo pipefail
 
@@ -101,5 +102,19 @@ if [[ "${got}" != "${mcp_grafana_version}" ]]; then
     exit 1
 fi
 echo "ok mcp-grafana ${got}"
+
+echo "--- the Makefile's builder caps its build cache, issue #64"
+config="$(make -s -C "${ROOT_DIR}/images/arc-runner" buildkitd-config BUILD_CACHE_MAX=7GB)"
+expected="$(printf '[worker.oci]\n  gc = true\n  maxUsedSpace = "7GB"')"
+if [[ "${config}" != "${expected}" ]]; then
+    echo "FAIL: make buildkitd-config printed ${config}, expected ${expected}" >&2
+    exit 1
+fi
+builder="$(make -n -C "${ROOT_DIR}/images/arc-runner" builder)"
+if [[ "${builder}" != *"docker buildx create"*"--buildkitd-config"* || "${builder}" != *'maxUsedSpace = "20GB"'* ]]; then
+    echo "FAIL: make builder doesn't create the builder with the BuildKit configuration: ${builder}" >&2
+    exit 1
+fi
+echo "ok the builder's build cache is capped"
 
 echo "arc-runner image checks passed"
