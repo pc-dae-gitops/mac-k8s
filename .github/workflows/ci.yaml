@@ -33,6 +33,7 @@ jobs:
       claude_actions: ${{ steps.changes.outputs.claude_actions }}
       ci_scripts: ${{ steps.changes.outputs.ci_scripts }}
       alert_issues: ${{ steps.changes.outputs.alert_issues }}
+      terraform: ${{ steps.changes.outputs.terraform }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -86,7 +87,7 @@ jobs:
           shellcheck bin/ci-changes.sh bin/test/*.sh bin/registry-gc.sh bin/mac-cleanup.sh
           shellcheck -s bash resources/kind-extras/host-data.sh resources/kind-extras/image-gc.sh
           # The older scripts have warnings, so only errors fail them
-          shellcheck -S error -s bash bin/kind-cluster.sh bin/deploy-apps.sh resources/kind-extras/*.sh
+          shellcheck -S error -s bash bin/kind-cluster.sh bin/deploy-apps.sh bin/aws-creds.sh resources/kind-extras/*.sh
       - name: Render the kind configuration
         run: bin/test/kind-cluster-test.sh
       - name: Test setup.sh without --target
@@ -97,6 +98,8 @@ jobs:
         run: bin/test/mac-cleanup-test.sh
       - name: Test deploy-apps.sh's handling of the apps list
         run: bin/test/deploy-apps-test.sh
+      - name: Test aws-creds.sh's Claude agent credentials and kubeconfig
+        run: bin/test/aws-creds-test.sh
 
   workflows:
     needs: changes
@@ -129,6 +132,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: bin/ci-alert-issues.sh
+
+  # The Terraform modules tofu-controller applies, e.g. the EKS target cluster's, see bin/ci-terraform.sh
+  terraform:
+    needs: changes
+    if: needs.changes.outputs.terraform == 'true'
+    runs-on: ${{ format('{0}pc-dae-gitops-mac-k8s-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '') }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: bin/ci-terraform.sh
 
   ci-scripts:
     needs: changes

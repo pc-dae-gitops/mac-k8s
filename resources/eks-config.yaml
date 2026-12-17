@@ -23,3 +23,6 @@ data:
   owner_email: "${USER_EMAIL}"
   tf_state_bucket: "${TF_STATE_BUCKET}"
   tf_lock_table: "${TF_LOCK_TABLE}"
+  # Namespaces on the EKS cluster whose claude-runner-sa gets the Claude agent's read-only AWS role, see
+  # terraform/aws/eks/claude-agent.tf
+  claude_agent_namespaces: "${EKS_CLAUDE_AGENT_NAMESPACES}"

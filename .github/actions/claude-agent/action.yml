@@ -171,6 +171,8 @@ runs:
         else
           observability="none, CLAUDE_AGENT_GRAFANA_URL isn't set for this runner scale set"
         fi
+        # The read-only target cluster and AWS account, when the runner scale set has them, see target-access
+        target_access="$(bash "${GITHUB_ACTION_PATH}/target-access")"
         {
           echo "CLAUDE_AGENT_ISSUE_TOKEN_DIR=${RUNNER_TEMP}/claude-agent/issue-tokens"
           echo "CLAUDE_AGENT_ISSUE_TARGETS=${ISSUE_TARGETS}"
@@ -189,6 +191,7 @@ runs:
           echo "- Configuration repository: ${CLAUDE_AGENT_CONFIG_REPO:-unknown}"
           echo "- Repositories you can read and raise issues on: ${ISSUE_TARGETS:-none}"
           echo "- Observability: ${observability}"
+          echo "${target_access}"
           echo "- Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
         } > "${HOME}/.claude/CLAUDE.md"
 

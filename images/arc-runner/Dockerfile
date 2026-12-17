@@ -35,6 +35,13 @@ ARG BUILDX_VERSION=0.39.1
 ARG MCP_GRAFANA_VERSION=2.7.0
 ARG MCP_GRAFANA_SHA256_AMD64=7effe16905cfae78590bea387109fe26cfc0a1d03e79ad2dd260f8b1f0ab9025
 ARG MCP_GRAFANA_SHA256_ARM64=2a5032d79419fd6fd5d84a3ebd3c83400ebc6da6dd5d0ba95ca060b0f22b67b4
+# AWS CLI v2, so the Claude agent can read the EKS target cluster's AWS account, with the read-only role's credentials,
+# and get tokens for its kubeconfig, aws eks get-token, see the Claude agent's EKS section in pc-dae-gitops/mac-k8s's
+# README. The download is checked against its signature, with gpgv, which apt needs so the base image has it, and the AWS
+# CLI team's public key, awscli-public-key.asc, from
+# https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html, fingerprint
+# FB5D B77F D5C1 18B8 0511 ADA8 A631 0ACC 4672 475C, which expires on 2027-07-01, replace it from there when it does
+ARG AWS_CLI_VERSION=2.44.2
 
 # apt-get-update.sh retries apt-get update, e.g. while Ubuntu's mirrors sync, it's bind mounted so it isn't in the image
 RUN --mount=type=bind,source=apt-get-update.sh,target=/tmp/apt-get-update.sh \
@@ -43,6 +50,22 @@ RUN --mount=type=bind,source=apt-get-update.sh,target=/tmp/apt-get-update.sh \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /tmp/downloads
+
+# Installed in /opt/aws-cli, its bin directory has the aws command
+RUN --mount=type=bind,source=awscli-public-key.asc,target=/tmp/awscli-public-key.asc \
+    case "${TARGETARCH}" in \
+      amd64) AWS_CLI_ARCH=x86_64 ;; \
+      arm64) AWS_CLI_ARCH=aarch64 ;; \
+      *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL -o awscliv2.zip "https://awscli.amazonaws.com/awscli-exe-linux-${AWS_CLI_ARCH}-${AWS_CLI_VERSION}.zip" \
+    && curl -fsSL -o awscliv2.zip.sig "https://awscli.amazonaws.com/awscli-exe-linux-${AWS_CLI_ARCH}-${AWS_CLI_VERSION}.zip.sig" \
+    && sed '1,/^$/d; /^=/d; /^-----END/d' /tmp/awscli-public-key.asc | base64 -d > awscli-public-key.gpg \
+    && gpgv --keyring ./awscli-public-key.gpg awscliv2.zip.sig awscliv2.zip \
+    && unzip -q awscliv2.zip \
+    && ./aws/install --install-dir /opt/aws-cli --bin-dir /opt/aws-cli/bin \
+    && /opt/aws-cli/bin/aws --version \
+    && rm -rf awscliv2.zip awscliv2.zip.sig awscli-public-key.gpg aws
 
 RUN case "${TARGETOS}" in \
       linux) ;; \
@@ -163,9 +186,12 @@ COPY --from=build /opt/jdk/ /opt/jdk/
 COPY --from=build /opt/maven/ /opt/maven/
 COPY --from=build /opt/go/ /opt/go/
 COPY --from=build /opt/node/ /opt/node/
+COPY --from=build /opt/aws-cli/ /opt/aws-cli/
 
 # Corporate/zscaler CA is injected at runtime via the chart's customCA ConfigMap mount, not baked.
 RUN ln -sf /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-bundle.crt \
+    && ln -s /opt/aws-cli/bin/aws /usr/local/bin/aws \
+    && ln -s /opt/aws-cli/bin/aws_completer /usr/local/bin/aws_completer \
     && useradd --uid "${RUNNER_UID}" --gid 0 --home-dir /home/runner --no-create-home \
       --shell /bin/bash runner \
     && echo 'runner ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/runner \

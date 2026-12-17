@@ -202,6 +202,17 @@ spec:
 {{- if $cache.enabled }}
 {{ toYaml $cache.env | indent 14 }}
 {{- end }}
+{{- with .Values.targetReader }}
+{{- if .enabled }}
+              # The EKS target cluster and its AWS account, read only, see targetReader in values.yaml
+              - name: AWS_SHARED_CREDENTIALS_FILE
+                value: {{ printf "%s/credentials" (trimSuffix "/" .mountPath) | quote }}
+              - name: AWS_CONFIG_FILE
+                value: {{ printf "%s/config" (trimSuffix "/" .mountPath) | quote }}
+              - name: TARGET_KUBECONFIG
+                value: {{ printf "%s/kubeconfig" (trimSuffix "/" .mountPath) | quote }}
+{{- end }}
+{{- end }}
 {{- with .Values.runner.extraEnv }}
 {{ toYaml . | indent 14 }}
 {{- end }}
@@ -250,6 +261,12 @@ spec:
               - name: cache
                 mountPath: {{ $cache.mountPath | quote }}
 {{- end }}
+{{- if .Values.targetReader.enabled }}
+              # A directory, not subPath files, so the kubelet updates them when the credentials are refreshed
+              - name: claude-agent-target
+                mountPath: {{ .Values.targetReader.mountPath | quote }}
+                readOnly: true
+{{- end }}
 {{- if .Values.customCA.enabled }}
               # In kubernetes mode, the hook job-pod template would also need this mount; none mode only runs this runner pod.
               - name: custom-ca
@@ -267,6 +284,15 @@ spec:
             hostPath:
               path: {{ printf "%s/%s/%s" (trimSuffix "/" $cache.hostPath) $namespace $runnerScaleSetName | quote }}
               type: DirectoryOrCreate
+{{- end }}
+{{- if .Values.targetReader.enabled }}
+          - name: claude-agent-target
+            secret:
+              secretName: {{ printf "%s-target" .Release.Name | trunc 63 | trimSuffix "-" | quote }}
+              # The runner starts before the secret exists, e.g. before the EKS cluster does
+              optional: true
+              # The runner's fsGroup can read them, the files are root's
+              defaultMode: 0440
 {{- end }}
 {{- if .Values.runner.buildkit.enabled }}
           - name: buildkit

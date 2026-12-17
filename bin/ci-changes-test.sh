@@ -2,7 +2,7 @@
 
 # Tests bin/ci-changes.sh on commits in a scratch git repository, checking its output for each kind of change.
 # Usage: bin/ci-changes-test.sh
-# Version: 1.10
+# Version: 1.11
 
 set -euo pipefail
 
@@ -39,7 +39,11 @@ function expect() {
 }
 
 function outputs() {
-    printf 'arc_runners_chart=%s\narc_runner_image=%s\nkind=%s\nworkflows=%s\nclaude_actions=%s\nci_scripts=%s\nalert_issues=%s\narc_runner_build=%s' "$@"
+    # terraform, the ninth argument, is printed before arc_runner_build. It defaults to false, so the cases written
+    # before it was added are unchanged
+    local build="${8}" terraform="${9:-false}"
+    printf 'arc_runners_chart=%s\narc_runner_image=%s\nkind=%s\nworkflows=%s\nclaude_actions=%s\nci_scripts=%s\nalert_issues=%s\nterraform=%s\narc_runner_build=%s' \
+        "$1" "$2" "$3" "$4" "$5" "$6" "$7" "${terraform}" "${build}"
 }
 
 base="$(commit README.md)"
@@ -93,7 +97,7 @@ expect "${base}" "${head}" "$(outputs false false false true false false false f
 
 base="${head}"
 head="$(commit bin/ci-changes.sh)"
-expect "${base}" "${head}" "$(outputs true true true true true true true false)"
+expect "${base}" "${head}" "$(outputs true true true true true true true false true)"
 
 # The alert issues action, its workflow and alerts/, the action is also a Claude action and a workflow change
 base="${head}"
@@ -135,14 +139,26 @@ base="${head}"
 head="$(commit bin/deploy-apps.sh)"
 expect "${base}" "${head}" "$(outputs false false true false false false false false)"
 
+# aws-creds.sh, tested by bin/test/aws-creds-test.sh in the kind job, issue #81
+base="${head}"
+head="$(commit bin/aws-creds.sh)"
+expect "${base}" "${head}" "$(outputs false false true false false false false false)"
+
+# The Terraform modules, the eks Terraform object and its variables, issue #81
+for file in terraform/aws/eks/claude-agent.tf local-cluster/targets/eks/infra/eks.yaml resources/eks-config.yaml; do
+    base="${head}"
+    head="$(commit "${file}")"
+    expect "${base}" "${head}" "$(outputs false false false false false false false false true)"
+done
+
 # Other scripts in bin aren't the CI scripts
 base="${head}"
 head="$(commit bin/ns-list.sh)"
 expect "${base}" "${head}" "$(outputs false false false false false false false false)"
 
 # A new branch's push, with no base, checks everything in the repository
-expect 0000000000000000000000000000000000000000 "${head}" "$(outputs true true true true true true true true)"
-expect 1111111111111111111111111111111111111111 "${head}" "$(outputs true true true true true true true true)"
+expect 0000000000000000000000000000000000000000 "${head}" "$(outputs true true true true true true true true true)"
+expect 1111111111111111111111111111111111111111 "${head}" "$(outputs true true true true true true true true true)"
 
 if [[ "${failures}" -gt 0 ]]; then
     echo "${failures} test(s) failed" >&2

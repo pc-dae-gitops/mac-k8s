@@ -254,11 +254,12 @@ what a change touches and CI runs the checks for it:
 
 | Change | Check |
 | --- | --- |
-| `local-cluster/apps/arc-runners` | `bin/ci-arc-runners-chart.sh`: `helm lint`, `helm template` with BuildKit off and on, and with the runner cache, through the upstream chart, `kubeconform`, checks the sidecar and the cache are only there when they're on, and the runner's resources. `bin/ci-arc-runner-version.sh` checks `runnerImageTag` is `images/arc-runner/VERSION` |
-| `images/arc-runner` | `bin/ci-arc-runner-image.sh`: `hadolint`, the pinned docker CLI and buildx downloads for amd64 and arm64, and a `docker login` without a daemon, and that the `Makefile`'s builder caps its build cache. `bin/ci-arc-runner-apt-test.sh`: `apt-get-update.sh`, which the Dockerfile runs to retry `apt-get update`, e.g. while Ubuntu's mirrors sync, retries and gives up as it should, and every `apt-get install` uses it. `bin/ci-arc-runner-version.sh`: `VERSION` is `x.y.z`, the chart's `runnerImageTag`, and raised by one patch, minor or major step when anything in the image but the `Makefile`, `VERSION` and Markdown changes |
-| `bin/kind-cluster.sh`, `bin/envs.sh`, `bin/lib.sh`, `bin/registry-gc.sh`, `bin/mac-cleanup.sh`, `bin/test`, `resources/kind*` | `shellcheck`, `bin/test/kind-cluster-test.sh` renders the kind configuration with stub `kind`, `docker` and `kubectl`, `bin/test/registry-gc-test.sh` runs `registry-gc.sh` against a real registry, and `bin/test/mac-cleanup-test.sh` runs `mac-cleanup.sh` with stub `docker` and `launchctl` and checks the launchd agent it writes |
+| `local-cluster/apps/arc-runners` | `bin/ci-arc-runners-chart.sh`: `helm lint`, `helm template` with BuildKit off and on, with the runner cache, and with `targetReader`, through the upstream chart, `kubeconform`, checks the sidecar and the cache are only there when they're on, the runner's resources, and that `targetReader` mounts the target's credentials and kubeconfig as files, with no secret in the environment. `bin/ci-arc-runner-version.sh` checks `runnerImageTag` is `images/arc-runner/VERSION` |
+| `images/arc-runner` | `bin/ci-arc-runner-image.sh`: `hadolint`, the pinned docker CLI and buildx downloads for amd64 and arm64, and a `docker login` without a daemon, the pinned AWS CLI's downloads for both are signed with `awscli-public-key.asc` and it runs, and that the `Makefile`'s builder caps its build cache. `bin/ci-arc-runner-apt-test.sh`: `apt-get-update.sh`, which the Dockerfile runs to retry `apt-get update`, e.g. while Ubuntu's mirrors sync, retries and gives up as it should, and every `apt-get install` uses it. `bin/ci-arc-runner-version.sh`: `VERSION` is `x.y.z`, the chart's `runnerImageTag`, and raised by one patch, minor or major step when anything in the image but the `Makefile`, `VERSION` and Markdown changes |
+| `bin/kind-cluster.sh`, `bin/envs.sh`, `bin/lib.sh`, `bin/registry-gc.sh`, `bin/mac-cleanup.sh`, `bin/test`, `resources/kind*` | `shellcheck`, `bin/test/kind-cluster-test.sh` renders the kind configuration with stub `kind`, `docker` and `kubectl`, `bin/test/registry-gc-test.sh` runs `registry-gc.sh` against a real registry, `bin/test/mac-cleanup-test.sh` runs `mac-cleanup.sh` with stub `docker` and `launchctl` and checks the launchd agent it writes, and `bin/test/deploy-apps-test.sh` runs `deploy-apps.sh` with a stub `vault`, e.g. checks `targetReader`'s Vault policy |
 | `.github/workflows`, `.github/actions`, `bin/ci-runs-on` | `actionlint`, with the runner labels in `.github/actionlint.yaml`. `bin/ci-runs-on-test.sh` evaluates every job's `runs-on` with GitHub's expression evaluator, `@actions/expressions`, and checks it names the kind cluster's scale set, one of those labels, with `RUNNER_PREFIX` unset, empty or `local`, `aws-<that scale set>` with `aws`, and the `runner` input or `CLAUDE_AGENT_RUNNER` when they're set |
-| `.github/actions` | `bin/ci-claude-actions.sh`: `shellcheck` on the actions' scripts, and tests of the Claude agent's `raise-issue`, `watch-merge-runs`, `agent-status`, `new-comments` and `activity-log` with a stub `gh`, and a check that a covered run skips the action's later steps |
+| `.github/actions` | `bin/ci-claude-actions.sh`: `shellcheck` on the actions' scripts, and tests of the Claude agent's `raise-issue`, `watch-merge-runs`, `agent-status`, `new-comments` and `activity-log` with a stub `gh`, `target-access` with stub `kubectl` and `aws`, and a check that a covered run skips the action's later steps |
+| `terraform`, `local-cluster/targets/eks/infra`, `resources/eks-config.yaml` | `bin/ci-terraform.sh`: `tofu fmt -check`, `tofu init -backend=false` and `tofu validate` on each module, and checks the Claude agent's role in `terraform/aws/eks/claude-agent.tf` only describes, lists and gets, denies the Terraform state and secret values, and has EKS's view policy |
 | `.github/actions/alert-issues`, `.github/workflows/alert-issues.yaml`, `alerts` | `bin/ci-alert-issues.sh`: tests `alert_issues.py` against a stub GitHub API and on Grafana's rendered payloads in its `testdata`, `kubeconform` on the Flux `Provider` and `Alert` and a check that its address comes from `cluster-config`, and `actionlint` on the configuration repositories' alerts workflow |
 | `bin/ci-*.sh`, `ci.yaml` | all of the above, `shellcheck`, `bin/ci-changes-test.sh` and `bin/ci-arc-runner-version-test.sh` |
 
@@ -494,6 +495,56 @@ that creates, changes or deletes something, e.g. dashboards, alert rules, silenc
 Grafana refuses a Viewer's writes whatever the client. The agent's policy says how to triage the `alert` issues raised
 from Grafana and Flux alerts, and never to silence or change an alert rule to close one.
 
+### The EKS target cluster and AWS
+
+A configuration repository that creates an EKS target cluster from the kind cluster, `setup.sh --kind --target eks`,
+has its agent on the kind cluster, whose `claude-runner-sa` can only read the kind cluster. The agent can also read the
+EKS cluster and its AWS account, read only, so it can diagnose alerts and failures there:
+
+- `terraform/aws/eks/claude-agent.tf` creates the `<cluster>-claude-agent-read` IAM role: AWS's `ViewOnlyAccess`, plus
+  the describe, list and metadata calls diagnosis needs, e.g. `ec2:Describe*`, `rds:Describe*`,
+  `elasticloadbalancing:Describe*`, CloudWatch metrics and logs, and explicit denies for `s3:GetObject` on the
+  Terraform state bucket, which has the outputs and e.g. database passwords, `secretsmanager:GetSecretValue`,
+  `ssm:GetParameter*`, `kms:Decrypt` and `ec2:GetPasswordData`. Not `ReadOnlyAccess`, which reads them. Its EKS access
+  entry has `AmazonEKSViewPolicy`, cluster scoped, which can't read Secrets. Its ARN is `claude_agent_read_role_arn`
+  in the `eks-outputs` secret.
+- Its trust policy allows the identity tofu-controller runs as, the `aws-credentials` secret's, e.g. the AWS SSO role,
+  and EKS Pod Identity. `aws-creds.sh`, which `aws-creds-agent.sh` runs every 15 minutes, assumes it once the role
+  exists and writes its credentials, which last an hour, the most role chaining allows, to Vault at
+  `<prefix>claude-agent-aws-read`, with `AWS_REGION` and the expiry. It writes a kubeconfig for the EKS cluster, from
+  the `eks-outputs` secret, to `<prefix>claude-agent-eks-kubeconfig`. It holds no credentials, its user runs
+  `aws eks get-token`, the AWS credentials are what grant access. `eks-target.sh --finish` runs `aws-creds.sh` again
+  once the cluster is ready, so both are there from the start.
+- The arc-runners chart's `targetReader` adds an ExternalSecret for the two Vault paths in the runner's namespace and
+  mounts it at `/etc/claude-agent-target` as files, not environment variables, so a job running longer than the
+  credentials' hour reads the refreshed ones the kubelet writes: `AWS_SHARED_CREDENTIALS_FILE` and `AWS_CONFIG_FILE`
+  for the AWS CLI, which is in the runner image from 0.7.0, and `TARGET_KUBECONFIG`, for
+  `kubectl --kubeconfig "$TARGET_KUBECONFIG"`. `KUBECONFIG` stays unset, so plain `kubectl` still reads the kind
+  cluster, where tofu-controller, Vault and the `eks` Terraform object are. `deploy-apps.sh` gives the namespace's
+  Vault role read access to the two paths when `targetReader` is enabled. With an existing shared Vault policy,
+  `VAULT_POLICY`, that policy must grant them.
+- On the EKS cluster, the `aws-claude-*` scale sets need no keys: `EKS_CLAUDE_AGENT_NAMESPACES`, comma separated, the
+  `eks` Terraform object's `claude_agent_namespaces`, gets a Pod Identity association for `claude-runner-sa` in each,
+  e.g. `claude-pc-dae-gitops-aws-eks-voters`. In-cluster is the target there, so leave `targetReader` off. Pod
+  Identity doesn't set the region, set `AWS_REGION` with `runner.extraEnv`.
+- The action's `target-access` adds the target cluster and the AWS account, region and role to the agent's "This
+  run", and its policy says to use them read only, never to read Terraform state or secret values, and to make AWS
+  changes through the configuration repository's Terraform or a human.
+
+Turn it on for an agent's app in the configuration repository's `apps.yaml`:
+
+```yaml
+              targetReader:
+                enabled: true
+                vaultSecretsPrefix: ${vaultSecretsPrefix:=}
+```
+
+What the agent can and can't do: it can list and describe the account's resources, read CloudWatch metrics and logs,
+and get, list and watch the EKS cluster's resources but Secrets. It can't change anything in AWS or the cluster, read
+Secrets, the Terraform state, Secrets Manager secrets, SSM parameters or decrypt with KMS. Its credentials are only as
+fresh as `aws-creds-agent.sh` keeps them: when the AWS SSO session ends they expire within the hour, and the agent says
+so.
+
 ### Set up
 
 1. Create a GitHub App for the agent, e.g. `pc-dae-claude-agent`, the reusable workflow's default `app-slug`. Give it
@@ -657,6 +708,7 @@ The EKS settings are set in the cluster repository's `.envrc`. The Terraform var
 | `EKS_NODE_MIN`, `EKS_NODE_MAX`, `EKS_NODE_DESIRED` | Node group size, the desired size is only used when the node group is created | `2`, `4` and `3` |
 | `EKS_NODE_AMI_RELEASE` | Node AMI release version, see [Node AMI](#node-ami) | The latest when the cluster is created |
 | `EKS_PUBLIC_ACCESS_CIDRS` | Comma separated CIDR blocks that can reach the Kubernetes API | This machine's public IP address, looked up each time `setup.sh --target eks` is run |
+| `EKS_CLAUDE_AGENT_NAMESPACES` | Comma separated namespaces on the EKS cluster whose `claude-runner-sa` gets the Claude agent's read-only role through EKS Pod Identity, see The EKS target cluster and AWS | None |
 | `TF_STATE_BUCKET` | Terraform state bucket | `tfstate-<account>-<region>-<EKS_CLUSTER_NAME>` |
 | `TF_LOCK_TABLE` | Terraform state lock table | `tfstate-lock-<EKS_CLUSTER_NAME>` |
 | `AWS_CREDS_FILE` | AWS credentials file | `creds/aws.sh` in the cluster repository |
@@ -708,7 +760,7 @@ An application VPC, e.g. one with VMs, can do the same: peer it with the EKS VPC
 
 ### AWS credentials
 
-Temporary credentials, e.g. from AWS SSO, expire, after which the `eks` Terraform object fails to reconcile. Get new credentials for the session, e.g. `aws sso login`, then run `aws-creds.sh` in the cluster repository's top level folder, with the default kubeconfig pointing at the kind cluster. It replaces `creds/aws.sh` if its credentials have expired or expire within `AWS_CREDS_MIN_MINUTES`, default 45, because a runner pod keeps the credentials it started with, writes the new credentials to Vault, refreshes the `aws-credentials` ExternalSecret and reconciles the Terraform objects.
+Temporary credentials, e.g. from AWS SSO, expire, after which the `eks` Terraform object fails to reconcile. Get new credentials for the session, e.g. `aws sso login`, then run `aws-creds.sh` in the cluster repository's top level folder, with the default kubeconfig pointing at the kind cluster. It replaces `creds/aws.sh` if its credentials have expired or expire within `AWS_CREDS_MIN_MINUTES`, default 45, because a runner pod keeps the credentials it started with, writes the new credentials to Vault, refreshes the `aws-credentials` ExternalSecret and reconciles the Terraform objects. Once the `eks` Terraform object has created the Claude agent's read-only role, it also writes the role's credentials and the agent's EKS kubeconfig to Vault, see The EKS target cluster and AWS in the Claude agent section. `aws-creds-agent.sh --install` runs it every 15 minutes with a launchd agent.
 
 ### Destroy
 

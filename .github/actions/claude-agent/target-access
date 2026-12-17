@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+
+# Prints the "This run" lines for the Claude agent's read-only access to the target cluster and its AWS account, see
+# the arc-runners chart's targetReader and terraform/aws/eks/claude-agent.tf in pc-dae-gitops/mac-k8s:
+#   - Target cluster: <kubeconfig context>, read only, with kubectl --kubeconfig "$TARGET_KUBECONFIG" ...
+#   - AWS: account <id>, region <region>, read only, as <role session ARN> ...
+# usage: target-access
+#
+# The runner's environment says what it has:
+#   TARGET_KUBECONFIG                  The target cluster's kubeconfig, mounted from Vault by targetReader on the kind
+#                                      cluster. Its user runs aws eks get-token with the read-only role
+#   AWS_SHARED_CREDENTIALS_FILE        The read-only role's credentials, mounted by targetReader, refreshed hourly
+#   AWS_CONTAINER_CREDENTIALS_FULL_URI The read-only role through EKS Pod Identity, on the EKS cluster
+# The identity is aws sts get-caller-identity's, so the agent knows which role it is. Problems are reported in the
+# lines, so the agent still runs, without the access, when the credentials are missing or have expired.
+
+set -euo pipefail
+
+if [[ $# -ne 0 ]]; then
+    echo "usage: target-access" >&2
+    exit 2
+fi
+
+if [[ -n "${TARGET_KUBECONFIG:-}" && -s "${TARGET_KUBECONFIG}" ]]; then
+    context="$(kubectl --kubeconfig "${TARGET_KUBECONFIG}" config current-context 2>/dev/null || true)"
+    echo "- Target cluster: ${context:-unknown}, read only, with \`kubectl --kubeconfig \"\$TARGET_KUBECONFIG\"\`, see The target cluster and AWS"
+elif [[ -n "${TARGET_KUBECONFIG:-}" ]]; then
+    echo "- Target cluster: none, TARGET_KUBECONFIG is set but ${TARGET_KUBECONFIG} is missing or empty, e.g. the EKS cluster doesn't exist yet"
+else
+    echo "- Target cluster: none, TARGET_KUBECONFIG isn't set for this runner scale set"
+fi
+
+if [[ -n "${AWS_SHARED_CREDENTIALS_FILE:-}" && -s "${AWS_SHARED_CREDENTIALS_FILE}" ]]; then
+    source="the read-only role's credentials in \$AWS_SHARED_CREDENTIALS_FILE"
+elif [[ -n "${AWS_CONTAINER_CREDENTIALS_FULL_URI:-}" ]]; then
+    source="the read-only role through EKS Pod Identity"
+else
+    echo "- AWS: none, this runner scale set has no AWS credentials"
+    exit 0
+fi
+if ! command -v aws >/dev/null 2>&1; then
+    echo "- AWS: none, the runner image has no AWS CLI, it needs arc-runner 0.7.0 or later"
+    exit 0
+fi
+if identity="$(timeout 30 aws sts get-caller-identity --query '[Account, Arn]' --output text 2>/dev/null)" && [[ -n "${identity}" ]]; then
+    read -r account arn <<<"${identity}"
+    region="$(aws configure get region 2>/dev/null || true)"
+    region="${AWS_REGION:-${region:-${AWS_DEFAULT_REGION:-}}}"
+    echo "- AWS: account ${account}, region ${region:-not set, pass --region}, read only, as ${arn}, from ${source}, see The target cluster and AWS"
+else
+    echo "- AWS: none, ${source} didn't work, aws sts get-caller-identity failed, e.g. they have expired"
+fi
