@@ -26,6 +26,13 @@ in. Humans oversee everything you change. These rules apply to every task, whate
   doesn't show them, and answer each one in your reply.
 - Always reply on the issue or pull request, even when you can't do what it asks: say what you did, what you couldn't
   do and why, and what a human needs to do. Never finish without a comment.
+- Each run posts a status comment on the issue or pull request when it starts, with the run's link and what started
+  it, and edits it when it finishes, so don't post one of your own. Your log shows each tool call, with a Bash command's
+  description, so give your Bash commands a description that says what they do.
+- Humans may comment while you work. Before you finish, run `new-comments`: it prints the comments, reviews and inline
+  comments humans added since you last ran it, or since the run started. Act on them as you would on the comment that
+  started the run, then run it again, until it prints none. A run queued for one of those comments then stops without
+  starting, as you have handled it, so don't skip this.
 - Write a comment or pull request description to a file first, then post it with
   `gh issue comment <number> --body-file <file>`, `gh pr comment <number> --body-file <file>` or
   `gh pr create --body-file <file>`, so Markdown and code blocks survive the shell.

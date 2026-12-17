@@ -32,7 +32,7 @@ on:
   workflow_call:
     inputs:
       runner:
-        description: The runner scale set, claude-<owner>-<repository> when empty
+        description: The runner scale set, the calling repository's CLAUDE_AGENT_RUNNER variable when empty, or claude-<owner>-<repository> when that isn't set
         type: string
         default: ""
       app-slug:
@@ -127,7 +127,7 @@ jobs:
           (github.event.pull_request.user.login == format('{0}[bot]', inputs.app-slug) &&
             github.event.review.state != 'approved'))
       )
-    runs-on: ${{ inputs.runner != '' && inputs.runner || format('claude-{0}-{1}', github.repository_owner, github.event.repository.name) }}
+    runs-on: ${{ inputs.runner != '' && inputs.runner || vars.CLAUDE_AGENT_RUNNER || format('claude-{0}-{1}', github.repository_owner, github.event.repository.name) }}
     timeout-minutes: 5
     outputs:
       allowed: ${{ steps.check.outputs.allowed }}
@@ -171,7 +171,7 @@ jobs:
       !(github.event_name == 'pull_request_review' && !contains(github.event.review.body, inputs.trigger-phrase) &&
         !(github.event.pull_request.user.login == format('{0}[bot]', inputs.app-slug) &&
           github.event.review.state != 'approved'))
-    runs-on: ${{ inputs.runner != '' && inputs.runner || format('claude-{0}-{1}', github.repository_owner, github.event.repository.name) }}
+    runs-on: ${{ inputs.runner != '' && inputs.runner || vars.CLAUDE_AGENT_RUNNER || format('claude-{0}-{1}', github.repository_owner, github.event.repository.name) }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     # One run at a time per issue or pull request, queued rather than cancelled, so no comment is missed
     concurrency:
@@ -206,7 +206,7 @@ jobs:
       github.event.pull_request.user.login == format('{0}[bot]', inputs.app-slug) &&
       startsWith(github.event.pull_request.head.ref, inputs.branch-prefix) &&
       github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ inputs.runner != '' && inputs.runner || format('claude-{0}-{1}', github.repository_owner, github.event.repository.name) }}
+    runs-on: ${{ inputs.runner != '' && inputs.runner || vars.CLAUDE_AGENT_RUNNER || format('claude-{0}-{1}', github.repository_owner, github.event.repository.name) }}
     # Watching the merge's runs takes up to merge-watch-minutes
     timeout-minutes: 90
     concurrency:

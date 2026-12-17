@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+
+# Prints the comments, reviews and inline review comments humans added to the issue or pull request the agent is
+# working on since it last ran new-comments, or since its run started, so it acts on them before it finishes rather
+# than leaving them to another run. Records when it checked, the agent's status comment says the run handled the
+# comments up to then, and a run queued for one of them stops without starting Claude, see agent-status.
+# usage: new-comments [number]
+# Needs GH_TOKEN, GITHUB_REPOSITORY, CLAUDE_AGENT_BOT and CLAUDE_AGENT_STATE_DIR, and CLAUDE_AGENT_NUMBER without a
+# number.
+
+set -euo pipefail
+
+if [[ $# -gt 1 ]]; then
+  echo "usage: new-comments [number]" >&2
+  exit 2
+fi
+repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is not set}"
+state="${CLAUDE_AGENT_STATE_DIR:?CLAUDE_AGENT_STATE_DIR is not set}"
+bot="${CLAUDE_AGENT_BOT:?CLAUDE_AGENT_BOT is not set}"
+number="${1:-${CLAUDE_AGENT_NUMBER:-}}"
+if [[ ! "${number}" =~ ^[0-9]+$ ]]; then
+  echo "usage: new-comments [number], the issue or pull request number, CLAUDE_AGENT_NUMBER isn't set" >&2
+  exit 2
+fi
+mkdir -p "${state}"
+
+since="$(cat "${state}/checked-at" 2> /dev/null || cat "${state}/started-at" 2> /dev/null || true)"
+since="${since:-1970-01-01T00:00:00Z}"
+# Taken before the queries, so a comment added while they run is found next time
+checked="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+# Everything after $since not by a bot, as {at, by, kind, url, body}, and the Claude reviewer's reviews, posted by the
+# agent's App with a marker, which start the agent too
+# shellcheck disable=SC2016 # jq's variables
+filter='.[] | select((.user.login != $bot and .user.type != "Bot") or ((.body // "") | contains("<!-- claude-reviewer -->")))'
+{
+  gh api --paginate "repos/${repo}/issues/${number}/comments?since=${since}&per_page=100" |
+    jq -c --arg bot "${bot}" "${filter} | {at: .created_at, by: .user.login, kind: \"comment\", url: .html_url, body}"
+  if [[ "$(gh api "repos/${repo}/issues/${number}" --jq '.pull_request != null')" == true ]]; then
+    gh api --paginate "repos/${repo}/pulls/${number}/reviews?per_page=100" |
+      jq -c --arg bot "${bot}" "${filter} | select(.state != \"PENDING\") |
+        {at: .submitted_at, by: .user.login, kind: \"review, \(.state)\", url: .html_url, body}"
+    gh api --paginate "repos/${repo}/pulls/${number}/comments?since=${since}&per_page=100" |
+      jq -c --arg bot "${bot}" "${filter} |
+        {at: .created_at, by: .user.login, kind: \"inline comment on \(.path):\(.line // .original_line)\",
+         url: .html_url, body}"
+  fi
+} | jq -s -r --arg since "${since}" '
+  [.[] | select(.at > $since)] | sort_by(.at) |
+  if length == 0 then "No new comments on #'"${number}"' since \($since)"
+  else .[] | "--- \(.kind) by @\(.by) at \(.at), \(.url)\n\(.body // "")\n"
+  end'
+
+echo "${checked}" > "${state}/checked-at"

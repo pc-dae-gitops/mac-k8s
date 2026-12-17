@@ -16,5 +16,8 @@ of the repository's README.
 | `read-repo` | Lets the agent clone another repository, read-only, into an ignored directory in its workspace |
 | `repo-gh` | Lets the agent read another repository's issues and pull requests |
 | `push-branch` | Pushes the agent's current branch, if it starts with the branch prefix |
+| `agent-status` | Posts the run's status comment when it starts, edits it when it finishes, and tells a queued run whether an earlier run already handled what started it |
+| `new-comments` | Lets the agent see the comments, reviews and inline comments humans added while it worked, it runs it before it finishes |
+| `activity-log` | Claude Code `PreToolUse` hook that writes each tool call, and what the agent said before it, to the run's log as it happens |
 | `watch-merge-runs` | Used by the merge job, not the agent: watches the workflow runs a merge starts and raises an issue for the agent when one fails |
 | `raise-issue` | Lets the agent raise an issue on another repository, for that repository's agent, or on this one, labelled with the agent's label so the agent acts on every later comment |

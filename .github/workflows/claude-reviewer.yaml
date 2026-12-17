@@ -26,7 +26,7 @@ on:
   workflow_call:
     inputs:
       runner:
-        description: The runner scale set, claude-<owner>-<repository> when empty
+        description: The runner scale set, the calling repository's CLAUDE_AGENT_RUNNER variable when empty, or claude-<owner>-<repository> when that isn't set
         type: string
         default: ""
       app-slug:
@@ -71,7 +71,7 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       (contains(github.event.pull_request.labels.*.name, inputs.label-trigger) ||
         github.event.pull_request.user.login == format('{0}[bot]', inputs.app-slug))
-    runs-on: ${{ inputs.runner != '' && inputs.runner || format('claude-{0}-{1}', github.repository_owner, github.event.repository.name) }}
+    runs-on: ${{ inputs.runner != '' && inputs.runner || vars.CLAUDE_AGENT_RUNNER || format('claude-{0}-{1}', github.repository_owner, github.event.repository.name) }}
     timeout-minutes: 5
     outputs:
       allowed: ${{ steps.check.outputs.allowed }}
@@ -113,7 +113,7 @@ jobs:
   review:
     needs: authorise
     if: needs.authorise.outputs.allowed == 'true'
-    runs-on: ${{ inputs.runner != '' && inputs.runner || format('claude-{0}-{1}', github.repository_owner, github.event.repository.name) }}
+    runs-on: ${{ inputs.runner != '' && inputs.runner || vars.CLAUDE_AGENT_RUNNER || format('claude-{0}-{1}', github.repository_owner, github.event.repository.name) }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     # A newer commit supersedes a review in progress
     concurrency:

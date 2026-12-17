@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+
+# Claude Code PreToolUse hook that logs what the agent is doing to the workflow run's log as it does it: what it said
+# since its last tool call, and the tool it is calling with a short description, e.g. a Bash command's description or
+# a file's path. Never a tool's output, the run's log is public on a public repository. claude-code-action hides
+# Claude's messages from the log, so this writes to the step's own standard output, the pipe the runner reads the log
+# from, found by walking up the process tree to the step's process, the child of Runner.Worker. Also appends every line
+# to CLAUDE_AGENT_ACTIVITY_LOG, which the action prints after the run when the step's output couldn't be found.
+# usage: activity-log, with the hook's JSON on standard input, configured in the action's settings
+# Never fails and prints nothing to its own standard output, so it never changes what Claude Code does.
+
+set -uo pipefail
+
+log_file="${CLAUDE_AGENT_ACTIVITY_LOG:-${RUNNER_TEMP:-/tmp}/claude-agent/activity.log}"
+mkdir -p "$(dirname "${log_file}")" 2> /dev/null || true
+seen_file="${log_file}.seen"
+max=300
+
+input="$(cat)"
+
+# One line, at most $max characters, so a message can't start a workflow command, those must start a line
+function clip() {
+  local text
+  text="$(tr '\r\n\t' '   ' <<< "$1" | tr -s ' ')"
+  text="${text# }"
+  text="${text% }"
+  if [[ "${#text}" -gt "${max}" ]]; then
+    text="${text:0:${max}}…"
+  fi
+  printf '%s' "${text}"
+}
+
+# The step's standard output: the ancestor whose parent is Runner.Worker
+function step_output() {
+  local pid="$$" parent
+  while [[ "${pid}" -gt 1 ]]; do
+    parent="$(awk '/^PPid:/ {print $2}' "/proc/${pid}/status" 2> /dev/null)" || return 1
+    [[ -n "${parent}" ]] || return 1
+    if [[ "$(cat "/proc/${parent}/comm" 2> /dev/null)" == "Runner.Worker" ]]; then
+      echo "/proc/${pid}/fd/1"
+      return 0
+    fi
+    pid="${parent}"
+  done
+  return 1
+}
+
+out="${CLAUDE_AGENT_ACTIVITY_OUT:-$(step_output || true)}"
+function emit() {
+  local line
+  line="[agent $(date -u +%H:%M:%S)] $(clip "$1")"
+  echo "${line}" >> "${log_file}" 2> /dev/null
+  if [[ -n "${out}" ]] && echo "${line}" 2> /dev/null >> "${out}"; then
+    : > "${log_file}.live" 2> /dev/null
+  fi
+}
+
+# What the agent said since the last hook, from its transcript, the text blocks of its messages, not its thinking
+transcript="$(jq -r '.transcript_path // empty' <<< "${input}" 2> /dev/null)"
+if [[ -n "${transcript}" && -r "${transcript}" ]]; then
+  # The transcript only grows, so the lines after those already read, unless it is another transcript
+  read -r seen_path seen_lines 2> /dev/null < "${seen_file}" || true
+  [[ "${seen_path:-}" == "${transcript}" && "${seen_lines:-}" =~ ^[0-9]+$ ]] || seen_lines=0
+  lines="$(wc -l < "${transcript}")"
+  if [[ "${lines}" -gt "${seen_lines}" ]]; then
+    while IFS= read -r text; do
+      [[ -n "${text}" ]] && emit "says: ${text}"
+    done < <(sed -n "$((seen_lines + 1)),${lines}p" "${transcript}" | jq -r 'select(.type == "assistant") |
+        [.message.content[]? | select(.type == "text") | .text] | join(" ") | gsub("[\\r\\n\\t]+"; " ") |
+        select(. != "")' 2> /dev/null)
+    echo "${transcript} ${lines}" > "${seen_file}" 2> /dev/null
+  fi
+fi
+
+# The tool call, with a short description of it, never its output
+call="$(jq -r '
+  .tool_name as $tool | (.tool_input // {}) as $in |
+  ($tool | sub("^mcp__"; "mcp ")) + (
+    if $tool == "Bash" then ($in.description // $in.command // "")
+    elif ($tool | test("^(Read|Write|Edit|MultiEdit|NotebookEdit)$")) then ($in.file_path // $in.notebook_path // "")
+    elif $tool == "Grep" then "\($in.pattern // "") in \($in.path // ".")"
+    elif $tool == "Glob" then ($in.pattern // "")
+    elif $tool == "WebFetch" then ($in.url // "")
+    elif $tool == "WebSearch" then ($in.query // "")
+    elif $tool == "Task" or $tool == "Agent" then ($in.description // "")
+    elif $tool == "TodoWrite" then
+      "\([$in.todos[]? | select(.status == "completed")] | length) of \([$in.todos[]?] | length) done" +
+      ([$in.todos[]? | select(.status == "in_progress") | .content] | if length > 0 then ", now: " + join("; ") else "" end)
+    else ""
+    end | if . == "" then "" else ": " + . end)' <<< "${input}" 2> /dev/null)"
+if [[ -n "${call}" ]]; then
+  # Paths relative to the workspace, shorter
+  [[ -n "${GITHUB_WORKSPACE:-}" ]] && call="${call//${GITHUB_WORKSPACE}\//}"
+  emit "${call}"
+fi
+
+exit 0

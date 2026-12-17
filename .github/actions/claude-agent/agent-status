@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+
+# The agent's status comment on the issue or pull request a run is for, so a human can follow the run from there.
+# usage: agent-status start|finish <conclusion> [execution file]|covered
+#   start     posts "working on <what triggered the run>", with the run's link, and records the comment's id and the
+#             time the run started in the state directory
+#   finish    edits that comment to say the run finished, its conclusion and how long it took, with the agent's own
+#             summary from the execution file, and records the time up to which the run handled comments, the time the
+#             agent last ran new-comments, or the run's start when it didn't or the run failed
+#   covered   exits 0 when an earlier run of the agent handled what triggered this one, its status comment's
+#             handled-through time is after the trigger, so this run can stop without starting Claude, 1 otherwise
+# Needs GH_TOKEN, GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_EVENT_NAME, GITHUB_EVENT_PATH, CLAUDE_AGENT_NUMBER, the issue
+# or pull request number, CLAUDE_AGENT_BOT, the agent's login, and CLAUDE_AGENT_STATE_DIR.
+
+set -euo pipefail
+
+usage="usage: agent-status start|finish <conclusion> [execution file]|covered"
+repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is not set}"
+number="${CLAUDE_AGENT_NUMBER:?CLAUDE_AGENT_NUMBER is not set}"
+state="${CLAUDE_AGENT_STATE_DIR:?CLAUDE_AGENT_STATE_DIR is not set}"
+event="${GITHUB_EVENT_PATH:?GITHUB_EVENT_PATH is not set}"
+bot="${CLAUDE_AGENT_BOT:?CLAUDE_AGENT_BOT is not set}"
+run_url="${GITHUB_SERVER_URL:-https://github.com}/${repo}/actions/runs/${GITHUB_RUN_ID:?GITHUB_RUN_ID is not set}"
+marker="<!-- claude-agent-status"
+mkdir -p "${state}"
+
+if [[ ! "${number}" =~ ^[0-9]+$ ]]; then
+  echo "agent-status: CLAUDE_AGENT_NUMBER, ${number}, isn't a number" >&2
+  exit 2
+fi
+
+function now() {
+  date -u +%Y-%m-%dT%H:%M:%SZ
+}
+
+# What started the run, as Markdown, from the event
+function trigger() {
+  jq -r --arg event "${GITHUB_EVENT_NAME:-}" '
+    if $event == "issue_comment" or $event == "pull_request_review_comment" then
+      "[a comment by @\(.comment.user.login)](\(.comment.html_url))"
+    elif $event == "pull_request_review" then
+      "[@\(.review.user.login)'"'"'s review, \(.review.state)](\(.review.html_url))"
+    elif $event == "issues" and .action == "labeled" then
+      "the `\(.label.name)` label, added by @\(.sender.login)"
+    elif $event == "issues" and .action == "opened" then
+      "the issue, opened by @\(.sender.login)"
+    else
+      "a `\($event)` event from @\(.sender.login // "unknown")"
+    end' "${event}"
+}
+
+# When what started the run happened, in UTC, as GitHub's API gives times
+function trigger_time() {
+  jq -r --arg event "${GITHUB_EVENT_NAME:-}" '
+    if $event == "issue_comment" or $event == "pull_request_review_comment" then .comment.created_at
+    elif $event == "pull_request_review" then .review.submitted_at
+    elif $event == "issues" and .action == "opened" then .issue.created_at
+    else (.issue // .pull_request).updated_at
+    end // empty' "${event}"
+}
+
+# Posts body file $2 as a new comment, or edits comment $1 when it is set, prints the comment's id
+function comment() {
+  if [[ -n "$1" ]]; then
+    gh api -X PATCH "repos/${repo}/issues/comments/$1" -F "body=@$2" --jq .id
+  else
+    gh api -X POST "repos/${repo}/issues/${number}/comments" -F "body=@$2" --jq .id
+  fi
+}
+
+case "${1:-}" in
+  start)
+    [[ $# -eq 1 ]] || { echo "${usage}" >&2; exit 2; }
+    started="$(now)"
+    echo "${started}" > "${state}/started-at"
+    body="${state}/status-start.md"
+    {
+      echo "${marker} run=${GITHUB_RUN_ID} -->"
+      echo "🔄 **The Claude agent is working on $(trigger).**"
+      echo
+      echo "It will edit this comment when it finishes. Its progress is in the run's log, in the Run Claude step."
+      echo
+      echo "[View job run](${run_url}), started ${started}"
+    } > "${body}"
+    # A status comment is for humans, the run carries on without it
+    if id="$(comment "" "${body}")"; then
+      echo "${id}" > "${state}/status-comment-id"
+      echo "Posted status comment ${id} on #${number}"
+    else
+      echo "::warning::Could not post the agent's status comment on #${number}"
+    fi
+    ;;
+
+  finish)
+    [[ $# -ge 2 && $# -le 3 ]] || { echo "${usage}" >&2; exit 2; }
+    conclusion="$2"
+    execution="${3:-}"
+    finished="$(now)"
+    started="$(cat "${state}/started-at" 2> /dev/null || echo "${finished}")"
+    # Comments up to the agent's last new-comments check were handled, if the run succeeded, otherwise only those
+    # before the run started
+    handled="${started}"
+    if [[ "${conclusion}" == "success" && -s "${state}/checked-at" ]]; then
+      handled="$(cat "${state}/checked-at")"
+    fi
+    minutes=$(( ($(date -u -d "${finished}" +%s) - $(date -u -d "${started}" +%s) + 59) / 60 ))
+    case "${conclusion}" in
+      success) icon="✅" ;;
+      cancelled) icon="⏹️" ;;
+      *) icon="❌" ;;
+    esac
+    summary=""
+    if [[ -n "${execution}" && -f "${execution}" ]]; then
+      summary="$(jq -r '[.[] | select(.type == "result")] | last | .result // empty' "${execution}" 2> /dev/null || true)"
+      if [[ "${#summary}" -gt 4000 ]]; then
+        summary="${summary:0:4000}…"
+      fi
+    fi
+    body="${state}/status-finish.md"
+    {
+      echo "${marker} run=${GITHUB_RUN_ID} handled-through=${handled} -->"
+      echo "${icon} **The Claude agent finished working on $(trigger): ${conclusion}**, in ${minutes} minutes."
+      echo
+      if [[ -n "${summary}" ]]; then
+        echo "<details><summary>The agent's summary of the run</summary>"
+        echo
+        echo "${summary}"
+        echo
+        echo "</details>"
+        echo
+      fi
+      if [[ "${conclusion}" != "success" ]]; then
+        echo "The run didn't finish normally, see its log. Comment again to start the agent again."
+        echo
+      fi
+      echo "[View job run](${run_url}), started ${started}, finished ${finished}"
+    } > "${body}"
+    id="$(cat "${state}/status-comment-id" 2> /dev/null || true)"
+    if ! comment "${id}" "${body}" > /dev/null; then
+      echo "::warning::Could not update the agent's status comment on #${number}"
+    fi
+    ;;
+
+  covered)
+    [[ $# -eq 1 ]] || { echo "${usage}" >&2; exit 2; }
+    triggered="$(trigger_time)"
+    if [[ -z "${triggered}" ]]; then
+      exit 1
+    fi
+    # The latest handled-through time in the agent's own status comments, others' comments can't stop a run
+    handled="$(gh api --paginate "repos/${repo}/issues/${number}/comments?per_page=100" --jq \
+      ".[] | select(.user.login == \"${bot}\") | .body | select(startswith(\"${marker}\")) |
+        capture(\"handled-through=(?<t>[0-9TZ:-]+)\").t" | sort | tail -n 1)"
+    # Both are UTC times in the same format, so they compare as strings
+    if [[ -n "${handled}" && ! "${triggered}" > "${handled}" ]]; then
+      echo "An earlier run handled comments up to ${handled}, what started this run is from ${triggered}"
+      exit 0
+    fi
+    exit 1
+    ;;
+
+  *)
+    echo "${usage}" >&2
+    exit 2
+    ;;
+esac

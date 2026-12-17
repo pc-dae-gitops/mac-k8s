@@ -215,7 +215,7 @@ what a change touches and CI runs the checks for it:
 | `images/arc-runner` | `bin/ci-arc-runner-image.sh`: `hadolint`, the pinned docker CLI and buildx downloads for amd64 and arm64, and a `docker login` without a daemon. `bin/ci-arc-runner-apt-test.sh`: `apt-get-update.sh`, which the Dockerfile runs to retry `apt-get update`, e.g. while Ubuntu's mirrors sync, retries and gives up as it should, and every `apt-get install` uses it. `bin/ci-arc-runner-version.sh`: `VERSION` is `x.y.z`, the chart's `runnerImageTag`, and raised by one patch, minor or major step when anything in the image but the `Makefile`, `VERSION` and Markdown changes |
 | `bin/kind-cluster.sh`, `bin/envs.sh`, `bin/lib.sh`, `bin/test`, `resources/kind*` | `shellcheck`, and `bin/test/kind-cluster-test.sh` renders the kind configuration with stub `kind`, `docker` and `kubectl` |
 | `.github/workflows`, `.github/actions` | `actionlint`, with the runner labels in `.github/actionlint.yaml` |
-| `.github/actions` | `bin/ci-claude-actions.sh`: `shellcheck` on the actions' scripts, and tests of the Claude agent's `raise-issue` and `watch-merge-runs` with a stub `gh` |
+| `.github/actions` | `bin/ci-claude-actions.sh`: `shellcheck` on the actions' scripts, and tests of the Claude agent's `raise-issue`, `watch-merge-runs`, `agent-status`, `new-comments` and `activity-log` with a stub `gh`, and a check that a covered run skips the action's later steps |
 | `.github/actions/alert-issues`, `.github/workflows/alert-issues.yaml`, `alerts` | `bin/ci-alert-issues.sh`: tests `alert_issues.py` against a stub GitHub API and on Grafana's rendered payloads in its `testdata`, `kubeconform` on the Flux `Provider` and `Alert` and a check that its address comes from `cluster-config`, and `actionlint` on the configuration repositories' alerts workflow |
 | `bin/ci-*.sh`, `ci.yaml` | all of the above, `shellcheck`, `bin/ci-changes-test.sh` and `bin/ci-arc-runner-version-test.sh` |
 
@@ -265,6 +265,17 @@ How it works:
   events' `author_association` says `CONTRIBUTOR` for organisation members whose membership is private. Anyone else's issues and comments are ignored, the
   repositories are public and the agent can read the cluster.
 - The agent answers questions with a comment. It makes changes on `claude/` branches and opens a pull request.
+- Each run posts a status comment on the issue or pull request when it starts, saying what started it, e.g. a link to
+  the comment, with the run's link, and edits it when it finishes, with the conclusion, how long it took and the
+  agent's own summary, `agent-status` in the action. The run's log, in the Run Claude step, shows what the agent does
+  as it does it: each tool call, with a Bash command's description or a file's path, and anything the agent says
+  between them, from `activity-log`, a Claude Code `PreToolUse` hook. Never the tools' output, the logs are public,
+  and not the model's thinking, which Claude Code doesn't record in readable form.
+- One run at a time works on an issue or pull request, the `agent` job's concurrency group, and at most one more waits,
+  GitHub cancels an older waiting run when a newer one queues. Before it finishes, the agent runs `new-comments`, which
+  prints the comments, reviews and inline comments humans added while it worked, acts on them, and records when it
+  last checked in its status comment. The waiting run then finds its comment was handled and stops in seconds, without
+  starting Claude or posting a status comment.
 - A human reviews the pull request. On the agent's own pull requests, every review that isn't an approval, and every
   comment, goes to the agent without `@claude`: it reads the review's inline comments with `pr-review-comments`, pushes
   the changes to the pull request's branch and replies. Inline comments start it once, with their review, not one by
@@ -355,6 +366,12 @@ Each repository has one runner scale set, `claude-<owner>-<repository>`, e.g. `c
 the repository's workflow runs on. The kind cluster always runs them, from its configuration repository's
 `local-cluster/apps/inputs/apps.yaml`, e.g. `pc-dae-gitops/aws-eks-voters`'s, so the agent reads the kind cluster. An
 EKS cluster, `setup.sh --target eks`, never runs them, so a repository's scale set runs in only one cluster.
+
+To run a repository's agent on another runner scale set, e.g. one in the EKS cluster, set the repository's
+`CLAUDE_AGENT_RUNNER` Actions variable to the scale set's name, `gh variable set CLAUDE_AGENT_RUNNER --body <name>`, or
+pass the workflows' `runner` input. The reusable workflows' jobs, the agent's, the merge job's and the reviewer's, run
+there, and so the agent reads that scale set's cluster. GitHub has no runner fallback: a job waits for the scale set
+it names, so a job for the kind cluster's scale set waits while the MacBook sleeps.
 
 ### Metrics, logs and alerts
 
