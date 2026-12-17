@@ -4,6 +4,8 @@
 # there are no apps to configure rather than exit silently, and a list of apps configures each and says how many.
 # The script is copied into a test folder with stub envs.sh and lib.sh, which set the environment and stub the cluster
 # functions, and a stub vault command, which logs its calls, so it runs without a cluster or Vault.
+# An arc-runners release with targetReader enabled gets read access to the Claude agent's EKS credentials and
+# kubeconfig in its app's Vault policy, and a key that isn't a plain path is rejected.
 # usage: bin/test/deploy-apps-test.sh, needs yq
 
 set -euo pipefail
@@ -45,6 +47,10 @@ EOT
 cat > "${test_dir}/stubs/vault" <<'EOT'
 #!/usr/bin/env bash
 echo "vault $*" >> "${STUB_LOG}"
+# The policy, from stdin
+if [[ "$1 $2" == "policy write" ]]; then
+  sed 's/^/  /' >> "${STUB_LOG}"
+fi
 EOT
 chmod +x "${test_dir}/stubs/vault"
 
@@ -115,6 +121,49 @@ if run_case "spec:
   grep -q "^Configured 2 app(s) from .*apps.yaml$" "${test_dir}/output" || fail "two apps: expected the count"
 else
   fail "two apps: deploy-apps.sh failed"; cat "${test_dir}/output" >&2
+fi
+
+echo "Test: an arc-runners release with targetReader enabled can read the Claude agent's EKS credentials and kubeconfig"
+if run_case "spec:
+  defaultValues:
+    apps:
+      - name: claude-a
+        namespace: claude-a
+        releases:
+          - name: claude
+            chart: ./local-cluster/apps/arc-runners/chart
+            values:
+              targetReader:
+                enabled: true
+      - name: claude-b
+        namespace: claude-b
+        releases:
+          - name: claude
+            chart: ./local-cluster/apps/arc-runners/chart
+            values:
+              targetReader:
+                enabled: false
+      - name: claude-c
+        namespace: claude-c
+        releases:
+          - name: claude
+            chart: ./local-cluster/apps/arc-runners/chart
+            values:
+              targetReader:
+                enabled: true
+                awsSecretKey: bad*key"; then
+  fail "targetReader: deploy-apps.sh should fail for a key with a glob"
+else
+  grep -q "targetReader secret key bad\*key may only contain" "${test_dir}/output" ||
+    { fail "targetReader: expected the invalid key error"; cat "${test_dir}/output" >&2; }
+  sed -n '/^vault policy write app-claude-a /,/^vault /p' "${test_dir}/calls.log" > "${test_dir}/policy-a"
+  sed -n '/^vault policy write app-claude-b /,/^vault /p' "${test_dir}/calls.log" > "${test_dir}/policy-b"
+  for key in claude-agent-aws-read claude-agent-eks-kubeconfig; do
+    grep -q "^  path \"secret/data/${key}\" {$" "${test_dir}/policy-a" ||
+      { fail "targetReader enabled: the policy doesn't grant ${key}"; cat "${test_dir}/calls.log" >&2; }
+    ! grep -q "${key}" "${test_dir}/policy-b" || fail "targetReader disabled: the policy grants ${key}"
+  done
+  ! grep -q "^vault policy write app-claude-c " "${test_dir}/calls.log" || fail "targetReader: the invalid key's policy was written"
 fi
 
 echo "Test: a failure configuring an app fails the script and doesn't report the apps configured"

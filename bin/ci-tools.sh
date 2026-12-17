@@ -5,8 +5,9 @@
 # image has.
 # registry is the distribution project's registry, the version in the registry:2 image the kind registry extra runs, for
 # bin/test/registry-gc-test.sh, checked against the release's SHA-256.
-# Usage: bin/ci-tools.sh <tool>... (kubeconform, hadolint, actionlint, shellcheck, mcp-grafana, registry)
-# Version: 1.3
+# tofu is OpenTofu, which tofu-controller runs, for bin/ci-terraform.sh, checked against the release's SHA256SUMS.
+# Usage: bin/ci-tools.sh <tool>... (kubeconform, hadolint, actionlint, shellcheck, mcp-grafana, registry, tofu)
+# Version: 1.4
 
 set -euo pipefail
 
@@ -15,6 +16,7 @@ HADOLINT_VERSION="${HADOLINT_VERSION:-2.16.1}"
 ACTIONLINT_VERSION="${ACTIONLINT_VERSION:-1.7.12}"
 SHELLCHECK_VERSION="${SHELLCHECK_VERSION:-0.12.0}"
 REGISTRY_VERSION="${REGISTRY_VERSION:-2.8.3}"
+TOFU_VERSION="${TOFU_VERSION:-1.13.12}"
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." &>/dev/null && pwd)"
 function image_arg() {
@@ -70,6 +72,14 @@ for tool in "$@"; do
             echo "$(awk '{print $1}' "${tmp}/${archive}.sha256")  ${tmp}/${archive}" | sha256sum -c --quiet -
             tar -xzf "${tmp}/${archive}" -C "${tmp}" registry
             install -m 755 "${tmp}/registry" "${BIN_DIR}/registry" ;;
+        tofu)
+            archive="tofu_${TOFU_VERSION}_linux_${arch}.tar.gz"
+            base="https://github.com/opentofu/opentofu/releases/download/v${TOFU_VERSION}"
+            curl -fsSL -o "${tmp}/${archive}" "${base}/${archive}"
+            curl -fsSL -o "${tmp}/SHA256SUMS" "${base}/tofu_${TOFU_VERSION}_SHA256SUMS"
+            (cd "${tmp}" && grep " ${archive}\$" SHA256SUMS | sha256sum -c --quiet -)
+            tar -xzf "${tmp}/${archive}" -C "${tmp}" tofu
+            install -m 755 "${tmp}/tofu" "${BIN_DIR}/tofu" ;;
         *) echo "unknown tool: ${tool}" >&2; exit 1 ;;
     esac
 done

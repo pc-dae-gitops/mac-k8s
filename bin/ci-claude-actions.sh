@@ -8,9 +8,10 @@
 # untrusted pull request restriction on the agent's own pull requests, and push-branch, which pushes only the agent's
 # own branches, and a branch it rebased on the default branch only with a lease, against a local origin. Tests mcp-config, which writes the agent's MCP configuration, and starts the image's mcp-grafana with it to
 # check it lists the query tools and no write tools. Runs action.yml's prompt step for new issues, the agent App's with
-# the label or without, and checks which get the new-issue prompt. Needs jq, installs shellcheck and mcp-grafana with bin/ci-tools.sh.
+# the label or without, and checks which get the new-issue prompt. Tests target-access, the "This run" lines for the
+# read-only target cluster and AWS account, with stub kubectl and aws. Needs jq, installs shellcheck and mcp-grafana with bin/ci-tools.sh.
 # Usage: bin/ci-claude-actions.sh
-# Version: 2.5
+# Version: 2.6
 
 set -euo pipefail
 
@@ -546,6 +547,57 @@ if grep -E "${writes}" "${work}/tools"; then
 fi
 echo "ok $(wc -l < "${work}/tools") read-only tools, of $(wc -l < "${work}/all-tools")"
 unset CLAUDE_AGENT_GRAFANA_URL GRAFANA_SERVICE_ACCOUNT_TOKEN
+
+echo "--- target-access"
+# The read-only target cluster and AWS account's "This run" lines, issue #81, with stub kubectl and aws: the stub aws
+# answers sts get-caller-identity as the role, or fails when STUB_AWS_FAIL is set
+TA="${AGENT}/target-access"
+mkdir -p "${work}/ta-bin" "${work}/ta"
+cat > "${work}/ta-bin/kubectl" <<'STUB'
+#!/usr/bin/env bash
+[[ "$*" == "--kubeconfig "*" config current-context" ]] && echo voters
+STUB
+cat > "${work}/ta-bin/aws" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+    "sts get-caller-identity"*) [[ -z "${STUB_AWS_FAIL:-}" ]] && printf '123456789012\tarn:aws:sts::123456789012:assumed-role/voters-claude-agent-read/claude-agent\n' ;;
+    "configure get region") echo eu-west-1 ;;
+    *) exit 1 ;;
+esac
+STUB
+chmod +x "${work}/ta-bin/kubectl" "${work}/ta-bin/aws"
+printf 'kind: Config\n' > "${work}/ta/kubeconfig"
+printf '[default]\n' > "${work}/ta/credentials"
+# ta <VAR=value>...: target-access's output, with only the given variables and the stubs or none
+function ta() {
+    env -i HOME="${work}" PATH="${TA_PATH:-${work}/ta-bin:/usr/bin:/bin}" "$@" bash "${TA}"
+}
+got="$(ta)"
+[[ "${got}" == "- Target cluster: none, TARGET_KUBECONFIG isn't set for this runner scale set"$'\n'"- AWS: none, this runner scale set has no AWS credentials" ]] ||
+    fail "target-access: without the target's environment: ${got}"
+got="$(ta TARGET_KUBECONFIG="${work}/ta/kubeconfig" AWS_SHARED_CREDENTIALS_FILE="${work}/ta/credentials")"
+# shellcheck disable=SC2016 # the literal text target-access prints
+[[ "${got}" == *'- Target cluster: voters, read only, with `kubectl --kubeconfig "$TARGET_KUBECONFIG"`'* ]] ||
+    fail "target-access: the target cluster line: ${got}"
+[[ "${got}" == *"- AWS: account 123456789012, region eu-west-1, read only, as arn:aws:sts::123456789012:assumed-role/voters-claude-agent-read/claude-agent, from the read-only role's credentials"* ]] ||
+    fail "target-access: the AWS line with credentials: ${got}"
+got="$(ta AWS_CONTAINER_CREDENTIALS_FULL_URI=http://169.254.170.23/v1/credentials AWS_REGION=eu-west-2)"
+[[ "${got}" == *"- AWS: account 123456789012, region eu-west-2, read only, as "*"through EKS Pod Identity"* ]] ||
+    fail "target-access: the AWS line with Pod Identity: ${got}"
+got="$(ta TARGET_KUBECONFIG="${work}/ta/missing" AWS_SHARED_CREDENTIALS_FILE="${work}/ta/credentials" STUB_AWS_FAIL=1)"
+[[ "${got}" == *"- Target cluster: none, TARGET_KUBECONFIG is set but ${work}/ta/missing is missing or empty"* ]] ||
+    fail "target-access: a missing kubeconfig: ${got}"
+[[ "${got}" == *"- AWS: none, the read-only role's credentials in \$AWS_SHARED_CREDENTIALS_FILE didn't work"* ]] ||
+    fail "target-access: expired credentials: ${got}"
+got="$(TA_PATH="${work}/no-bin:/usr/bin:/bin" ta AWS_SHARED_CREDENTIALS_FILE="${work}/ta/credentials")"
+# Only when the system directories have no aws, the image installs it in /usr/local/bin
+if [[ ! -x /usr/bin/aws && ! -x /bin/aws ]]; then
+    [[ "${got}" == *"- AWS: none, the runner image has no AWS CLI"* ]] || fail "target-access: without the AWS CLI: ${got}"
+fi
+rc=0; bash "${TA}" extra > /dev/null 2>&1 || rc=$?
+[[ "${rc}" -eq 2 ]] || fail "target-access: exit ${rc} with an argument, not 2"
+# shellcheck disable=SC2016 # the line in action.yml
+grep -q 'echo "${target_access}"' "${AGENT}/action.yml" || fail "action.yml: This run doesn't have target-access's lines"
 
 if [[ "${failures}" -gt 0 ]]; then
     echo "${failures} check(s) failed" >&2

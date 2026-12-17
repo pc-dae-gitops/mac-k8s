@@ -6,10 +6,11 @@
 # with and without a CORP_MIRROR, renders the upstream gha-runner-scale-set chart with the values the wrapper passes it,
 # and validates everything with kubeconform against the Kubernetes and CRD schemas. Also renders the cluster-config
 # ConfigMap, resources/cluster-config.yaml, as setup.sh does, and checks the runner image the chart builds from its
-# registry, with and without a CORP_REGISTRY, and with an unrelated REGISTRY in the environment. Needs helm, yq and jq,
+# registry, with and without a CORP_REGISTRY, and with an unrelated REGISTRY in the environment. Renders targetReader, the
+# Claude agent's read-only EKS and AWS access, off and on, and checks its ExternalSecret, volume and environment. Needs helm, yq and jq,
 # installs kubeconform with bin/ci-tools.sh and envsubst with bin/test/install-ci-tools.sh.
 # Usage: bin/ci-arc-runners-chart.sh
-# Version: 1.3
+# Version: 1.4
 
 set -euo pipefail
 
@@ -174,6 +175,58 @@ for mode in off on cache; do
     [[ "$(yq '.spec.initContainers[] | select(.name == "buildkit") | .securityContext.privileged // false' "${pod}")" == "false" ]] ||
         fail "buildkit on: the buildkit sidecar is privileged"
 done
+
+# targetReader, issue #81: off by default, then no ExternalSecret, volume or environment. On, the ExternalSecret reads
+# the two Vault paths with the prefix, and the runner mounts its secret as a directory, optional, read only, so the
+# kubelet refreshes the credentials, with their paths in the environment, and no secret value in the environment
+cat > "${work}/target.yaml" <<'VALUES'
+targetReader:
+  enabled: true
+  vaultSecretsPrefix: clusters/example/
+VALUES
+helm lint "${CHART}" -f "${work}/base.yaml" -f "${work}/target.yaml"
+off="${work}/wrapper-off.yaml"
+[[ "$(yq '[select(.kind == "ExternalSecret")] | length' "${off}" | sort -u | tail -1)" == "0" ]] ||
+    fail "targetReader off: the chart renders an ExternalSecret"
+[[ "$(yq '[.spec.containers[] | select(.name == "runner") | .env[]? | select(.name == "TARGET_KUBECONFIG" or .name == "AWS_SHARED_CREDENTIALS_FILE")] | length' "${work}/pod-off.yaml")" == "0" ]] ||
+    fail "targetReader off: the runner has the target's environment"
+[[ "$(yq '[.spec.volumes[]? | select(.name == "claude-agent-target")] | length' "${work}/pod-off.yaml")" == "0" ]] ||
+    fail "targetReader off: the runner pod has the target's volume"
+
+rendered="${work}/wrapper-target.yaml"
+helm template claude "${CHART}" --namespace example -f "${work}/base.yaml" -f "${work}/target.yaml" > "${rendered}"
+echo "--- targetReader on: the wrapper chart"
+kubeconform_check "${rendered}"
+yq 'select(.kind == "HelmRelease") | .spec.values' "${rendered}" > "${work}/upstream-values-target.yaml"
+helm template example-upstream "${work}/upstream/${upstream_chart}" --namespace example \
+    --kube-version "${KUBERNETES_VERSION}" -f "${work}/upstream-values-target.yaml" > "${work}/upstream-target.yaml"
+yq 'select(.kind == "AutoscalingRunnerSet") | {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "runner"}, "spec": .spec.template.spec}' \
+    "${work}/upstream-target.yaml" > "${work}/pod-target.yaml"
+echo "--- targetReader on: the runner pod"
+kubeconform_check "${work}/upstream-target.yaml" "${work}/pod-target.yaml"
+pod="${work}/pod-target.yaml"
+es="$(yq 'select(.kind == "ExternalSecret")' "${rendered}")"
+[[ "$(yq '.metadata.name + " " + .spec.target.name + " " + .metadata.labels."app.kubernetes.io/component"' <<<"${es}")" == "claude-target claude-target claude-agent-target" ]] ||
+    fail "targetReader on: the ExternalSecret isn't claude-target, with the claude-agent-target component label aws-creds.sh refreshes"
+[[ "$(yq '[.spec.data[].remoteRef.key] | unique | join(" ")' <<<"${es}")" == "clusters/example/claude-agent-aws-read clusters/example/claude-agent-eks-kubeconfig" ]] ||
+    fail "targetReader on: the ExternalSecret doesn't read the prefixed Vault paths, $(yq '[.spec.data[].remoteRef.key] | unique | join(" ")' <<<"${es}")"
+[[ "$(yq '.spec.target.template.data | keys | join(" ")' <<<"${es}")" == "credentials config kubeconfig" ]] ||
+    fail "targetReader on: the secret's files aren't credentials, config and kubeconfig"
+[[ "$(yq '.spec.target.template.data.credentials' <<<"${es}")" == *"aws_session_token = {{ .session_token }}"* ]] ||
+    fail "targetReader on: the credentials file template isn't left for External Secrets to render"
+for pair in AWS_SHARED_CREDENTIALS_FILE=/etc/claude-agent-target/credentials AWS_CONFIG_FILE=/etc/claude-agent-target/config \
+        TARGET_KUBECONFIG=/etc/claude-agent-target/kubeconfig; do
+    value="$(NAME="${pair%%=*}" yq '.spec.containers[] | select(.name == "runner") | .env[] | select(.name == strenv(NAME)) | .value' "${pod}")"
+    [[ "${value}" == "${pair#*=}" ]] || fail "targetReader on: the runner's ${pair%%=*} is ${value}, expected ${pair#*=}"
+done
+[[ "$(yq '[.spec.containers[] | select(.name == "runner") | .env[]? | select(.name == "KUBECONFIG" or .name == "AWS_ACCESS_KEY_ID" or .name == "AWS_SECRET_ACCESS_KEY" or .name == "AWS_SESSION_TOKEN" or .valueFrom.secretKeyRef)] | length' "${pod}")" == "0" ]] ||
+    fail "targetReader on: the runner has KUBECONFIG or a secret in its environment"
+[[ "$(yq '[.spec.containers[] | select(.name == "runner") | .envFrom[]? | select(.secretRef.name == "claude-target")] | length' "${pod}")" == "0" ]] ||
+    fail "targetReader on: the runner has the target's secret in its environment"
+[[ "$(yq '.spec.containers[] | select(.name == "runner") | .volumeMounts[] | select(.name == "claude-agent-target") | [.mountPath, .readOnly, has("subPath")] | join(" ")' "${pod}")" == "/etc/claude-agent-target true false" ]] ||
+    fail "targetReader on: the runner doesn't mount the target's secret read only as a directory at /etc/claude-agent-target"
+[[ "$(yq '.spec.volumes[] | select(.name == "claude-agent-target") | .secret | [.secretName, .optional] | join(" ")' "${pod}")" == "claude-target true" ]] ||
+    fail "targetReader on: the volume isn't the optional claude-target secret"
 
 if [[ "${failures}" -gt 0 ]]; then
     echo "${failures} check(s) failed" >&2

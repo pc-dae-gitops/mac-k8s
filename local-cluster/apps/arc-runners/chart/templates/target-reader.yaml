@@ -1,0 +1,57 @@
+{{- if .Values.targetReader.enabled }}
+{{- $namespace := include "arc-runners.namespace" . -}}
+{{- $prefix := .Values.targetReader.vaultSecretsPrefix | default "" -}}
+{{- $aws := printf "%s%s" $prefix .Values.targetReader.awsSecretKey -}}
+{{- $kubeconfig := printf "%s%s" $prefix .Values.targetReader.kubeconfigSecretKey }}
+# The read-only role's AWS credentials and the EKS target cluster's kubeconfig, written to Vault by bin/aws-creds.sh,
+# as files for the runner, see targetReader in values.yaml. The credentials last an hour, aws-creds.sh replaces them
+# every 15 minutes and forces a refresh of ExternalSecrets with this component label
+apiVersion: external-secrets.io/v1beta1
+kind: ExternalSecret
+metadata:
+  name: {{ printf "%s-target" .Release.Name | trunc 63 | trimSuffix "-" }}
+  namespace: {{ $namespace }}
+  labels:
+    app.kubernetes.io/component: claude-agent-target
+spec:
+  refreshInterval: {{ .Values.targetReader.refreshInterval }}
+  secretStoreRef:
+    kind: SecretStore
+    name: vault
+  target:
+    name: {{ printf "%s-target" .Release.Name | trunc 63 | trimSuffix "-" }}
+    creationPolicy: Owner
+    template:
+      engineVersion: v2
+      data:
+        credentials: |
+          [default]
+          aws_access_key_id = {{ "{{ .access_key_id }}" }}
+          aws_secret_access_key = {{ "{{ .secret_access_key }}" }}
+          aws_session_token = {{ "{{ .session_token }}" }}
+        config: |
+          [default]
+          region = {{ "{{ .region }}" }}
+        kubeconfig: {{ "'{{ .kubeconfig }}'" }}
+  data:
+    - secretKey: access_key_id
+      remoteRef:
+        key: {{ $aws | quote }}
+        property: AWS_ACCESS_KEY_ID
+    - secretKey: secret_access_key
+      remoteRef:
+        key: {{ $aws | quote }}
+        property: AWS_SECRET_ACCESS_KEY
+    - secretKey: session_token
+      remoteRef:
+        key: {{ $aws | quote }}
+        property: AWS_SESSION_TOKEN
+    - secretKey: region
+      remoteRef:
+        key: {{ $aws | quote }}
+        property: AWS_REGION
+    - secretKey: kubeconfig
+      remoteRef:
+        key: {{ $kubeconfig | quote }}
+        property: kubeconfig
+{{- end }}

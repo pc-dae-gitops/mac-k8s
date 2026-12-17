@@ -129,6 +129,25 @@ path \"${VAULT_KV_MOUNT}/data/${external_path}\" {
   capabilities = [\"read\"]
 }"
     done <<< "${external_paths}"
+    # The Claude agent's read-only access to the EKS target cluster, an arc-runners release with targetReader enabled
+    # reads the credentials and kubeconfig aws-creds.sh writes, at <prefix><key>, see the chart's values.yaml
+    local target_paths target_path
+    # In an array, a top level comma would apply to the whole document, not the selected releases
+    target_paths="$(yq '[.spec.defaultValues.apps[] | select(.name == strenv(appName)) | (.releases // [])[] |
+      select((.chart // "") | test("(^|/)arc-runners/chart/?$")) | select((.values.targetReader.enabled // false | tostring) == "true") |
+      .values.targetReader | [.awsSecretKey // "claude-agent-aws-read", .kubeconfigSecretKey // "claude-agent-eks-kubeconfig"] | .[]] | .[]' \
+      "${apps_file}" </dev/null | sort -u)"
+    while read -r target_path; do
+      [ -z "${target_path}" ] && continue
+      if [[ ! "${target_path}" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]]; then
+        echo "ERROR: ${appName} targetReader secret key ${target_path} may only contain letters, digits, '.', '_', '-' and '/'" >&2
+        exit 1
+      fi
+      policy="${policy}
+path \"${VAULT_KV_MOUNT}/data/${VAULT_SECRETS_PREFIX}${target_path}\" {
+  capabilities = [\"read\"]
+}"
+    done <<< "${target_paths}"
     vault policy write "${VAULT_POLICY_PREFIX}app-${appName}" - >/dev/null <<< "${policy}"
     policies="$(yq '[.spec.defaultValues.apps[] | select(.namespace == strenv(nameSpace)) | strenv(VAULT_POLICY_PREFIX) + "app-" + .name] | join(",")' \
       "${apps_file}" </dev/null)"

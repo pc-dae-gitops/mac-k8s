@@ -49,3 +49,8 @@ output "ingress_private_zone_id" {
   description = "ID of the ingress domain's private hosted zone, associate application VPCs with it"
   value       = aws_route53_zone.ingress.zone_id
 }
+
+output "claude_agent_read_role_arn" {
+  description = "IAM role the Claude agents use to read the cluster and the AWS account, see claude-agent.tf"
+  value       = aws_iam_role.claude_agent_read.arn
+}

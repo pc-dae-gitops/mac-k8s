@@ -689,6 +689,11 @@ function eks_target_env() {
   export EKS_NODE_MIN="${EKS_NODE_MIN:-2}"
   export EKS_NODE_MAX="${EKS_NODE_MAX:-4}"
   export EKS_NODE_DESIRED="${EKS_NODE_DESIRED:-3}"
+  # Comma separated namespaces on the EKS cluster whose claude-runner-sa gets the Claude agent's read-only AWS role
+  # through EKS Pod Identity, e.g. claude-<org>-<repo> for the aws-claude-* runner scale sets, none by default
+  export EKS_CLAUDE_AGENT_NAMESPACES="${EKS_CLAUDE_AGENT_NAMESPACES:-}"
+  # The Claude agent's read-only role, named by terraform/aws/eks/claude-agent.tf, see aws-creds.sh
+  export EKS_CLAUDE_AGENT_ROLE="${EKS_CLUSTER_NAME}-claude-agent-read"
   # The EKS API endpoint is only reachable from this machine by default
   if [ -z "${EKS_PUBLIC_ACCESS_CIDRS:-}" ]; then
     set_public_ip_cidr

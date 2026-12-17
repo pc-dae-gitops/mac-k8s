@@ -92,3 +92,9 @@ variable "credential_expiry" {
     error_message = "The AWS credentials expire within 30 minutes, at ${var.credential_expiry}, run bin/aws-creds.sh to refresh them."
   }
 }
+
+variable "claude_agent_namespaces" {
+  description = "Comma separated namespaces on the EKS cluster whose claude-runner-sa service account gets the Claude agent's read-only role through EKS Pod Identity, e.g. the aws-claude-* runner scale sets', see claude-agent.tf"
+  type        = string
+  default     = ""
+}

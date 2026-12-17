@@ -3,11 +3,12 @@
 # Checks the arc-runner image, images/arc-runner: lints its Dockerfile with hadolint, and checks the pinned docker CLI and
 # buildx plugin it downloads exist for both of its platforms, linux/amd64 and linux/arm64, and run, with a client-side
 # docker login, which needs no Docker daemon, as in the runner pod. Checks the pinned mcp-grafana's SHA-256 for both
-# platforms are those in the release's checksums file, and that it runs. The CI runners have no Docker daemon to build
+# platforms are those in the release's checksums file, and that it runs. Checks the pinned AWS CLI's downloads for both
+# platforms are signed with images/arc-runner/awscli-public-key.asc, with gpgv, and that it runs. The CI runners have no Docker daemon to build
 # the image itself, build it with make in images/arc-runner. Checks the Makefile's builder caps its build cache. Installs
 # hadolint and mcp-grafana with bin/ci-tools.sh.
 # Usage: bin/ci-arc-runner-image.sh
-# Version: 1.2
+# Version: 1.3
 
 set -euo pipefail
 
@@ -102,6 +103,42 @@ if [[ "${got}" != "${mcp_grafana_version}" ]]; then
     exit 1
 fi
 echo "ok mcp-grafana ${got}"
+
+aws_cli_version="$(arg AWS_CLI_VERSION)"
+echo "--- AWS CLI ${aws_cli_version}'s downloads are signed with awscli-public-key.asc, issue #81"
+# The key dearmoured, the binary form gpgv reads, as the Dockerfile does
+sed '1,/^$/d; /^=/d; /^-----END/d' "${ROOT_DIR}/images/arc-runner/awscli-public-key.asc" | base64 -d > "${work}/awscli.gpg"
+for aws_arch in x86_64 aarch64; do
+    zip="${work}/awscli-${aws_arch}.zip"
+    curl -fsSL -o "${zip}" "https://awscli.amazonaws.com/awscli-exe-linux-${aws_arch}-${aws_cli_version}.zip"
+    curl -fsSL -o "${zip}.sig" "https://awscli.amazonaws.com/awscli-exe-linux-${aws_arch}-${aws_cli_version}.zip.sig"
+    if ! gpgv --keyring "${work}/awscli.gpg" "${zip}.sig" "${zip}" 2>"${work}/gpgv.log"; then
+        cat "${work}/gpgv.log" >&2
+        echo "FAIL: the AWS CLI ${aws_cli_version} download for ${aws_arch} isn't signed with images/arc-runner/awscli-public-key.asc" >&2
+        exit 1
+    fi
+    echo "ok AWS CLI ${aws_cli_version} ${aws_arch} signature"
+done
+cp "${zip}" "${work}/tampered.zip"
+echo x >> "${work}/tampered.zip"
+if gpgv --keyring "${work}/awscli.gpg" "${zip}.sig" "${work}/tampered.zip" 2>/dev/null; then
+    echo "FAIL: gpgv accepted a changed AWS CLI download" >&2
+    exit 1
+fi
+
+echo "--- the AWS CLI runs, as installed in the image"
+case "$(uname -m)" in
+    x86_64 | amd64) aws_arch=x86_64 ;;
+    aarch64 | arm64) aws_arch=aarch64 ;;
+esac
+unzip -q "${work}/awscli-${aws_arch}.zip" -d "${work}/awscli"
+"${work}/awscli/aws/install" --install-dir "${work}/aws-cli" --bin-dir "${work}/aws-cli/bin" >/dev/null
+got="$("${work}/aws-cli/bin/aws" --version)"
+if [[ "${got}" != "aws-cli/${aws_cli_version} "* ]]; then
+    echo "FAIL: aws --version is ${got}, not aws-cli/${aws_cli_version}" >&2
+    exit 1
+fi
+echo "ok ${got}"
 
 echo "--- the Makefile's builder caps its build cache, issue #64"
 config="$(make -s -C "${ROOT_DIR}/images/arc-runner" buildkitd-config BUILD_CACHE_MAX=7GB)"

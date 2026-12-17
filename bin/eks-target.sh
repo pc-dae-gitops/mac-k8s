@@ -15,7 +15,8 @@ function usage()
     echo "pushes them. EKS settings are set in .envrc, see eks_target_env in lib.sh for the defaults" >&2
     echo "  --debug: emmit debugging information" >&2
     echo "  --finish: once vault is set up, write the AWS credentials to vault, see aws-creds.sh, wait for the EKS cluster" >&2
-    echo "            to be created, write its kubeconfig to ~/.kube/eks-<EKS_CLUSTER_NAME>.yaml and write" >&2
+    echo "            to be created, write its kubeconfig to ~/.kube/eks-<EKS_CLUSTER_NAME>.yaml, write the Claude agent's" >&2
+    echo "            read-only AWS credentials and kubeconfig to vault, see aws-creds.sh, and write" >&2
     echo "            target-cluster/.envrc, then run setup.sh in the target-cluster folder to deploy the core addons and apps" >&2
     echo "            to the EKS cluster" >&2
     echo "  --tls-skip: skip vault TLS verification" >&2
@@ -144,6 +145,9 @@ if [ "$finish" == "1" ]; then
     --exec-arg="${AWS_REGION}" --exec-arg="${EKS_CLUSTER_NAME}" >/dev/null
   chmod 600 "${target_kubeconfig}"
   kubectl --kubeconfig "${target_kubeconfig}" get nodes
+  # Now the Claude agent's read-only role and the eks-outputs secret exist, write the role's credentials and the agent's
+  # kubeconfig to Vault, aws-creds-agent.sh keeps the credentials fresh
+  $SCRIPT_DIR/aws-creds.sh $debug_str $tls_str
   write_target_envrc
   echo "EKS cluster ${EKS_CLUSTER_NAME} is ready, use export KUBECONFIG=${target_kubeconfig} to access it"
   if [ "$target" == "1" ]; then

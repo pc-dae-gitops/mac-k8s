@@ -48,6 +48,7 @@ spec:
         - owner_email
         - tf_state_bucket
         - tf_lock_table
+        - claude_agent_namespaces
     # Written by bin/aws-creds.sh, plans fail if the runner's credentials expire too soon, see terraform/aws/eks
     - kind: Secret
       name: aws-credentials
@@ -63,6 +64,7 @@ spec:
       - cluster_certificate_authority_data
       - vpc_id
       - ingress_public_ips
+      - claude_agent_read_role_arn
   runnerPodTemplate:
     spec:
       envFrom:

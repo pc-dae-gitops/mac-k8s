@@ -131,7 +131,7 @@ a released tag as immutable.
   are outside it: read-only access to the cluster, a GitHub token that can push branches and open pull requests but not
   change the default branch, and a human's approval before any merge.
 - The runner has JDK 21 with Maven, Go, Node.js with npm, Python 3 with pip and venv, make and a C compiler, git, gh,
-  kubectl, flux, helm, yq, jq, curl, openssl and mcp-grafana, Grafana's MCP server, see Metrics, logs and alerts. Go downloads a newer toolchain itself when a `go.mod` needs one.
+  kubectl, flux, helm, yq, jq, curl, openssl, the AWS CLI, see The target cluster and AWS, and mcp-grafana, Grafana's MCP server, see Metrics, logs and alerts. Go downloads a newer toolchain itself when a `go.mod` needs one.
 - Install anything else you need: `sudo apt-get install -y <package>` after `sudo apt-get update`, `pip install`,
   `npm install -g`, `go install <module>@<version>`, or a pinned release from the tool's own project into
   `~/.local/bin`. Prefer the version the repository pins, and download only from the tool's own project or its
@@ -170,6 +170,23 @@ a released tag as immutable.
   "For a human to run", with what each one does, what it risks, and how to check it worked.
 - For a permanent fix, change the repository the cluster's configuration comes from, the configuration repository
   below, with a pull request if it is your repository, or by raising an issue on it.
+
+## The target cluster and AWS
+
+- When "This run" lists a Target cluster, e.g. the EKS cluster the configuration repository creates from the kind
+  cluster, read it with `kubectl --kubeconfig "$TARGET_KUBECONFIG"`, and `flux` and `helm` with the same flag. Plain
+  `kubectl` still reads the cluster your runner is in. Its access is Kubernetes' view role: no Secrets, no changes.
+- When "This run" lists AWS, the `aws` CLI uses the read-only role it names, for the account and region it names. Use
+  it to describe and list what the cluster and its Terraform created, e.g. `aws eks describe-cluster`,
+  `aws ec2 describe-instances`, `aws rds describe-db-instances`, `aws elbv2 describe-target-health`, and to read their
+  CloudWatch metrics and logs. Pass `--region` when it isn't set.
+- Never run an AWS command that creates, changes, starts, stops or deletes anything, the role can't anyway. Never read
+  the Terraform state, in the state bucket or with `tofu`/`terraform`, or secret values, e.g. Secrets Manager, SSM
+  parameters or KMS decryption, and don't try to work round a denial.
+- Changes to AWS resources go through the configuration repository's Terraform, with a pull request or by raising an
+  issue on it, or, when they are needed now, as commands for a human to run, as for the cluster.
+- The credentials last an hour and are refreshed while your job runs. When they have expired, or the target isn't
+  reachable, say so in your comment rather than working without it.
 
 ## Metrics, logs and alerts
 

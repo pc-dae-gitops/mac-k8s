@@ -19,7 +19,7 @@ region: ""
 # pushes each version to Docker Hub when it merges.
 runnerImage: ""
 runnerImageRepository: paulcarltondae/arc-runner
-runnerImageTag: 0.6.1
+runnerImageTag: 0.7.0
 # Corporate/zscaler CA trust, injected at runtime from a cluster ConfigMap (not baked into the image).
 # On OpenShift use the inject-trusted-cabundle ConfigMap (e.g. corp-ca) which is a COMPLETE bundle.
 # On Kind use custom-ca (corporate-only) with completeBundle: false.
@@ -264,6 +264,26 @@ clusterReader:
     # CNIs
     - cilium.io
     - crd.projectcalico.org
+
+# Read-only access to the EKS target cluster and its AWS account, for a Claude agent's runners on the kind cluster, so
+# they can diagnose the cluster the configuration repository creates, see the README's Claude agent section. It adds an
+# ExternalSecret, claude-agent-target, with the read-only role's AWS credentials and the EKS cluster's kubeconfig, which
+# bin/aws-creds.sh writes to Vault, and mounts it in the runner at mountPath as files, not environment variables, so a
+# job running longer than the credentials' hour reads the refreshed ones the kubelet writes. The runner gets
+# AWS_SHARED_CREDENTIALS_FILE and AWS_CONFIG_FILE, for the AWS CLI, and TARGET_KUBECONFIG, for
+# kubectl --kubeconfig "${TARGET_KUBECONFIG}". KUBECONFIG stays unset, so plain kubectl reads the runner's own cluster.
+# The volume is optional, so the runner starts before the secret exists, e.g. before the EKS cluster does.
+# deploy-apps.sh gives the namespace's vault-secrets service account read access to the two Vault paths when this is
+# enabled in apps.yaml. On the EKS cluster leave it off, the runner's claude-runner-sa gets the role through EKS Pod
+# Identity, see terraform/aws/eks/claude-agent.tf, and in-cluster is the target
+targetReader:
+  enabled: false
+  # VAULT_SECRETS_PREFIX, e.g. in apps.yaml vaultSecretsPrefix: ${vaultSecretsPrefix:=}, from the cluster-config ConfigMap
+  vaultSecretsPrefix: ""
+  awsSecretKey: claude-agent-aws-read
+  kubeconfigSecretKey: claude-agent-eks-kubeconfig
+  refreshInterval: 5m
+  mountPath: /etc/claude-agent-target
 
 # Work volume defaults. The size is also used as the none-mode emptyDir sizeLimit.
 workVolume:
