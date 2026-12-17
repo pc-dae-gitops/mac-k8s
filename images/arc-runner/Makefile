@@ -18,22 +18,33 @@ KIND_REGISTRY_PORT ?= 5001
 KIND_IMAGE ?= localhost:$(KIND_REGISTRY_PORT)/arc-runner:$(TAG)
 PLATFORMS   ?= linux/amd64
 BUILDER     ?= arc-runner-builder
+# The most build cache the $(BUILDER) builder keeps, BuildKit removes the oldest when it has more. The multi-platform
+# build takes more than 20GB, without a cap the builder's cache fills Docker's disk. Docker's own builder, which build
+# and kind-push use, is capped by Docker Desktop's builder.gc settings, see the README's Disk space on a Mac
+BUILD_CACHE_MAX ?= 20GB
+BUILDKITD_CONFIG = [worker.oci]\n  gc = true\n  maxUsedSpace = "$(BUILD_CACHE_MAX)"\n
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build push kind-push builder login clean
+.PHONY: help build push kind-push builder buildkitd-config login prune clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | \
-		awk 'BEGIN {FS = ":.*?## "}; {printf "  %-10s %s\n", $$1, $$2}'
+		awk 'BEGIN {FS = ":.*?## "}; {printf "  %-17s %s\n", $$1, $$2}'
 
 build: ## Build a single $(PLATFORMS) image locally into Docker
 	docker buildx build --load --provenance=false --platform $(PLATFORMS) $(BUILD_ARGS) \
 		$(TAGS) .
 
-builder: ## Create the multi-platform buildx builder if missing
-	@docker buildx inspect $(BUILDER) >/dev/null 2>&1 || \
-		docker buildx create --name $(BUILDER) --driver docker-container
+builder: ## Create the multi-platform buildx builder if missing, its cache capped at $(BUILD_CACHE_MAX)
+	@docker buildx inspect $(BUILDER) >/dev/null 2>&1 || { \
+		config="$$(mktemp)"; \
+		printf '$(BUILDKITD_CONFIG)' > "$$config"; \
+		docker buildx create --name $(BUILDER) --driver docker-container --buildkitd-config "$$config"; \
+		status=$$?; rm -f "$$config"; exit $$status; }
+
+buildkitd-config: ## Print the builder's BuildKit configuration, a builder made before it had one needs make clean
+	@printf '$(BUILDKITD_CONFIG)'
 
 login: ## Log in to $(REGISTRY) (uses CORP_REGISTRY_USER/TOKEN, or NEXUS_USER/NEXUS_TOKEN, if set)
 	@if [ -n "$$CORP_REGISTRY_TOKEN" ]; then \
@@ -48,9 +59,17 @@ push: builder ## Build for $(PLATFORMS) and push to $(REGISTRY)
 	docker buildx build --builder $(BUILDER) --platform $(PLATFORMS) $(BUILD_ARGS) --push \
 		$(TAGS) .
 
-kind-push: ## Build and push the image to the local kind registry (localhost:$(KIND_REGISTRY_PORT))
+kind-push: ## Build and push the image to the local kind registry (localhost:$(KIND_REGISTRY_PORT)), not keeping it in Docker
 	docker buildx build --load --provenance=false $(BUILD_ARGS) -t $(KIND_IMAGE) .
 	docker push $(KIND_IMAGE)
+	docker image rm $(KIND_IMAGE)
+
+prune: ## Remove the local images of other versions, and prune the builder's cache to $(BUILD_CACHE_MAX)
+	@for image in $$(docker image ls --format '{{.Repository}}:{{.Tag}}' | \
+		grep -E '^($(patsubst docker.io/%,%,$(IMAGE))|localhost:$(KIND_REGISTRY_PORT)/arc-runner):' | grep -Ev ':($(TAG)|latest)$$'); do \
+		docker image rm "$$image"; \
+	done
+	-docker buildx prune --builder $(BUILDER) --all --force --max-used-space $(BUILD_CACHE_MAX)
 
 clean: ## Remove the buildx builder and local image
 	-docker buildx rm $(BUILDER)

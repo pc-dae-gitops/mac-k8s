@@ -23,8 +23,8 @@ function usage()
     echo "  KIND_HTTP_PORT, KIND_HTTPS_PORT: host ports for ingress, default 80 and 443" >&2
     echo "  KIND_LISTEN_ADDRESS: host address for ingress ports, default 127.0.0.1" >&2
     echo "  KIND_DATA_DIR: host directory for persistent volumes and audit logs, default \$HOME/.kind/<cluster name>" >&2
-    echo "  KIND_EXTRAS: space separated list of extras in resources/kind-extras, default \"ca metrics registry mirror\"" >&2
-    echo "               available extras: ca, audit, metrics, registry, mirror, splunk, host-data" >&2
+    echo "  KIND_EXTRAS: space separated list of extras in resources/kind-extras, default \"ca metrics registry mirror image-gc\"" >&2
+    echo "               available extras: ca, audit, metrics, registry, mirror, image-gc, splunk, host-data" >&2
     echo "  KIND_HOST_DATA_DIR: host folder the host-data extra mounts read only on every node at /var/local-host-data" >&2
     echo "If the cluster already exists, only the extras' ensure hooks are run, e.g. to push images to the local registry" >&2
 }
@@ -68,7 +68,7 @@ export KIND_HTTPS_PORT="${KIND_HTTPS_PORT:-443}"
 export KIND_LISTEN_ADDRESS="${KIND_LISTEN_ADDRESS:-127.0.0.1}"
 export KIND_DATA_DIR="${KIND_DATA_DIR:-${HOME}/.kind/${KIND_CLUSTER_NAME}}"
 export KIND_CERTS_DIR="${KIND_DATA_DIR}/certs.d"
-export KIND_EXTRAS="${KIND_EXTRAS-ca metrics registry mirror}"
+export KIND_EXTRAS="${KIND_EXTRAS-ca metrics registry mirror image-gc}"
 
 if [ "$delete" == "1" ]; then
   kind delete cluster --name "${KIND_CLUSTER_NAME}"

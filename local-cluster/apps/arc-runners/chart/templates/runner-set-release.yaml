@@ -97,9 +97,41 @@ spec:
           runAsNonRoot: true
           runAsUser: {{ .Values.runner.uid }}
           fsGroup: {{ .Values.runner.fsGroup }}
+{{- $cache := .Values.runner.cache -}}
+{{- if or $cache.enabled .Values.runner.buildkit.enabled }}
+        initContainers:
+{{- end }}
+{{- if $cache.enabled }}
+          # Makes the cache's hostPath directory, which kubelet creates for root, the runner's, see runner.cache in
+          # values.yaml. Falls back to a sticky world writable directory where the file system doesn't allow chown
+          - name: cache-permissions
+            image: {{ include "arc-runners.runnerImage" . | quote }}
+            command:
+              - /bin/sh
+              - -c
+              - {{ printf "chown %v:%v /cache && chmod 2770 /cache || chmod 1777 /cache" .Values.runner.uid .Values.runner.fsGroup | quote }}
+            securityContext:
+              runAsUser: 0
+              runAsNonRoot: false
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                  - ALL
+                add:
+                  - CHOWN
+            resources:
+              requests:
+                cpu: 10m
+                memory: 16Mi
+              limits:
+                cpu: 100m
+                memory: 64Mi
+            volumeMounts:
+              - name: cache
+                mountPath: /cache
+{{- end }}
 {{- with .Values.runner.buildkit }}
 {{- if .enabled }}
-        initContainers:
           # Native sidecar, see runner.buildkit in values.yaml
           - name: buildkit
             image: {{ .image | quote }}
@@ -167,6 +199,9 @@ spec:
               - name: BUILDKIT_HOST
                 value: {{ printf "tcp://127.0.0.1:%v" .Values.runner.buildkit.port | quote }}
 {{- end }}
+{{- if $cache.enabled }}
+{{ toYaml $cache.env | indent 14 }}
+{{- end }}
 {{- with .Values.runner.extraEnv }}
 {{ toYaml . | indent 14 }}
 {{- end }}
@@ -211,6 +246,10 @@ spec:
 {{- end }}
               - name: work
                 mountPath: /home/runner/_work
+{{- if $cache.enabled }}
+              - name: cache
+                mountPath: {{ $cache.mountPath | quote }}
+{{- end }}
 {{- if .Values.customCA.enabled }}
               # In kubernetes mode, the hook job-pod template would also need this mount; none mode only runs this runner pod.
               - name: custom-ca
@@ -223,6 +262,12 @@ spec:
                 readOnly: true
 {{- end }}
         volumes:
+{{- if $cache.enabled }}
+          - name: cache
+            hostPath:
+              path: {{ printf "%s/%s/%s" (trimSuffix "/" $cache.hostPath) $namespace $runnerScaleSetName | quote }}
+              type: DirectoryOrCreate
+{{- end }}
 {{- if .Values.runner.buildkit.enabled }}
           - name: buildkit
             emptyDir:

@@ -3,7 +3,8 @@
 # Works out what a change affects, for the CI workflow, .github/workflows/ci.yaml. Prints name=value lines, true or
 # false, for $GITHUB_OUTPUT: arc_runners_chart (local-cluster/apps/arc-runners and
 # resources/cluster-config.yaml), arc_runner_image (images/arc-runner),
-# kind (kind-cluster.sh, the scripts it sources, its configuration and extras, and bin/test), workflows
+# kind (kind-cluster.sh, the scripts it sources, its configuration and extras, the clean-up scripts registry-gc.sh and
+# mac-cleanup.sh, and bin/test), workflows
 # (.github/workflows, .github/actions and .github/actionlint.yaml), claude_actions (.github/actions) and
 # ci_scripts (bin/ci-*.sh) and alert_issues (the alert issues action and workflow, alerts/, and
 # the files that apply alerts/flux and its secret, bin/secrets.sh, bin/lib.sh and local-cluster/release.yaml). A change to the CI
@@ -11,7 +12,7 @@
 # arc_runner_build is for the CD workflow, .github/workflows/cd.yaml, which builds and pushes the arc-runner image when
 # images/arc-runner or cd.yaml changes, but not for a change to the CI scripts, which doesn't change the image.
 # Usage: bin/ci-changes.sh <base commit> [<head commit>]
-# Version: 1.6
+# Version: 1.7
 
 set -euo pipefail
 
@@ -36,7 +37,7 @@ function check() {
 
 echo "arc_runners_chart=$(check '^(local-cluster/apps/arc-runners/|resources/cluster-config\.yaml$)')"
 echo "arc_runner_image=$(check '^images/arc-runner/')"
-echo "kind=$(check '^(bin/kind-cluster\.sh|bin/setup\.sh|bin/envs\.sh|bin/lib\.sh|bin/test/|resources/kind)')"
+echo "kind=$(check '^(bin/kind-cluster\.sh|bin/setup\.sh|bin/envs\.sh|bin/lib\.sh|bin/registry-gc\.sh|bin/mac-cleanup\.sh|bin/test/|resources/kind)')"
 echo "workflows=$(check '^\.github/(workflows/|actions/|actionlint\.yaml$)')"
 echo "claude_actions=$(check '^\.github/actions/')"
 echo "ci_scripts=${ci}"

@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 
 # Checks the arc-runners chart, local-cluster/apps/arc-runners/chart: helm lint, then renders it with the BuildKit sidecar
-# off, the default, and on, checks the sidecar is only there when it's on, checks the upstream chart's OCIRepository URL
+# off, the default, and on, and with the runner cache on, checks the sidecar is only there when it's on, the cache's
+# hostPath volume, init container and environment only when it's on, and the runner's default resources, checks the upstream chart's OCIRepository URL
 # with and without a CORP_MIRROR, renders the upstream gha-runner-scale-set chart with the values the wrapper passes it,
 # and validates everything with kubeconform against the Kubernetes and CRD schemas. Also renders the cluster-config
 # ConfigMap, resources/cluster-config.yaml, as setup.sh does, and checks the runner image the chart builds from its
 # registry, with and without a CORP_REGISTRY, and with an unrelated REGISTRY in the environment. Needs helm, yq and jq,
 # installs kubeconform with bin/ci-tools.sh and envsubst with bin/test/install-ci-tools.sh.
 # Usage: bin/ci-arc-runners-chart.sh
-# Version: 1.2
+# Version: 1.3
 
 set -euo pipefail
 
@@ -48,9 +49,15 @@ runner:
   buildkit:
     enabled: true
 VALUES
+cat > "${work}/cache.yaml" <<'VALUES'
+runner:
+  cache:
+    enabled: true
+VALUES
 
 helm lint "${CHART}" -f "${work}/base.yaml"
 helm lint "${CHART}" -f "${work}/base.yaml" -f "${work}/buildkit.yaml"
+helm lint "${CHART}" -f "${work}/base.yaml" -f "${work}/cache.yaml"
 
 # The upstream chart, from the URL and tag the wrapper's OCIRepository gives Flux: upstream.registry is empty by
 # default, the chart then comes from the CORP_MIRROR, or ghcr.io when there is none
@@ -87,10 +94,14 @@ runner_image_check "registry.example.com/${runner_repository}:${runner_tag}" COR
 
 helm pull "${upstream_url}" --version "${upstream_version}" --untar --untardir "${work}/upstream"
 
-for mode in off on; do
+# Modes: off, the defaults, on, the BuildKit sidecar, and cache, the runner cache and the BuildKit sidecar together
+for mode in off on cache; do
     args=(-f "${work}/base.yaml")
-    if [[ "${mode}" == "on" ]]; then
+    if [[ "${mode}" != "off" ]]; then
         args+=(-f "${work}/buildkit.yaml")
+    fi
+    if [[ "${mode}" == "cache" ]]; then
+        args+=(-f "${work}/cache.yaml")
     fi
     rendered="${work}/wrapper-${mode}.yaml"
     helm template example "${CHART}" --namespace example "${args[@]}" > "${rendered}"
@@ -112,6 +123,34 @@ for mode in off on; do
     kubeconform_check "${work}/pod-${mode}.yaml"
 
     pod="${work}/pod-${mode}.yaml"
+    cache_volumes="$(yq '[.spec.volumes[]? | select(.name == "cache")] | length' "${pod}")"
+    cache_inits="$(yq '[.spec.initContainers[]? | select(.name == "cache-permissions")] | length' "${pod}")"
+    cache_env="$(yq '[.spec.containers[] | select(.name == "runner") | .env[]? | select(.name == "GOMODCACHE")] | length' "${pod}")"
+    if [[ "${mode}" != "cache" ]]; then
+        [[ "${cache_volumes}${cache_inits}${cache_env}" == "000" ]] ||
+            fail "cache off (${mode}): the runner pod has the cache volume, init container or environment"
+    else
+        [[ "$(yq '.spec.volumes[] | select(.name == "cache") | .hostPath.path' "${pod}")" == "/var/local-path-provisioner/arc-runner-cache/example/example" ]] ||
+            fail "cache on: the cache isn't the scale set's own hostPath directory, <hostPath>/<namespace>/<scale set>"
+        [[ "$(yq '.spec.volumes[] | select(.name == "cache") | .hostPath.type' "${pod}")" == "DirectoryOrCreate" ]] ||
+            fail "cache on: the cache's hostPath type isn't DirectoryOrCreate"
+        [[ "$(yq '.spec.initContainers[0].name' "${pod}")" == "cache-permissions" ]] ||
+            fail "cache on: cache-permissions isn't the first init container"
+        [[ "$(yq '.spec.initContainers[] | select(.name == "cache-permissions") | .securityContext.capabilities.add | join(",")' "${pod}")" == "CHOWN" ]] ||
+            fail "cache on: cache-permissions has capabilities other than CHOWN"
+        [[ "$(yq '.spec.initContainers[] | select(.name == "cache-permissions") | .command[2]' "${pod}")" == "chown 1001:123 /cache"* ]] ||
+            fail "cache on: cache-permissions doesn't give the runner's uid and fsGroup the cache"
+        [[ "$(yq '.spec.containers[] | select(.name == "runner") | .volumeMounts[] | select(.name == "cache") | .mountPath' "${pod}")" == "/home/runner/_cache" ]] ||
+            fail "cache on: the runner doesn't mount the cache at /home/runner/_cache"
+        for name in GOMODCACHE GOCACHE npm_config_cache PIP_CACHE_DIR MAVEN_OPTS; do
+            value="$(NAME="${name}" yq '.spec.containers[] | select(.name == "runner") | .env[] | select(.name == strenv(NAME)) | .value' "${pod}")"
+            [[ "${value}" == *"/home/runner/_cache/"* ]] || fail "cache on: the runner's ${name} isn't in the cache, ${value}"
+        done
+    fi
+    # Issue #64: builds and tests get up to 4 CPUs and 8Gi, the scheduler sees 1 CPU and 2Gi
+    [[ "$(yq '.spec.containers[] | select(.name == "runner") | .resources | [.requests.cpu, .requests.memory, .limits.cpu, .limits.memory] | join(" ")' "${pod}")" == "1 2Gi 4 8Gi" ]] ||
+        fail "${mode}: the runner's resources aren't requests 1 CPU, 2Gi and limits 4 CPUs, 8Gi"
+
     sidecars="$(yq '[.spec.initContainers[]? | select(.name == "buildkit")] | length' "${pod}")"
     buildkit_host="$(yq '[.spec.containers[] | select(.name == "runner") | .env[]? | select(.name == "BUILDKIT_HOST")] | length' "${pod}")"
     volumes="$(yq '[.spec.volumes[]? | select(.name == "buildkit")] | length' "${pod}")"
