@@ -34,6 +34,7 @@ jobs:
       ci_scripts: ${{ steps.changes.outputs.ci_scripts }}
       alert_issues: ${{ steps.changes.outputs.alert_issues }}
       terraform: ${{ steps.changes.outputs.terraform }}
+      commit_status: ${{ steps.changes.outputs.commit_status }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -132,6 +133,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: bin/ci-alert-issues.sh
+
+  # Flux's github commit status Providers and their credentials, see bin/ci-commit-status.sh
+  commit-status:
+    needs: changes
+    if: needs.changes.outputs.commit_status == 'true'
+    runs-on: ${{ format('{0}pc-dae-gitops-mac-k8s-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '') }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: bin/ci-commit-status.sh
 
   # The Terraform modules tofu-controller applies, e.g. the EKS target cluster's, see bin/ci-terraform.sh
   terraform:

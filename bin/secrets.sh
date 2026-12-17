@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # Utility for creating secrets in Vault
-# Version: 1.1
+# Version: 1.2
 # Author: Paul Carlton (mailto:paul.carlton@dae.mn)
 
 set -euo pipefail
@@ -57,7 +57,20 @@ while IFS= read -r -d '' secret_file; do
   envsubst < ${secret_file} | vault kv put ${tls_skip} -mount="${VAULT_KV_MOUNT}" "${VAULT_SECRETS_PREFIX}${secret_name}" -
 done < <(find resources/secrets -type f -name '*.json' -print0)
 
-vault kv put ${tls_skip} -mount="${VAULT_KV_MOUNT}" "${VAULT_SECRETS_PREFIX}github-repo-write-token" token=${GITHUB_TOKEN_GITOPS_WRITE}
+# Flux's github commit status Providers' credentials, see local-cluster/bases/flux/alerts.yaml. The token, and the commit
+# status GitHub App's ID and private key when GITHUB_STATUS_APP_ID and GITHUB_STATUS_APP_PRIVATE_KEY are set. Each
+# Provider's ExternalSecret then gives it the App, with the owner of the repository it posts to, rather than the token,
+# which, a fine-grained token, can only post to one owner's repositories. On stdin, not the command line
+if [[ -n "${GITHUB_STATUS_APP_ID:-}" && -n "${GITHUB_STATUS_APP_PRIVATE_KEY:-}" ]]; then
+  jq -n --arg token "${GITHUB_TOKEN_GITOPS_WRITE}" --arg id "${GITHUB_STATUS_APP_ID}" \
+      --arg key "${GITHUB_STATUS_APP_PRIVATE_KEY}" '{token: $token, githubAppID: $id, githubAppPrivateKey: $key}' |
+    vault kv put ${tls_skip} -mount="${VAULT_KV_MOUNT}" "${VAULT_SECRETS_PREFIX}github-repo-write-token" - >/dev/null
+  echo "Wrote ${VAULT_SECRETS_PREFIX}github-repo-write-token, commit statuses use the GitHub App ${GITHUB_STATUS_APP_ID}"
+else
+  jq -n --arg token "${GITHUB_TOKEN_GITOPS_WRITE}" '{token: $token}' |
+    vault kv put ${tls_skip} -mount="${VAULT_KV_MOUNT}" "${VAULT_SECRETS_PREFIX}github-repo-write-token" - >/dev/null
+  echo "GITHUB_STATUS_APP_ID and GITHUB_STATUS_APP_PRIVATE_KEY aren't set, commit statuses use GITHUB_TOKEN_GITOPS_WRITE" >&2
+fi
 
 # The alerts GitHub App, e.g. pc-dae-claude-mon, for Flux's github-alerts Provider, see alerts/README.md. Optional, a
 # cluster without it has no alert issues for failed reconciliations. The key goes to Vault on stdin, not the command line

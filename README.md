@@ -202,6 +202,31 @@ namespace. The Vault server calls the cluster's API server to review tokens, so 
 it, a kind cluster's isn't. An EKS target cluster always uses its own in-cluster vault. See
 `local-cluster/core/charts/lib/addon-lib/README.md` for the settings.
 
+## Flux commit statuses
+
+Flux's `github` notification Providers post each Kustomization's result as a commit status on the commit it applied,
+to the repository it was applied from: the global configuration repository, mac-k8s, with `github-status`, the cluster
+repository with `github-status-cluster`, both in `flux-system` and in every app namespace, and an app's source
+repository with `<app>-source-status`, see `local-cluster/bases/flux/alerts.yaml`,
+`local-cluster/templates/namespace/alerts.yaml` and `local-cluster/resourcesets/apps.yaml`. Each Provider's secret has
+the same name, made by an ExternalSecret from `github-repo-write-token` in Vault, which `bin/secrets.sh` writes:
+
+- By default, the token, `GITHUB_TOKEN_GITOPS_WRITE`. It needs **Commit statuses: read and write** on every repository
+  the Providers post to. A fine-grained token only covers one resource owner's repositories, so when an app's source
+  repository has another owner, e.g. pc-dae-voters/voters, its statuses get a 403, and notification-controller logs an
+  error for each event.
+- With a GitHub App, when `GITHUB_STATUS_APP_ID` and `GITHUB_STATUS_APP_PRIVATE_KEY` are set: each Provider's secret
+  then holds the App's ID, its private key and, as `githubAppInstallationOwner`, the owner of the repository it posts
+  to, and not the token, which Flux would use instead. notification-controller looks up the App's installation on that
+  owner and mints its tokens itself. The App needs only the Repository permission **Commit statuses: read and write**,
+  no webhook, installed on each owner, on the repositories Flux applies from. A dedicated App keeps the alerts App,
+  see `alerts/README.md`, to Contents on the configuration repositories. Set them in your bash profile, with the key's
+  PEM contents in `GITHUB_STATUS_APP_PRIVATE_KEY`, and run `bin/secrets.sh` again, the ExternalSecrets pick it up within
+  5 minutes.
+
+To check, `kubectl -n flux-system logs deploy/notification-controller --since=10m | grep '"level":"error"'` should show
+no `could not create commit status` errors, and the commits Flux applies show the Kustomizations' statuses on GitHub.
+
 ## GitHub Actions runners
 
 `local-cluster/apps/arc-runners-controller` and `local-cluster/apps/arc-runners` deploy GitHub Actions Runner
@@ -261,6 +286,7 @@ what a change touches and CI runs the checks for it:
 | `.github/actions`, `.github/workflows/claude-agent.yaml` | `bin/ci-claude-actions.sh`: `shellcheck` on the actions' scripts, and tests of the Claude agent's `raise-issue`, `report-origin`, `wait-pr-checks`, `watch-merge-runs`, `agent-status`, `new-comments` and `activity-log` with a stub `gh`, of its prompts and of `claude-agent.yaml`'s `authorise` step, `target-access` with stub `kubectl` and `aws`, and a check that a covered run skips the action's later steps |
 | `terraform`, `local-cluster/targets/eks/infra`, `resources/eks-config.yaml` | `bin/ci-terraform.sh`: `tofu fmt -check`, `tofu init -backend=false` and `tofu validate` on each module, and checks the Claude agent's role in `terraform/aws/eks/claude-agent.tf` only describes, lists and gets, denies the Terraform state and secret values, and has EKS's view policy |
 | `.github/actions/alert-issues`, `.github/workflows/alert-issues.yaml`, `alerts` | `bin/ci-alert-issues.sh`: tests `alert_issues.py` against a stub GitHub API and on Grafana's rendered payloads in its `testdata`, `kubeconform` on the Flux `Provider` and `Alert` and a check that its address comes from `cluster-config`, and `actionlint` on the configuration repositories' alerts workflow |
+| `local-cluster/bases/flux/alerts.yaml`, `local-cluster/templates/namespace`, `local-cluster/resourcesets/apps.yaml`, `bin/secrets.sh`, `bin/lib.sh`, `bin/test/eso-template` | `bin/ci-commit-status.sh`: builds Flux's `github` commit status Providers and their ExternalSecrets, the apps ResourceSet with `flux-operator build rset`, `kubeconform` on them, checks each Provider's secret comes from an ExternalSecret of its own, and renders its template, as External Secrets Operator does, with only the token, and with the commit status App, checking it gives the token or the App with the Provider's repository's owner, never both, see Flux commit statuses |
 | `bin/ci-*.sh`, `ci.yaml` | all of the above, `shellcheck`, `bin/ci-changes-test.sh` and `bin/ci-arc-runner-version-test.sh` |
 
 ### CD

@@ -6,8 +6,11 @@
 # registry is the distribution project's registry, the version in the registry:2 image the kind registry extra runs, for
 # bin/test/registry-gc-test.sh, checked against the release's SHA-256.
 # tofu is OpenTofu, which tofu-controller runs, for bin/ci-terraform.sh, checked against the release's SHA256SUMS.
-# Usage: bin/ci-tools.sh <tool>... (kubeconform, hadolint, actionlint, shellcheck, mcp-grafana, registry, tofu)
-# Version: 1.4
+# flux-operator is the Flux Operator's CLI, the version the kind cluster ran when it was added, for
+# bin/ci-commit-status.sh, which builds the apps ResourceSet with it, checked against the release's checksums.
+# Usage: bin/ci-tools.sh <tool>... (kubeconform, hadolint, actionlint, shellcheck, mcp-grafana, registry, tofu,
+# flux-operator)
+# Version: 1.5
 
 set -euo pipefail
 
@@ -17,6 +20,7 @@ ACTIONLINT_VERSION="${ACTIONLINT_VERSION:-1.7.12}"
 SHELLCHECK_VERSION="${SHELLCHECK_VERSION:-0.12.0}"
 REGISTRY_VERSION="${REGISTRY_VERSION:-2.8.3}"
 TOFU_VERSION="${TOFU_VERSION:-1.13.12}"
+FLUX_OPERATOR_VERSION="${FLUX_OPERATOR_VERSION:-0.65.0}"
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." &>/dev/null && pwd)"
 function image_arg() {
@@ -80,6 +84,14 @@ for tool in "$@"; do
             (cd "${tmp}" && grep " ${archive}\$" SHA256SUMS | sha256sum -c --quiet -)
             tar -xzf "${tmp}/${archive}" -C "${tmp}" tofu
             install -m 755 "${tmp}/tofu" "${BIN_DIR}/tofu" ;;
+        flux-operator)
+            archive="flux-operator_${FLUX_OPERATOR_VERSION}_linux_${arch}.tar.gz"
+            base="https://github.com/controlplaneio-fluxcd/flux-operator/releases/download/v${FLUX_OPERATOR_VERSION}"
+            curl -fsSL -o "${tmp}/${archive}" "${base}/${archive}"
+            curl -fsSL -o "${tmp}/checksums.txt" "${base}/flux-operator_${FLUX_OPERATOR_VERSION}_checksums.txt"
+            (cd "${tmp}" && grep " ${archive}\$" checksums.txt | sha256sum -c --quiet -)
+            tar -xzf "${tmp}/${archive}" -C "${tmp}" flux-operator
+            install -m 755 "${tmp}/flux-operator" "${BIN_DIR}/flux-operator" ;;
         *) echo "unknown tool: ${tool}" >&2; exit 1 ;;
     esac
 done
