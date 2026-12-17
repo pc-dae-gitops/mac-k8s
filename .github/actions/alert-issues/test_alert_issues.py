@@ -30,6 +30,7 @@ class Stub:
         self.labels = set()
         self.pulls = []
         self.calls = []
+        self.created_labels = []  # each new issue's labels, as the create call gave them
 
 
 def handler_for(stub):
@@ -80,10 +81,18 @@ def handler_for(stub):
                 return self.reply(200, sorted(items, key=lambda i: -i["number"]))
             if method == "POST" and path == "/issues":
                 b = self.body()
+                stub.created_labels.append(list(b["labels"]))
                 issue = {"number": 100 + len(stub.issues), "title": b["title"], "body": b["body"], "state": "open",
                          "labels": [{"name": n} for n in b["labels"]]}
                 stub.issues.append(issue)
                 return self.reply(201, issue)
+            m = re.match(r"^/issues/(\d+)/labels$", path)
+            if method == "POST" and m:
+                issue = next(i for i in stub.issues if i["number"] == int(m.group(1)))
+                for name in self.body()["labels"]:
+                    if name not in [l["name"] for l in issue["labels"]]:
+                        issue["labels"].append({"name": name})
+                return self.reply(200, issue["labels"])
             m = re.match(r"^/issues/(\d+)(/comments)?$", path)
             if m:
                 n = int(m.group(1))
@@ -173,6 +182,13 @@ class AlertIssuesTest(unittest.TestCase):
         self.assertNotIn("@someone", issue["body"])  # no mentions
         self.assertNotIn("javascript:", issue["body"])  # only http(s) links
         self.assertEqual(self.stub.labels, {"alert", "claude"})
+        # Opened with only the alert label, then labelled with the agent's, so the agent's workflow starts on the issue
+        # being opened: it ignores an issue its App opens with its label, and its App adding the label
+        create = [c for c in self.stub.calls if c[:2] == ("POST", f"/repos/{REPO}/issues")]
+        label = [c for c in self.stub.calls if c[:2] == ("POST", f"/repos/{REPO}/issues/100/labels")]
+        self.assertEqual((len(create), len(label)), (1, 1))
+        self.assertLess(self.stub.calls.index(create[0]), self.stub.calls.index(label[0]))
+        self.assertEqual(self.stub.created_labels, [["alert"]])
         self.assertEqual(self.handle(grafana(galert("aaaa000000000001"))), [("commented", "aaaa000000000001", 100)])
         self.assertEqual(len(self.stub.issues), 1)
         self.assertTrue(self.stub.comments[100][0].startswith("Still firing."))
