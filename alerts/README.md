@@ -69,6 +69,8 @@ annotation, which the kubernetes-mixin rules set, is linked as its runbook, for 
 
 | File | Purpose |
 | --- | --- |
+| [`flux/secrets.yaml`](flux/secrets.yaml) | The ExternalSecret that makes the `github-alerts` secret from Vault's `${vaultSecretsPrefix}github-alerts` |
+| [`flux/kustomization.yaml`](flux/kustomization.yaml) | The two, applied in every cluster by the `flux-alerts` Kustomization in `../local-cluster/release.yaml` |
 | [`flux/provider.yaml`](flux/provider.yaml) | A Flux `githubdispatch` `Provider` and `Alert` for the sources, Kustomizations and HelmReleases. It sends to the cluster's own configuration repository, `https://${GitHubServer}/${GitHubOrg}/${GitHubRepo}`, substituted from `cluster-config` |
 | [`config-repo-workflow.yaml`](config-repo-workflow.yaml) | A configuration repository's alerts workflow, `.github/workflows/alerts.yaml` there |
 | [`../.github/workflows/alert-issues.yaml`](../.github/workflows/alert-issues.yaml) | The reusable workflow a configuration repository's alerts workflow calls |
@@ -124,8 +126,12 @@ These are for a human, the agent can't create secrets or tokens. For each config
    environment variables in the human's bash profile, `GITHUB_CLAUDE_MON_APP_ID`,
    `GITHUB_CLAUDE_MON_APP_PRIVATE_KEY` and `GITHUB_CLAUDE_MON_APP_INSTALL_ID`, like the other App credentials in its
    `apps.yaml`. From there:
-   - **Flux:** the `github-alerts` secret in `flux-system`, from Vault with an ExternalSecret, holds `githubAppID`,
-     `githubAppPrivateKey` and `githubAppInstallationOwner`, the account the App is installed on, e.g. `pc-dae-gitops`.
+   - **Flux:** the `github-alerts` secret in `flux-system`, from Vault with the ExternalSecret in
+     [`flux/secrets.yaml`](flux/secrets.yaml), holds `githubAppID`, `githubAppPrivateKey` and
+     `githubAppInstallationOwner`, the account the App is installed on, e.g. `pc-dae-gitops`. This repository's
+     `bin/secrets.sh` writes it to Vault, as `${VAULT_SECRETS_PREFIX}github-alerts`, when `GITHUB_CLAUDE_MON_APP_ID`
+     and `GITHUB_CLAUDE_MON_APP_PRIVATE_KEY` are set, with `GITHUB_MGMT_ORG` as the owner, and the `flux-system` Vault
+     policy, `write_vault_common_policies` in `bin/lib.sh`, reads it. Run `bin/secrets.sh` again after setting them.
      notification-controller, v1.9.4 here, looks the installation up from the owner and mints and renews the App's
      installation tokens itself, so no installation ID is needed.
    - **Grafana and Alertmanager** only take a static bearer token, so External Secrets Operator's `GithubAccessToken`
@@ -144,9 +150,20 @@ These are for a human, the agent can't create secrets or tokens. For each config
 4. **Grafana.** Turn on the grafana chart's GitHub contact points in the configuration repository's grafana app, once
    pc-dae/observability#12 adds them, with a contact point for the repository and the clusters routed to it, and add
    alert rules, see below.
-5. **Flux.** In each cluster, apply `flux/provider.yaml` unchanged. Its `Provider`'s `address` and `${clusterName}`
-   are substituted from the cluster's `cluster-config`, so it sends to the repository the cluster's configuration
-   comes from.
+5. **Flux.** Nothing to do: every cluster applies `flux/`, the ExternalSecret, `Provider` and `Alert`, with the
+   `flux-alerts` Kustomization in `local-cluster/release.yaml`. Its postBuild substitutes the `Provider`'s `address`
+   and `${clusterName}` from the cluster's `cluster-config`, so it sends to the repository the cluster's configuration
+   comes from. To check it on a cluster, after step 3:
+
+   ```bash
+   kubectl get externalsecret,secret -n flux-system github-alerts
+   flux get alert-providers github-alerts
+   ```
+
+   **Optional until the App is set up.** `flux-alerts` is a Kustomization of its own with `wait: false`, rather than
+   part of `flux-notifications`, which waits. In a cluster whose owner hasn't created the App, or run `secrets.sh`
+   with its credentials, the Vault key is missing, so the `github-alerts` ExternalSecret and `Provider` aren't Ready
+   and no alerts are sent, but `flux-alerts` and `flux-notifications` stay Ready and nothing else is affected.
 
 The Grafana, Flux and rule changes belong in the configuration repository, and the observability charts.
 
@@ -180,8 +197,9 @@ bin/ci-alert-issues.sh
 ```
 
 tests `alert_issues.py` against a stub GitHub API, with Grafana, Alertmanager and Flux events, and on the Grafana
-payloads in its `testdata`. It also checks the
-Flux manifests with `kubeconform`, after substituting the `cluster-config` variables, and checks that the `Provider`'s
-address comes from `cluster-config`. It lints the configuration repositories' alerts workflow with `actionlint`, and checks it accepts Grafana's,
+payloads in its `testdata`. It also builds
+`flux/` with kustomize and checks the result with `kubeconform`, after substituting the `cluster-config` variables,
+checks that the `Provider`'s address comes from `cluster-config`, that the `flux-alerts` Kustomization applies `flux/`
+without waiting, and that `bin/secrets.sh` writes the secret and the `flux-system` Vault policy reads it. It lints the configuration repositories' alerts workflow with `actionlint`, and checks it accepts Grafana's,
 Alertmanager's and Flux's events. CI
-runs it when any of these files change.
+runs it when any of these files change, or `bin/secrets.sh`, `bin/lib.sh` or `local-cluster/release.yaml`.

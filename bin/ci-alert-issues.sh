@@ -3,14 +3,17 @@
 # Checks the alert to issue pieces, see alerts/README.md:
 # - tests .github/actions/alert-issues/alert_issues.py against a stub GitHub API, and on the Grafana payloads in its
 #   testdata, which Grafana's alerting library rendered from the contact point in pc-dae/observability's grafana chart
-# - validates the Flux Provider and Alert, alerts/flux, with kubeconform against the Flux CRD schemas, after
-#   substituting the cluster-config variables, and checks the Provider's address comes from cluster-config
+# - builds alerts/flux with kustomize and validates its ExternalSecret, Provider and Alert with kubeconform against the
+#   CRD schemas, after substituting the cluster-config variables, and checks the Provider's address comes from
+#   cluster-config
+# - checks local-cluster/release.yaml's flux-alerts Kustomization applies alerts/flux in every cluster without waiting,
+#   bin/secrets.sh writes the alerts App's github-alerts secret to Vault, and Flux's Vault policy in bin/lib.sh reads it
 # - lints the configuration repositories' alerts workflow, alerts/config-repo-workflow.yaml, with actionlint, and checks
 #   it accepts Grafana's, Alertmanager's and Flux's events, and matches the example in alert-issues.yaml
 # - checks the alert workflows run on self-hosted runners, not GitHub-hosted ones
-# Needs Python 3, installs kubeconform and actionlint with bin/ci-tools.sh.
+# Needs Python 3, kubectl and yq, installs kubeconform and actionlint with bin/ci-tools.sh.
 # Usage: bin/ci-alert-issues.sh
-# Version: 1.4
+# Version: 1.5
 
 set -euo pipefail
 
@@ -32,20 +35,62 @@ function fail() {
 echo "--- Test alert_issues.py"
 python3 -I "${ROOT_DIR}/.github/actions/alert-issues/test_alert_issues.py" || fail "alert_issues.py tests"
 
-echo "--- kubeconform the Flux Provider and Alert"
-# Flux's postBuild substitutes these from the cluster's cluster-config ConfigMap, e.g. pc-dae-gitops/aws-eks-voters'.
-# The ${...} are Flux's variables, not the shell's
+echo "--- kubeconform the Flux ExternalSecret, Provider and Alert"
+# The flux-alerts Kustomization in local-cluster/release.yaml builds alerts/flux, and its postBuild substitutes these
+# from the cluster's cluster-config ConfigMap, resources/cluster-config.yaml. The ${...} are Flux's variables, not the
+# shell's
 mkdir -p "${work}/flux"
 # shellcheck disable=SC2016
 {
+    kubectl kustomize "${ROOT_DIR}/alerts/flux" >"${work}/build.yaml" || fail "kustomize build alerts/flux"
     sed -e 's/\${GitHubServer}/github.com/g' -e 's/\${GitHubOrg}/example-org/g' -e 's/\${GitHubRepo}/example-repo/g' \
-        -e 's/\${clusterName}/example-cluster/g' "${ROOT_DIR}/alerts/flux/provider.yaml" >"${work}/flux/provider.yaml"
-    if grep -n '\${' "${work}/flux/provider.yaml"; then
-        fail "alerts/flux/provider.yaml uses a variable that isn't in cluster-config"
+        -e 's/\${clusterName}/example-cluster/g' -e 's/\${vaultSecretsPrefix:=}/example-cluster\//g' \
+        "${work}/build.yaml" >"${work}/flux/alerts.yaml"
+    if grep -n '\${' "${work}/flux/alerts.yaml"; then
+        fail "alerts/flux uses a variable that isn't in cluster-config"
     fi
+    for variable in GitHubServer GitHubOrg GitHubRepo clusterName vaultSecretsPrefix; do
+        grep -q "^  ${variable}: " "${ROOT_DIR}/resources/cluster-config.yaml" ||
+            fail "resources/cluster-config.yaml has no ${variable}, which alerts/flux uses"
+    done
 }
 kubeconform -strict -summary -schema-location default -schema-location "${CRD_SCHEMAS}" \
     "${work}/flux" || fail "kubeconform alerts/flux"
+for object in ExternalSecret/github-alerts Provider/github-alerts Alert/github-alerts; do
+    [[ "$(yq "select(.kind == \"${object%/*}\" and .metadata.name == \"${object#*/}\") | .metadata.namespace" \
+        "${work}/flux/alerts.yaml")" == flux-system ]] || fail "alerts/flux doesn't make ${object} in flux-system"
+done
+[[ "$(yq 'select(.kind == "ExternalSecret") | .spec.target.name' "${work}/flux/alerts.yaml")" == \
+    "$(yq 'select(.kind == "Provider") | .spec.secretRef.name' "${work}/flux/alerts.yaml")" ]] ||
+    fail "the github-alerts ExternalSecret's target isn't the Provider's secret"
+
+echo "--- Check every cluster applies alerts/flux, without waiting for it"
+# A cluster without the alerts App has no github-alerts secret in Vault, so its ExternalSecret and Provider aren't
+# Ready: the Kustomization mustn't wait for them, or it fails
+ks='select(.kind == "Kustomization" and .metadata.name == "flux-alerts")'
+release="${ROOT_DIR}/local-cluster/release.yaml"
+[[ "$(yq "${ks} | .spec.path" "${release}")" == ./alerts/flux ]] ||
+    fail "local-cluster/release.yaml has no flux-alerts Kustomization applying ./alerts/flux"
+[[ "$(yq "${ks} | .spec.wait" "${release}")" == false ]] ||
+    fail "local-cluster/release.yaml's flux-alerts Kustomization waits, it must not, see alerts/README.md"
+[[ "$(yq "${ks} | .spec.healthChecks" "${release}")" == null ]] ||
+    fail "local-cluster/release.yaml's flux-alerts Kustomization has health checks, it must not"
+[[ "$(yq "${ks} | .spec.postBuild.substituteFrom[0].name" "${release}")" == cluster-config ]] ||
+    fail "local-cluster/release.yaml's flux-alerts Kustomization doesn't substitute from cluster-config"
+
+echo "--- Check secrets.sh writes the alerts App's secret and Flux's Vault policy reads it"
+# SC2034: its argument parsing sets variables the other setup scripts use, which this one doesn't
+shellcheck -S warning -e SC2034 "${ROOT_DIR}/bin/secrets.sh" || fail "shellcheck bin/secrets.sh"
+# shellcheck disable=SC2016
+grep -q '"${VAULT_SECRETS_PREFIX}github-alerts"' "${ROOT_DIR}/bin/secrets.sh" ||
+    fail "bin/secrets.sh doesn't write github-alerts to Vault"
+for key in githubAppID githubAppPrivateKey githubAppInstallationOwner; do
+    grep -q "${key}: " "${ROOT_DIR}/bin/secrets.sh" || fail "bin/secrets.sh doesn't write ${key} to github-alerts"
+done
+# shellcheck disable=SC2016
+grep -q 'path "${secrets}github-alerts"' <<<"$(sed -n '/VAULT_POLICY_PREFIX}flux-system"/,/^EOF/p' "${ROOT_DIR}/bin/lib.sh")" ||
+    fail "bin/lib.sh's flux-system Vault policy can't read github-alerts"
+
 address="$(yq 'select(.kind == "Provider") | .spec.address' "${ROOT_DIR}/alerts/flux/provider.yaml")"
 [[ "${address}" == "https://\${GitHubServer}/\${GitHubOrg}/\${GitHubRepo}" ]] ||
     fail "the Flux Provider's address is ${address}, not the cluster's configuration repository from cluster-config"

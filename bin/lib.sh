@@ -208,6 +208,10 @@ path "${secrets}github-repo-write-token" {
 path "${secrets}receiver-token" {
   capabilities = ["read"]
 }
+# The alerts GitHub App's credentials, for the github-alerts Provider, see alerts/flux
+path "${secrets}github-alerts" {
+  capabilities = ["read"]
+}
 # Target cluster credentials, see aws-creds.sh
 path "${secrets}aws-credentials" {
   capabilities = ["read"]
