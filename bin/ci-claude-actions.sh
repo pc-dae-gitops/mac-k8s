@@ -5,10 +5,11 @@
 # raises with the agent's label, watch-merge-runs, which watches a merge's workflow runs and raises an issue when
 # one fails, agent-status, the run's status comment, new-comments, the comments humans added while the agent worked,
 # activity-log, the hook that logs the agent's tool calls, and pr-trust, which turns off claude-code-action's
-# untrusted pull request restriction on the agent's own pull requests. Tests mcp-config, which writes the agent's MCP configuration, and starts the image's mcp-grafana with it to
+# untrusted pull request restriction on the agent's own pull requests, and push-branch, which pushes only the agent's
+# own branches, and a branch it rebased on the default branch only with a lease, against a local origin. Tests mcp-config, which writes the agent's MCP configuration, and starts the image's mcp-grafana with it to
 # check it lists the query tools and no write tools. Needs jq, installs shellcheck and mcp-grafana with bin/ci-tools.sh.
 # Usage: bin/ci-claude-actions.sh
-# Version: 2.3
+# Version: 2.4
 
 set -euo pipefail
 
@@ -358,6 +359,57 @@ CLAUDE_AGENT_ACTIVITY_OUT=/nonexistent/out hook Glob '{"pattern": "*.sh"}' || fa
 grep -q "Glob: \*.sh" "${CLAUDE_AGENT_ACTIVITY_LOG}" || fail "activity-log: didn't write the log file without an output"
 [[ -e "${CLAUDE_AGENT_ACTIVITY_LOG}.live" ]] && fail "activity-log: recorded logging live when it couldn't"
 unset CLAUDE_AGENT_ACTIVITY_LOG CLAUDE_AGENT_ACTIVITY_OUT
+
+echo "--- push-branch"
+PUSH="${AGENT}/push-branch"
+export CLAUDE_AGENT_BRANCH_PREFIX=claude/ CLAUDE_AGENT_DEFAULT_BRANCH=main
+export GIT_AUTHOR_NAME=ci GIT_AUTHOR_EMAIL=ci@example.com GIT_COMMITTER_NAME=ci GIT_COMMITTER_EMAIL=ci@example.com
+# origin, a bare repository with main, and the agent's clone of it
+git init -q --bare -b main "${work}/origin.git"
+git clone -q "${work}/origin.git" "${work}/clone" 2> /dev/null
+function in_clone() { (cd "${work}/clone" && "$@"); }
+function commit() { in_clone sh -c "echo '$1' > '$1' && git add '$1' && git commit -qm '$1'"; }
+function remote_head() { git --git-dir="${work}/origin.git" rev-parse "refs/heads/$1"; }
+commit base
+in_clone git push -q origin main 2> /dev/null
+in_clone git checkout -qb main-2 && in_clone "${PUSH}" > /dev/null 2>&1 &&
+    fail "push-branch: pushed a branch without the branch prefix"
+in_clone git checkout -q main && in_clone "${PUSH}" > /dev/null 2>&1 && fail "push-branch: pushed the default branch"
+rc=0; in_clone "${PUSH}" --force > /dev/null 2>&1 || rc=$?
+[[ "${rc}" -eq 2 ]] || fail "push-branch: accepted an unknown option, exit ${rc}"
+in_clone git checkout -qb claude/one
+commit one
+in_clone "${PUSH}" > /dev/null 2>&1 || fail "push-branch: didn't push a new branch"
+[[ "$(remote_head claude/one)" == "$(in_clone git rev-parse HEAD)" ]] || fail "push-branch: origin doesn't have the branch"
+# main moves on, the agent rebases its branch on it
+in_clone git checkout -q main
+commit two
+in_clone git push -q origin main 2> /dev/null
+in_clone git checkout -q claude/one
+in_clone git rebase -q main
+in_clone "${PUSH}" > /dev/null 2>&1 && fail "push-branch: force pushed without --rebased"
+in_clone "${PUSH}" --rebased > /dev/null 2>&1 || fail "push-branch: didn't push a rebased branch"
+[[ "$(remote_head claude/one)" == "$(in_clone git rev-parse HEAD)" ]] || fail "push-branch: origin doesn't have the rebased branch"
+# --rebased refuses a branch that doesn't contain origin's main
+in_clone git checkout -q main
+commit three
+in_clone git push -q origin main 2> /dev/null
+in_clone git checkout -q claude/one
+commit four
+in_clone "${PUSH}" --rebased > /dev/null 2>&1 && fail "push-branch: pushed --rebased a branch not rebased on origin/main"
+# --rebased never drops a commit someone else pushed since the agent last fetched
+in_clone git rebase -q main
+git clone -q -b claude/one "${work}/origin.git" "${work}/other" 2> /dev/null
+(cd "${work}/other" && echo other > other && git add other && git commit -qm other && git push -q origin claude/one 2> /dev/null)
+other="$(remote_head claude/one)"
+in_clone "${PUSH}" --rebased > /dev/null 2>&1 && fail "push-branch: --rebased overwrote a commit pushed since the last fetch"
+[[ "$(remote_head claude/one)" == "${other}" ]] || fail "push-branch: lost the commit pushed since the last fetch"
+# a rebased branch not on origin yet
+in_clone git checkout -qb claude/two
+in_clone "${PUSH}" --rebased > /dev/null 2>&1 || fail "push-branch: --rebased didn't push a new branch"
+in_clone git checkout -q --detach && in_clone "${PUSH}" > /dev/null 2>&1 && fail "push-branch: pushed a detached HEAD"
+unset CLAUDE_AGENT_BRANCH_PREFIX CLAUDE_AGENT_DEFAULT_BRANCH GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME \
+    GIT_COMMITTER_EMAIL
 
 echo "--- action.yml: the steps a covered run skips"
 # After the covered check, every step runs only when the run isn't covered, so a covered run starts nothing, posts
