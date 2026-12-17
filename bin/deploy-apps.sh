@@ -4,7 +4,7 @@
 # The ResourceSet (local-cluster/resourcesets/apps.yaml) creates the namespaces and Flux Kustomizations,
 # this script writes each app's secrets to Vault and the Vault policies and roles used by External Secrets, and
 # creates the image pull secret, proxy-config and custom-ca ConfigMaps used by the apps in a corporate environment
-# Version: 2.0
+# Version: 2.1
 # Author: Paul Carlton (mailto:paul.carlton@dae.mn)
 
 set -euo pipefail
@@ -180,6 +180,14 @@ done
 # The custom-ca ConfigMap
 combined_ca_certs
 
+# An empty or missing apps list, e.g. apps: [] while a cluster's apps are commented out, configures nothing, say so
+# rather than exit silently, as if it had configured them
+app_count="$(yq '.spec.defaultValues.apps | length' "${apps_file}")"
+if [[ "${app_count}" == "0" ]]; then
+  echo "No apps to configure, ${apps_file} has an empty apps list"
+  exit 0
+fi
+
 yq '.spec.defaultValues.apps[] | .name + " " + .namespace' "${apps_file}" | \
 while read -r APP_NAME NAMESPACE_NAME
 do
@@ -198,3 +206,6 @@ do
   add_secrets
   add_vault_auth
 done
+
+# The loop runs in a pipeline, set -e and pipefail stop the script if configuring an app fails, so all were configured
+echo "Configured ${app_count} app(s) from ${apps_file}"
