@@ -332,7 +332,8 @@ else
     jq -e '.runs.steps | map(.id) | index("covered") != null' "${work}/action.json" > /dev/null ||
         fail "action.yml: no covered step"
     [[ "${#unguarded[@]}" -eq 0 ]] || fail "action.yml: steps run on a covered run: ${unguarded[*]}"
-    jq -r '.runs.steps[] | select(.id == "claude") | .with.settings' "${work}/action.json" | grep -qF "steps.args.outputs.settings" ||
+    [[ "$(jq -r '.runs.steps[] | select(.id == "claude") | .with.settings' "${work}/action.json")" == \
+        *"steps.args.outputs.settings"* ]] ||
         fail "action.yml: Run Claude doesn't get the activity-log hook's settings"
 fi
 
