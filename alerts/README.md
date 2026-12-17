@@ -84,7 +84,7 @@ the search API, which lags.
 
 | Alert | Open issue | Action |
 | --- | --- | --- |
-| firing | none | Opens an issue labelled `alert` and `claude`, with the alert's labels, annotations, values and links, and a link to the last closed issue for the same alert |
+| firing | none | Opens an issue labelled `alert`, with the alert's labels, annotations, values and links, and a link to the last closed issue for the same alert, then adds the `claude` label. Adding it after, as `raise-issue` does, starts the agent on the issue being opened: the agent's workflow ignores its own App adding a label |
 | firing | yes | Comments "Still firing." |
 | resolved | yes | Comments and closes it, unless an open pull request refers to the issue, the `claude` label has been removed, so a human is looking at it, or `close-on-resolve` is false. Then it comments and leaves the issue open |
 | resolved | none | Nothing |

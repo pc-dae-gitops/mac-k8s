@@ -7,9 +7,10 @@
 # activity-log, the hook that logs the agent's tool calls, and pr-trust, which turns off claude-code-action's
 # untrusted pull request restriction on the agent's own pull requests, and push-branch, which pushes only the agent's
 # own branches, and a branch it rebased on the default branch only with a lease, against a local origin. Tests mcp-config, which writes the agent's MCP configuration, and starts the image's mcp-grafana with it to
-# check it lists the query tools and no write tools. Needs jq, installs shellcheck and mcp-grafana with bin/ci-tools.sh.
+# check it lists the query tools and no write tools. Runs action.yml's prompt step for new issues, the agent App's with
+# the label or without, and checks which get the new-issue prompt. Needs jq, installs shellcheck and mcp-grafana with bin/ci-tools.sh.
 # Usage: bin/ci-claude-actions.sh
-# Version: 2.4
+# Version: 2.5
 
 set -euo pipefail
 
@@ -430,6 +431,45 @@ else
     [[ "$(jq -r '.runs.steps[] | select(.id == "claude") | .with.restrict_untrusted_prs' "${work}/action.json")" == \
         *"steps.trust.outputs.restrict-untrusted-prs || 'true'"* ]] ||
         fail "action.yml: Run Claude doesn't get restrict_untrusted_prs from pr-trust, defaulting to true"
+fi
+
+echo "--- action.yml: the prompt for a new issue"
+# The prompt step runs with each case's event and labels: an issue the agent's App opens gets the new-issue prompt,
+# with the label or without, as authorise refuses the App's labeled event, so the label trigger never runs for it. A
+# human's issue opened with the label gets none, the labeled event's run handles it, and so does one that mentions
+# the trigger phrase, the action's tag mode handles it
+if command -v yq > /dev/null; then
+    yq '.runs.steps[] | select(.id == "args") | .run' "${AGENT}/action.yml" > "${work}/args.sh"
+    echo '{"action": "opened"}' > "${work}/opened.json"
+    echo '{"action": "labeled"}' > "${work}/labeled.json"
+    function prompt_for() { # <event> <sender> <labels> <body> <auto-respond>
+        : > "${work}/args.out"
+        env -i PATH="${PATH}" HOME="${work}" GITHUB_EVENT_NAME=issues GITHUB_EVENT_PATH="${work}/${1}.json" \
+            GITHUB_OUTPUT="${work}/args.out" GITHUB_REPOSITORY=example/repository AUTO_RESPOND="${5}" \
+            TRIGGER=@claude LABEL=claude BRANCH_PREFIX=claude/ MAX_TURNS=10 ISSUE_NUMBER=7 ISSUE_TITLE="Alert" \
+            ISSUE_BODY="${4}" ISSUE_LABELS="${3}" SENDER="${2}" AGENT_BOT="agent[bot]" \
+            bash "${work}/args.sh" > /dev/null || return 1
+        sed -n '/^prompt<<CLAUDE_AGENT_EOF$/,/^CLAUDE_AGENT_EOF$/p' "${work}/args.out" | sed '1d;$d'
+    }
+    while IFS='|' read -r event sender labels body auto want; do
+        got="$(prompt_for "${event}" "${sender}" "${labels}" "${body}" "${auto}")" ||
+            { fail "action.yml: the prompt step failed for ${event} by ${sender} with labels ${labels}"; continue; }
+        if [[ "${want}" == prompt && "${got}" != "A new issue, #7, has been opened"* ]]; then
+            fail "action.yml: no new-issue prompt for ${event} by ${sender} with labels '${labels}', auto-respond ${auto}"
+        elif [[ "${want}" == none && -n "${got}" ]]; then
+            fail "action.yml: a prompt for ${event} by ${sender} with labels '${labels}', auto-respond ${auto}: ${got}"
+        fi
+    done <<'CASES'
+opened|agent[bot]|alert,claude|An alert is firing|false|prompt
+opened|agent[bot]|claude|Raised by the agent|false|prompt
+opened|agent[bot]|alert|An alert is firing|false|prompt
+opened|agent[bot]||Raised by the agent|false|prompt
+opened|agent[bot]|claude|Ask @claude|false|none
+opened|someone|claude|A request|true|none
+opened|someone||A request|true|prompt
+opened|someone||A request|false|none
+labeled|agent[bot]|claude|An alert is firing|false|none
+CASES
 fi
 
 echo "--- mcp-config"

@@ -239,12 +239,14 @@ runs:
         REVIEW_BODY: ${{ github.event.review.body }}
       run: |
         # A new issue that doesn't mention the trigger phrase or have the label, the action's tag mode handles the rest,
-        # comments, reviews, labels and assignments, and starts with a tracking comment
+        # comments, reviews, labels and assignments, and starts with a tracking comment. An issue the agent's own App
+        # opens gets the prompt even with the label, e.g. one opened with it in the create call: authorise refuses the
+        # App's labeled event, so the action's label trigger never runs for it
         prompt=""
         if [[ "${GITHUB_EVENT_NAME}" == "issues" && "$(jq -r .action "${GITHUB_EVENT_PATH}")" == "opened" &&
               ( "${AUTO_RESPOND}" == "true" || "${SENDER}" == "${AGENT_BOT}" ) &&
               "${ISSUE_TITLE}${ISSUE_BODY}" != *"${TRIGGER}"* &&
-              ",${ISSUE_LABELS}," != *",${LABEL},"* ]]; then
+              ( ",${ISSUE_LABELS}," != *",${LABEL},"* || "${SENDER}" == "${AGENT_BOT}" ) ]]; then
           prompt="A new issue, #${ISSUE_NUMBER}, has been opened in ${GITHUB_REPOSITORY}. Read it, and its comments, with
         gh issue view ${ISSUE_NUMBER} --comments. Follow the policy in your user instructions.
         If it is a question, or needs no change, answer it with gh issue comment ${ISSUE_NUMBER}.

@@ -316,15 +316,20 @@ def handle(event, gh, alert_label, agent_label, close_on_resolve, max_open=10):
             if closed is None:
                 closed = by_fingerprint(gh.issues("closed", alert_label))
             title = alert.title if len(alert.title) <= MAX_TITLE else alert.title[: MAX_TITLE - 3] + "..."
+            # Opened with only the alert label, then given the agent's label, as raise-issue does: the agent's
+            # workflow starts on the issue being opened by its App only when the issue hasn't the agent's label yet,
+            # and ignores its App adding the label, so an issue opened with both labels never starts the agent
             created, _ = gh.request(
                 "POST",
                 "/issues",
                 {
                     "title": title,
                     "body": issue_body(alert, closed.get(alert.fingerprint)),
-                    "labels": [alert_label, agent_label],
+                    "labels": [alert_label],
                 },
             )
+            labelled, _ = gh.request("POST", f"/issues/{created['number']}/labels", {"labels": [agent_label]})
+            created["labels"] = labelled or created.get("labels") or []
             open_issues[alert.fingerprint] = created
             open_count += 1
             actions.append(("opened", alert.fingerprint, created["number"]))
