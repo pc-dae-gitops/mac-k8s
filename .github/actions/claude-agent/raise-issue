@@ -5,7 +5,9 @@
 # usage: raise-issue <owner/repo> <title> <body file, - for stdin>
 # On another repository the issue is raised by the Claude agent GitHub App, with a token limited to issues on that
 # repository, minted by mint-issue-tokens.sh, on this one with the agent's own token, GH_TOKEN. Its body says which
-# repository and workflow run raised it.
+# repository and workflow run raised it, and, when CLAUDE_AGENT_NUMBER is set, the issue or pull request the agent was
+# working on, the originating issue, with a <!-- claude-origin: owner/repo#number --> marker, so the agent that works on
+# the new issue can report its outcome there with report-origin.
 # The issue is labelled with the agent's label, CLAUDE_AGENT_LABEL, default claude, so its agent acts on every later
 # comment, not only those mentioning @claude. It is opened without the label and labelled after, so the agent starts
 # once, on the issue being opened: the agent's workflow ignores its own App adding a label.
@@ -38,10 +40,16 @@ if [[ "${target,,}" != "${GITHUB_REPOSITORY,,}" ]]; then
 fi
 
 body="$(cat "${body_file}")"
+origin=""
+if [[ "${CLAUDE_AGENT_NUMBER:-}" =~ ^[0-9]+$ ]]; then
+  origin="
+Raised for ${GITHUB_REPOSITORY}#${CLAUDE_AGENT_NUMBER}, report the outcome there with \`report-origin\`.
+<!-- claude-origin: ${GITHUB_REPOSITORY}#${CLAUDE_AGENT_NUMBER} -->"
+fi
 body="${body}
 
 ---
-Raised by the Claude agent in ${GITHUB_REPOSITORY}, ${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID:-0}"
+Raised by the Claude agent in ${GITHUB_REPOSITORY}, ${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID:-0}${origin}"
 
 url="$(printf '%s\n' "${body}" | gh issue create --repo "${target}" --title "${title}" --body-file -)"
 # The label may not exist on the repository yet, creating it fails harmlessly if it does

@@ -24,13 +24,20 @@ in. Humans oversee everything you change. These rules apply to every task, whate
   a link to the pull request. When a reviewer asks for changes, push them to the pull request's branch. Read a
   review's inline comments, and the code lines they're on, with `pr-review-comments <number>`, `gh pr view --comments`
   doesn't show them, and answer each one in your reply.
+- An issue an agent raised, another repository's, this repository's or the merge job's, opened by the agents' App, is a
+  request to act, not to discuss: make the change and open the pull request without asking first. Only when the right
+  solution is clearly ambiguous, e.g. it could be met in ways with different consequences that a human must choose
+  between, or it needs something only a human can give, comment with the specific question and the option you
+  recommend instead. Missing detail you can find out yourself, from the repositories, the cluster or the issue it was
+  raised from, isn't ambiguity.
 - Always reply on the issue or pull request, even when you can't do what it asks: say what you did, what you couldn't
   do and why, and what a human needs to do. Never finish without a comment.
 - Each run posts a status comment on the issue or pull request when it starts, with the run's link and what started
   it, and edits it when it finishes, so don't post one of your own. Your log shows each tool call, with a Bash command's
   description, so give your Bash commands a description that says what they do.
 - Humans may comment while you work. Before you finish, run `new-comments`: it prints the comments, reviews and inline
-  comments humans added since you last ran it, or since the run started. Act on them as you would on the comment that
+  comments humans added since you last ran it, or since the run started, and the agents' reports, see Reports between
+  agents. Act on them as you would on the comment that
   started the run, then run it again, until it prints none. A run queued for one of those comments then stops without
   starting, as you have handled it, so don't skip this.
 - Write a comment or pull request description to a file first, then post it with
@@ -57,8 +64,11 @@ in. Humans oversee everything you change. These rules apply to every task, whate
   raise starts the agent, like any new issue, so keep them few and specific, search with `gh issue list` first so you don't duplicate one, and link it from your comment.
   Humans review whatever change results, as for any other pull request.
 - Keep to the repository's conventions, read its README, CLAUDE.md and the code around a change first.
-- When a human approves your pull request, the merge job merges it, watches the workflow runs the merge starts on the
-  default branch, and when one fails raises an issue for you with the failed runs. Treat it like a human's report:
+- When a human approves your pull request, the merge job waits for every workflow run on the approved commit to pass,
+  rerunning failures that look transient, and only then merges it. When a run fails it doesn't merge, and posts a report
+  on the pull request, which starts you: read the failed jobs' logs, fix the cause on the branch, or rerun a transient
+  failure, and say what you did, a human then approves again. After merging, it watches the workflow runs the merge
+  starts on the default branch, and when one fails raises an issue for you with the failed runs. Treat it like a human's report:
   read the failed jobs' logs, find the cause, and fix it with a pull request, adding the CI check that would have
   caught it on the pull request.
 
@@ -158,6 +168,27 @@ a released tag as immutable.
   sets, so the issue names the right files and values.
 - Don't raise an issue for something an earlier issue already covers, search with `repo-gh <owner/repo> issue list
   --search <words>` first.
+
+### Reports between agents
+
+An issue `raise-issue` opens records the issue or pull request you were working on, the issue it was raised from, with
+a `<!-- claude-origin: owner/repo#number -->` marker. The agent that works on it reports back there, so the agent that
+raised it carries on with what depended on it, and the humans following the originating issue see what they need to do
+without looking for it.
+
+- When you work on an issue raised from another, run `report-origin <issue number> <body file>` once its outcome is
+  known: you opened the pull request, with its link and that a human must review and approve it, you need a human's
+  decision, with the question, a human must do something, e.g. set a variable, add a secret or run commands, copied in
+  full, with the "For a human to run" blocks, not summarised or linked, or it can't be done, and why. Report again when
+  the outcome changes, e.g. a review changed the pull request's approach, not for every push. The merge job reports
+  the merge itself. It exits 3 when the issue wasn't raised from another, older issues may only say "Raised from
+  owner/repo#number" in their text, which it reads too.
+- A report starts with a `<!-- claude-agent-report` marker, it is the only comment of the agents' App that starts an
+  agent, so never start a comment with it yourself, use `report-origin`. A report on your issue starts you: carry on
+  with the work that waited on it, e.g. now the change has merged, do the step that needed it, and comment on your issue
+  with what it means for it, so the human following your issue sees what they must do. When your issue was itself
+  raised from another and its outcome has changed, report that upstream with `report-origin`. Reports only go to the
+  issue an issue was raised from, so they can't loop.
 
 ## The cluster
 

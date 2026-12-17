@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 
-# Prints the comments, reviews and inline review comments humans added to the issue or pull request the agent is
-# working on since it last ran new-comments, or since its run started, so it acts on them before it finishes rather
-# than leaving them to another run. Records when it checked, the agent's status comment says the run handled the
+# Prints the comments, reviews and inline review comments humans, and the agents' reports, added to the issue or pull
+# request the agent is working on since it last ran new-comments, or since its run started, so it acts on them before it
+# finishes rather than leaving them to another run. Records when it checked, the agent's status comment says the run handled the
 # comments up to then, and a run queued for one of them stops without starting Claude, see agent-status.
 # usage: new-comments [number]
 # Needs GH_TOKEN, GITHUB_REPOSITORY, CLAUDE_AGENT_BOT and CLAUDE_AGENT_STATE_DIR, and CLAUDE_AGENT_NUMBER without a
@@ -29,10 +29,11 @@ since="${since:-1970-01-01T00:00:00Z}"
 # Taken before the queries, so a comment added while they run is found next time
 checked="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-# Everything after $since not by a bot, as {at, by, kind, url, body}, and the Claude reviewer's reviews, posted by the
-# agent's App with a marker, which start the agent too
+# Everything after $since not by a bot, as {at, by, kind, url, body}, and the Claude reviewer's reviews and the agents'
+# reports, posted by the agents' App with a marker, which start the agent too
 # shellcheck disable=SC2016 # jq's variables
-filter='.[] | select((.user.login != $bot and .user.type != "Bot") or ((.body // "") | contains("<!-- claude-reviewer -->")))'
+filter='.[] | select((.user.login != $bot and .user.type != "Bot") or ((.body // "") | contains("<!-- claude-reviewer -->"))
+  or ((.body // "") | startswith("<!-- claude-agent-report")))'
 {
   gh api --paginate "repos/${repo}/issues/${number}/comments?since=${since}&per_page=100" |
     jq -c --arg bot "${bot}" "${filter} | {at: .created_at, by: .user.login, kind: \"comment\", url: .html_url, body}"

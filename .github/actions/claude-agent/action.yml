@@ -146,7 +146,7 @@ runs:
     # The agent's MCP servers: Grafana's, read only, when the runner scale set's CLAUDE_AGENT_GRAFANA_URL is set, see
     # mcp-config. The URL comes from the configuration repository's apps.yaml, the Viewer token from the runner's
     # envFromSecrets, mcp-grafana inherits it and it isn't written to the configuration
-    - name: Install the agent's policy and raise-issue
+    - name: Install the agent's policy, raise-issue and report-origin
       if: steps.covered.outputs.skip != 'true'
       id: policy
       shell: bash
@@ -158,6 +158,7 @@ runs:
       run: |
         mkdir -p "${HOME}/.local/bin" "${HOME}/.claude"
         install -m 755 "${GITHUB_ACTION_PATH}/raise-issue" "${HOME}/.local/bin/raise-issue"
+        install -m 755 "${GITHUB_ACTION_PATH}/report-origin" "${HOME}/.local/bin/report-origin"
         install -m 755 "${GITHUB_ACTION_PATH}/pr-review-comments" "${HOME}/.local/bin/pr-review-comments"
         install -m 755 "${GITHUB_ACTION_PATH}/read-repo" "${HOME}/.local/bin/read-repo"
         install -m 755 "${GITHUB_ACTION_PATH}/repo-gh" "${HOME}/.local/bin/repo-gh"
@@ -244,7 +245,8 @@ runs:
         # A new issue that doesn't mention the trigger phrase or have the label, the action's tag mode handles the rest,
         # comments, reviews, labels and assignments, and starts with a tracking comment. An issue the agent's own App
         # opens gets the prompt even with the label, e.g. one opened with it in the create call: authorise refuses the
-        # App's labeled event, so the action's label trigger never runs for it
+        # App's labeled event, so the action's label trigger never runs for it. An issue another agent raised is
+        # implemented without asking first, unless the right solution is clearly ambiguous, issue #83
         prompt=""
         if [[ "${GITHUB_EVENT_NAME}" == "issues" && "$(jq -r .action "${GITHUB_EVENT_PATH}")" == "opened" &&
               ( "${AUTO_RESPOND}" == "true" || "${SENDER}" == "${AGENT_BOT}" ) &&
@@ -257,6 +259,28 @@ runs:
         push it, open a pull request with gh pr create that says Closes #${ISSUE_NUMBER}, then comment on the issue with its link.
         If it needs a change to another repository, raise an issue there with raise-issue and comment with its link.
         If it is unclear, comment with the questions you need answered, a human replies mentioning ${TRIGGER}."
+          if [[ "${SENDER}" == "${AGENT_BOT}" ]]; then
+            prompt="${prompt}
+        This issue was raised by an agent, another repository's, this repository's or the merge job, so it is a request to act:
+        make the change and open the pull request without asking first, unless the right solution is clearly ambiguous, e.g.
+        it could be met in ways with different consequences that a human must choose between, then comment with the specific
+        question and the option you recommend. If it names the issue it was raised from, a claude-origin marker, report the
+        outcome there with report-origin ${ISSUE_NUMBER} <body file>: the pull request's link and that a human must review and
+        approve it, your questions, or the steps and commands a human must take, copied in full, or why it can't be done."
+          fi
+        elif [[ "${GITHUB_EVENT_NAME}" == "issue_comment" && "${SENDER}" == "${AGENT_BOT}" &&
+                "${COMMENT_BODY}" == "<!-- claude-agent-report"* ]]; then
+          # A report posted by the agents' App, on an issue another agent's issue was raised from, see report-origin,
+          # or on the agent's pull request by the merge job, see wait-pr-checks. authorise only lets the App's
+          # comments through when they start with the marker
+          prompt="A report has been posted on #${ISSUE_NUMBER} in ${GITHUB_REPOSITORY}, by an agent about an issue raised from this one, or by
+        the merge job about the workflow runs on your pull request. Read it, and the conversation, with gh issue view ${ISSUE_NUMBER} --comments,
+        or gh pr view ${ISSUE_NUMBER} --comments for a pull request. Follow the policy in your user instructions, see Reports from other agents.
+        Carry on with the work that waited on what it reports, e.g. the change you needed has merged, or tell the humans on this
+        issue what the report means for it and what they must do. For failed runs on your pull request, read the failed jobs'
+        logs, fix the cause on the pull request's branch, or rerun a transient failure, and say what you did. If this issue was
+        itself raised by another agent and its outcome has changed, report that with report-origin ${ISSUE_NUMBER} <body file>.
+        Reply with a comment, or a pull request if it needs a change."
         elif [[ "${GITHUB_EVENT_NAME}" == "pull_request_review" && "${PR_AUTHOR}" == "${AGENT_BOT}" &&
                 "${REVIEW_BODY}" != *"${TRIGGER}"* ]]; then
           # A review of the agent's own pull request, it's for the agent, no trigger phrase needed. Approvals don't get
