@@ -11,9 +11,13 @@
 # - lints the configuration repositories' alerts workflow, alerts/config-repo-workflow.yaml, with actionlint, and checks
 #   it accepts Grafana's, Alertmanager's and Flux's events, and matches the example in alert-issues.yaml
 # - checks the alert workflows run on self-hosted runners, not GitHub-hosted ones
-# Needs Python 3, kubectl and yq, installs kubeconform and actionlint with bin/ci-tools.sh.
+# - renders resources/cluster-config.yaml with a8m envsubst, as setup.sh does, and checks it puts the pc-dae-claude-mon
+#   App's IDs, GITHUB_CLAUDE_MON_APP_ID and GITHUB_CLAUDE_MON_APP_INSTALL_ID, in claudeMonAppId and
+#   claudeMonAppInstallId, empty when they aren't set, for the configuration repositories' grafana app
+# Needs Python 3, kubectl and yq, installs kubeconform and actionlint with bin/ci-tools.sh and envsubst-a8m with
+# bin/test/install-ci-tools.sh.
 # Usage: bin/ci-alert-issues.sh
-# Version: 1.5
+# Version: 1.6
 
 set -euo pipefail
 
@@ -22,6 +26,7 @@ CRD_SCHEMAS='https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Gro
 
 "${ROOT_DIR}/bin/ci-tools.sh" kubeconform actionlint shellcheck
 PATH="${HOME}/.local/bin:${PATH}"
+command -v envsubst-a8m >/dev/null || "${ROOT_DIR}/bin/test/install-ci-tools.sh" envsubst-a8m
 
 work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
@@ -120,6 +125,21 @@ runs_on="$(yq '.jobs.alert-issues.runs-on' "${ROOT_DIR}/.github/workflows/alert-
 expected="\${{ inputs.runner != '' && inputs.runner || format('{0}-{1}-runners', github.repository_owner, github.event.repository.name) }}"
 [[ "${runs_on}" == "${expected}" ]] ||
     fail ".github/workflows/alert-issues.yaml runs-on is ${runs_on}, not the runner input or <owner>-<repository>-runners"
+
+echo "--- Check cluster-config has the alerts App's IDs"
+# The configuration repositories' grafana app's GitHub contact point needs the pc-dae-claude-mon App's App ID and
+# installation ID, see alerts/README.md, and Flux substitutes only cluster-config and the app's config in its values
+function render_cluster_config() {
+    env -i PATH="${PATH}" "$@" envsubst-a8m <"${ROOT_DIR}/resources/cluster-config.yaml" |
+        yq -o json -I 0 '[.data.claudeMonAppId, .data.claudeMonAppInstallId]'
+}
+got="$(render_cluster_config GITHUB_CLAUDE_MON_APP_ID=123 GITHUB_CLAUDE_MON_APP_INSTALL_ID=456)" ||
+    fail "render resources/cluster-config.yaml"
+[[ "${got}" == '["123","456"]' ]] ||
+    fail "resources/cluster-config.yaml's claudeMonAppId and claudeMonAppInstallId are ${got}, not the App's IDs"
+got="$(render_cluster_config)" || fail "render resources/cluster-config.yaml"
+[[ "${got}" == '["",""]' ]] ||
+    fail "resources/cluster-config.yaml's claudeMonAppId and claudeMonAppInstallId are ${got} without the App's IDs, not empty"
 
 if [[ "${failures}" -gt 0 ]]; then
     echo "${failures} check(s) failed" >&2

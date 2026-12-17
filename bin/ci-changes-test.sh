@@ -2,7 +2,7 @@
 
 # Tests bin/ci-changes.sh on commits in a scratch git repository, checking its output for each kind of change.
 # Usage: bin/ci-changes-test.sh
-# Version: 1.7
+# Version: 1.8
 
 set -euo pipefail
 
@@ -52,7 +52,7 @@ expect "${base}" "${head}" "$(outputs true false false false false false false f
 
 base="${head}"
 head="$(commit resources/cluster-config.yaml)"
-expect "${base}" "${head}" "$(outputs true false false false false false false false)"
+expect "${base}" "${head}" "$(outputs true false false false false false true false)"
 
 base="${head}"
 head="$(commit images/arc-runner/Dockerfile)"
