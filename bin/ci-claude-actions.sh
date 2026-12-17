@@ -801,6 +801,12 @@ got="$(ta TARGET_KUBECONFIG="${work}/ta/missing" AWS_SHARED_CREDENTIALS_FILE="${
     fail "target-access: a missing kubeconfig: ${got}"
 [[ "${got}" == *"- AWS: none, the read-only role's credentials in \$AWS_SHARED_CREDENTIALS_FILE didn't work"* ]] ||
     fail "target-access: expired credentials: ${got}"
+# The claude-target secret not synced, e.g. Vault denies the namespace's role the paths: the files are missing, issue #88
+got="$(ta TARGET_KUBECONFIG="${work}/ta/missing" AWS_SHARED_CREDENTIALS_FILE="${work}/ta/missing-credentials")"
+[[ "${got}" == *"is missing or empty, e.g. the EKS cluster doesn't exist yet, or the runner's claude-target ExternalSecret hasn't synced"* ]] ||
+    fail "target-access: a missing kubeconfig doesn't point at the ExternalSecret: ${got}"
+[[ "${got}" == *"- AWS: none, AWS_SHARED_CREDENTIALS_FILE is set but ${work}/ta/missing-credentials is missing or empty"* ]] ||
+    fail "target-access: missing credentials: ${got}"
 got="$(TA_PATH="${work}/no-bin:/usr/bin:/bin" ta AWS_SHARED_CREDENTIALS_FILE="${work}/ta/credentials")"
 # Only when the system directories have no aws, the image installs it in /usr/local/bin
 if [[ ! -x /usr/bin/aws && ! -x /bin/aws ]]; then

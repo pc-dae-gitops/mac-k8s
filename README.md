@@ -559,6 +559,12 @@ Turn it on for an agent's app in the configuration repository's `apps.yaml`:
                 vaultSecretsPrefix: ${vaultSecretsPrefix:=}
 ```
 
+Then run `deploy-apps.sh`, in the configuration repository's top level folder, so the namespace's Vault role can read
+the two paths, and `aws-creds.sh`, so they exist. Flux applies the `apps.yaml` change by itself, but not the Vault
+policy: until `deploy-apps.sh` runs, Vault answers the `claude-target` ExternalSecret with `403 permission denied`,
+Helm's wait for it times out, the release rolls back and the agent's "This run" says it has no target cluster or AWS.
+Check it with `kubectl describe externalsecret claude-target -n <namespace>`, it should be `SecretSynced`.
+
 What the agent can and can't do: it can list and describe the account's resources, read CloudWatch metrics and logs,
 and get, list and watch the EKS cluster's resources but Secrets. It can't change anything in AWS or the cluster, read
 Secrets, the Terraform state, Secrets Manager secrets, SSM parameters or decrypt with KMS. Its credentials are only as
