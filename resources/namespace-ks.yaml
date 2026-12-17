@@ -6,7 +6,7 @@ metadata:
 spec:
   interval: 5m0s
   retryInterval: 30s
-  timeout: 30s
+  timeout: 3m
   dependsOn:
     - name: flux
   path: ./local-cluster/templates/namespace

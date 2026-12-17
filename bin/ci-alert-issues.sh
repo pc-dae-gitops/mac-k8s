@@ -11,13 +11,17 @@
 # - lints the configuration repositories' alerts workflow, alerts/config-repo-workflow.yaml, with actionlint, and checks
 #   it accepts Grafana's, Alertmanager's and Flux's events, and matches the example in alert-issues.yaml
 # - checks the alert workflows run on self-hosted runners, not GitHub-hosted ones
+# - checks the Flux Alert sends Kustomizations' "Health check passed" events, which close their issues, and that every
+#   Kustomization that waits gives its health checks at least 2 minutes, so one whose sources are still starting
+#   doesn't raise an error event, see alerts/README.md
+# - checks the action keeps the Flux grace period record in the Actions cache, restoring and saving the same path
 # - renders resources/cluster-config.yaml with a8m envsubst, as setup.sh does, and checks it puts the pc-dae-claude-mon
 #   App's IDs, GITHUB_CLAUDE_MON_APP_ID and GITHUB_CLAUDE_MON_APP_INSTALL_ID, in claudeMonAppId and
 #   claudeMonAppInstallId, empty when they aren't set, for the configuration repositories' grafana app
 # Needs Python 3, kubectl and yq, installs kubeconform and actionlint with bin/ci-tools.sh and envsubst-a8m with
 # bin/test/install-ci-tools.sh.
 # Usage: bin/ci-alert-issues.sh
-# Version: 1.7
+# Version: 1.8
 
 set -euo pipefail
 
@@ -99,6 +103,49 @@ grep -q 'path "${secrets}github-alerts"' <<<"$(sed -n '/VAULT_POLICY_PREFIX}flux
 address="$(yq 'select(.kind == "Provider") | .spec.address' "${ROOT_DIR}/alerts/flux/provider.yaml")"
 [[ "${address}" == "https://\${GitHubServer}/\${GitHubOrg}/\${GitHubRepo}" ]] ||
     fail "the Flux Provider's address is ${address}, not the cluster's configuration repository from cluster-config"
+
+echo "--- Check Flux sends recovery events, and waiting Kustomizations' health checks have time to pass"
+# kustomize-controller's only recovery event a githubdispatch Provider gets is "Health check passed", see
+# alerts/flux/provider.yaml
+if grep -qi 'health check passed' <<<"$(yq 'select(.kind == "Alert") | .spec.exclusionList[]' "${ROOT_DIR}/alerts/flux/provider.yaml")"; then
+    fail "alerts/flux/provider.yaml's Alert excludes \"Health check passed\", so Kustomizations' issues never close"
+fi
+# A duration in seconds, for Flux's simple durations, e.g. 30s, 3m, 1h30m
+function seconds() {
+    local d="$1" total=0 n unit
+    [[ "${d}" =~ ^([0-9]+[hms])+$ ]] || { echo -1; return; }
+    while [[ "${d}" =~ ^([0-9]+)([hms])(.*)$ ]]; do
+        n="${BASH_REMATCH[1]}" unit="${BASH_REMATCH[2]}" d="${BASH_REMATCH[3]}"
+        case "${unit}" in h) total=$((total + n * 3600)) ;; m) total=$((total + n * 60)) ;; s) total=$((total + n)) ;; esac
+    done
+    echo "${total}"
+}
+for file in "${ROOT_DIR}"/resources/flux.yaml "${ROOT_DIR}"/resources/*-ks.yaml "${ROOT_DIR}/local-cluster/release.yaml" \
+    "${ROOT_DIR}/local-cluster/core/charts/crc/release.yaml"; do
+    while IFS=$'\t' read -r name timeout; do
+        [[ "$(seconds "${timeout}")" -ge 120 ]] ||
+            fail "${file#"${ROOT_DIR}/"}'s Kustomization ${name} waits with a timeout of ${timeout}, it needs at least 2m"
+    done < <(yq -o tsv 'select(.kind == "Kustomization" and (.spec.wait == true or (.spec.healthChecks | length) > 0)) | [.metadata.name, .spec.timeout // "missing"]' "${file}")
+done
+# The ResourceSet's templates aren't YAML until rendered, check their literal timeouts
+while IFS= read -r line; do
+    timeout="${line##*timeout: }"
+    [[ "$(seconds "${timeout}")" -ge 120 ]] ||
+        fail "local-cluster/resourcesets/apps.yaml has a Kustomization with a timeout of ${timeout}, it needs at least 2m"
+done < <(grep -E '^ +timeout: [0-9]+[hms]' "${ROOT_DIR}/local-cluster/resourcesets/apps.yaml")
+
+echo "--- Check the action keeps the Flux grace period record in the Actions cache"
+action="${ROOT_DIR}/.github/actions/alert-issues/action.yml"
+restore="$(yq '.runs.steps[] | select(.uses == "actions/cache/restore@*") | .with.path' "${action}")"
+save="$(yq '.runs.steps[] | select(.uses == "actions/cache/save@*") | .with.path' "${action}")"
+[[ -n "${restore}" && "${restore}" == "${save}" ]] ||
+    fail "${action#"${ROOT_DIR}/"} doesn't restore and save the grace period record at the same path"
+# shellcheck disable=SC2016
+[[ "$(yq '.runs.steps[] | select(.id == "handle") | .env.STATE_FILE' "${action}")" == *"${restore#"\${{ runner.temp }}/"}/state.json"* ]] ||
+    fail "${action#"${ROOT_DIR}/"}'s STATE_FILE isn't in the cached path, ${restore}"
+# shellcheck disable=SC2016
+grep -q 'flux-grace-minutes: ${{ inputs.flux-grace-minutes }}' "${ROOT_DIR}/.github/workflows/alert-issues.yaml" ||
+    fail ".github/workflows/alert-issues.yaml doesn't pass its flux-grace-minutes input to the action"
 
 echo "--- actionlint the configuration repositories' alerts workflow"
 # actionlint only lints files in a .github/workflows directory

@@ -1,11 +1,12 @@
 # Flux notification-controller: sends failed reconciliations straight to the cluster's configuration repository as
-# repository_dispatch events, see alerts/README.md. Its alerts workflow raises an issue for an error event, and closes
-# it when the object next reconciles successfully. The github-alerts secret holds the alerts GitHub App's githubAppID,
-# githubAppPrivateKey and githubAppInstallationOwner, the App has Contents read and write on the configuration
-# repositories only, and notification-controller mints its installation tokens itself. The address is the repository
-# the cluster's configuration comes from, and ${clusterName} is the cluster's name, its Grafana cluster label. The
-# Kustomization's postBuild substitutes them from the cluster-config ConfigMap's GitHubServer, GitHubOrg, GitHubRepo
-# and clusterName, as for the configuration repository's other manifests, so the same file serves every cluster.
+# repository_dispatch events, see alerts/README.md. Its alerts workflow raises an issue when an object is still failing
+# after a grace period, and closes it when the object next reconciles successfully or passes its health check. The
+# github-alerts secret holds the alerts GitHub App's githubAppID, githubAppPrivateKey and githubAppInstallationOwner,
+# the App has Contents read and write on the configuration repositories only, and notification-controller mints its
+# installation tokens itself. The address is the repository the cluster's configuration comes from, and ${clusterName}
+# is the cluster's name, its Grafana cluster label. The Kustomization's postBuild substitutes them from the
+# cluster-config ConfigMap's GitHubServer, GitHubOrg, GitHubRepo and clusterName, as for the configuration repository's
+# other manifests, so the same file serves every cluster.
 apiVersion: notification.toolkit.fluxcd.io/v1beta3
 kind: Provider
 metadata:
@@ -41,11 +42,12 @@ spec:
       name: "*"
     - kind: HelmRelease
       name: "*"
-  # Info events that never mean recovery, each event starts a workflow run
+  # Info events that never mean recovery, each event starts a workflow run. Not "Health check passed", the only
+  # recovery event kustomize-controller sends a githubdispatch Provider, its ReconciliationSucceeded events carry commit
+  # status metadata, which notification-controller only sends to Git and generic providers
   exclusionList:
     - "stored artifact"
     - "no changes since last reconcil"
-    - "^Health check passed"
   # The cluster, in the issue's title and metadata, so the agent knows which cluster to look at
   eventMetadata:
     cluster: ${clusterName}

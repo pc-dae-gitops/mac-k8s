@@ -129,7 +129,7 @@ spec:
     spec:
       interval: 5m0s
       retryInterval: 30s
-      timeout: 30s
+      timeout: 3m
       # namespace-external when EXTERNAL_VAULT is set, it adds the Vault Enterprise namespace to the SecretStore
       path: ./local-cluster/templates/namespace${vaultStoreSuffix:=}
       prune: true
@@ -200,7 +200,7 @@ spec:
     spec:
       interval: 5m0s
       retryInterval: 30s
-      timeout: 30s
+      timeout: 3m
       dependsOn:
         - name: app-source-<< $app >>
           namespace: << $ns >>

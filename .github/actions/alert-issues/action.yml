@@ -29,6 +29,13 @@ inputs:
     description: Open no new issue while this many alert issues are open, so an alert storm can't flood the agent, 0 for no limit
     required: false
     default: "10"
+  flux-grace-minutes:
+    description: >-
+      Raise an issue for a Flux object only when it is still failing this many minutes after its first error event, with
+      no recovery in between, 0 to raise one on the first error event. The first error event's time is kept in the
+      Actions cache
+    required: false
+    default: "5"
 
 runs:
   using: composite
@@ -45,9 +52,30 @@ runs:
         permission-issues: write
         permission-pull-requests: read
 
-    - name: Raise, update and close the alerts' issues
+    # A Flux object's grace period record, the time of its first error event, is kept in the Actions cache, one entry
+    # per change, the latest restored by the key's prefix. The workflow's concurrency group, one run at a time per
+    # Flux object, keeps two runs from racing on it
+    - name: Find the Flux object's grace period record
+      id: state
       shell: bash
       env:
+        FLUX_GRACE_MINUTES: ${{ inputs.flux-grace-minutes }}
+      run: python3 -I "${GITHUB_ACTION_PATH}/alert_issues.py" state-key >> "${GITHUB_OUTPUT}"
+
+    - name: Restore the Flux object's grace period record
+      if: steps.state.outputs.key != ''
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ runner.temp }}/alert-issues-state
+        key: ${{ steps.state.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: ${{ steps.state.outputs.key }}-
+
+    - name: Raise, update and close the alerts' issues
+      id: handle
+      shell: bash
+      env:
+        FLUX_GRACE_MINUTES: ${{ inputs.flux-grace-minutes }}
+        STATE_FILE: ${{ steps.state.outputs.key != '' && format('{0}/alert-issues-state/state.json', runner.temp) || '' }}
         GH_TOKEN: ${{ steps.app-token.outputs.token }}
         TARGET_REPO: ${{ github.repository }}
         ALERT_LABEL: ${{ inputs.alert-label }}
@@ -55,3 +83,10 @@ runs:
         CLOSE_ON_RESOLVE: ${{ inputs.close-on-resolve }}
         MAX_OPEN_ISSUES: ${{ inputs.max-open-issues }}
       run: python3 -I "${GITHUB_ACTION_PATH}/alert_issues.py" handle
+
+    - name: Save the Flux object's grace period record
+      if: always() && steps.state.outputs.key != '' && steps.handle.outputs.state-changed == 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ runner.temp }}/alert-issues-state
+        key: ${{ steps.state.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}

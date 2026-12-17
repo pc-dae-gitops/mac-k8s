@@ -38,6 +38,10 @@ on:
         description: Open no new issue while this many alert issues are open, 0 for no limit
         type: number
         default: 10
+      flux-grace-minutes:
+        description: Raise an issue for a Flux object only when it is still failing this many minutes after its first error event, 0 to raise one on the first
+        type: number
+        default: 5
       runner:
         description: The self-hosted runner scale set, [<RUNNER_PREFIX>-]<owner>-<repository>-runners of the calling repository when empty, with no prefix when its RUNNER_PREFIX variable is unset or local
         type: string
@@ -70,3 +74,4 @@ jobs:
           agent-label: ${{ inputs.agent-label }}
           close-on-resolve: ${{ inputs.close-on-resolve }}
           max-open-issues: ${{ inputs.max-open-issues }}
+          flux-grace-minutes: ${{ inputs.flux-grace-minutes }}

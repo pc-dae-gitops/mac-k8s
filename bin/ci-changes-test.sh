@@ -2,7 +2,7 @@
 
 # Tests bin/ci-changes.sh on commits in a scratch git repository, checking its output for each kind of change.
 # Usage: bin/ci-changes-test.sh
-# Version: 1.9
+# Version: 1.10
 
 set -euo pipefail
 
@@ -116,6 +116,15 @@ expect "${base}" "${head}" "$(outputs false false false false false false true f
 base="${head}"
 head="$(commit bin/lib.sh)"
 expect "${base}" "${head}" "$(outputs false false true false false false true false)"
+
+# The Kustomizations whose health check timeouts the alert issue checks check
+base="${head}"
+head="$(commit resources/flux.yaml resources/namespace-ks.yaml)"
+expect "${base}" "${head}" "$(outputs false false false false false false true false)"
+
+base="${head}"
+head="$(commit local-cluster/resourcesets/apps.yaml local-cluster/core/charts/crc/release.yaml)"
+expect "${base}" "${head}" "$(outputs false false false false false false true false)"
 
 # The clean-up scripts and deploy-apps.sh are tested with the kind cluster's
 base="${head}"
