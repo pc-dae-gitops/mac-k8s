@@ -117,14 +117,18 @@ base="${head}"
 head="$(commit bin/lib.sh)"
 expect "${base}" "${head}" "$(outputs false false true false false false true false)"
 
-# The clean-up scripts are tested with the kind cluster's
+# The clean-up scripts and deploy-apps.sh are tested with the kind cluster's
 base="${head}"
 head="$(commit bin/registry-gc.sh bin/mac-cleanup.sh)"
 expect "${base}" "${head}" "$(outputs false false true false false false false false)"
 
-# Other scripts in bin aren't the CI scripts
 base="${head}"
 head="$(commit bin/deploy-apps.sh)"
+expect "${base}" "${head}" "$(outputs false false true false false false false false)"
+
+# Other scripts in bin aren't the CI scripts
+base="${head}"
+head="$(commit bin/ns-list.sh)"
 expect "${base}" "${head}" "$(outputs false false false false false false false false)"
 
 # A new branch's push, with no base, checks everything in the repository
