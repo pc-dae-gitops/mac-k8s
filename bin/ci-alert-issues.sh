@@ -17,7 +17,7 @@
 # Needs Python 3, kubectl and yq, installs kubeconform and actionlint with bin/ci-tools.sh and envsubst-a8m with
 # bin/test/install-ci-tools.sh.
 # Usage: bin/ci-alert-issues.sh
-# Version: 1.6
+# Version: 1.7
 
 set -euo pipefail
 
@@ -122,9 +122,10 @@ for workflow in "${ROOT_DIR}/.github/workflows/alert-issues.yaml" "${ROOT_DIR}/a
     fi
 done
 runs_on="$(yq '.jobs.alert-issues.runs-on' "${ROOT_DIR}/.github/workflows/alert-issues.yaml")"
-expected="\${{ inputs.runner != '' && inputs.runner || format('{0}-{1}-runners', github.repository_owner, github.event.repository.name) }}"
+# bin/ci-runs-on-test.sh evaluates it with RUNNER_PREFIX unset, local and aws
+expected="\${{ inputs.runner != '' && inputs.runner || format('{0}{1}-{2}-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}"
 [[ "${runs_on}" == "${expected}" ]] ||
-    fail ".github/workflows/alert-issues.yaml runs-on is ${runs_on}, not the runner input or <owner>-<repository>-runners"
+    fail ".github/workflows/alert-issues.yaml runs-on is ${runs_on}, not the runner input or [<RUNNER_PREFIX>-]<owner>-<repository>-runners"
 
 echo "--- Check cluster-config has the alerts App's IDs"
 # The configuration repositories' grafana app's GitHub contact point needs the pc-dae-claude-mon App's App ID and
