@@ -1,0 +1,7 @@
+# Applied in every cluster by the flux-alerts Kustomization, local-cluster/release.yaml, with the cluster-config
+# postBuild substitution, see alerts/README.md
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - secrets.yaml
+  - provider.yaml

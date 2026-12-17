@@ -2,7 +2,7 @@
 
 # Tests bin/ci-changes.sh on commits in a scratch git repository, checking its output for each kind of change.
 # Usage: bin/ci-changes-test.sh
-# Version: 1.5
+# Version: 1.6
 
 set -euo pipefail
 
@@ -103,6 +103,15 @@ expect "${base}" "${head}" "$(outputs false false false true false false true fa
 base="${head}"
 head="$(commit alerts/flux/provider.yaml)"
 expect "${base}" "${head}" "$(outputs false false false false false false true false)"
+
+# The files that apply alerts/flux and its secret in every cluster, bin/lib.sh is also the kind cluster's
+base="${head}"
+head="$(commit bin/secrets.sh local-cluster/release.yaml)"
+expect "${base}" "${head}" "$(outputs false false false false false false true false)"
+
+base="${head}"
+head="$(commit bin/lib.sh)"
+expect "${base}" "${head}" "$(outputs false false true false false false true false)"
 
 # Other scripts in bin aren't the CI scripts
 base="${head}"

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # Utility for creating secrets in Vault
-# Version: 1.0
+# Version: 1.1
 # Author: Paul Carlton (mailto:paul.carlton@dae.mn)
 
 set -euo pipefail
@@ -58,6 +58,18 @@ while IFS= read -r -d '' secret_file; do
 done < <(find resources/secrets -type f -name '*.json' -print0)
 
 vault kv put ${tls_skip} -mount="${VAULT_KV_MOUNT}" "${VAULT_SECRETS_PREFIX}github-repo-write-token" token=${GITHUB_TOKEN_GITOPS_WRITE}
+
+# The alerts GitHub App, e.g. pc-dae-claude-mon, for Flux's github-alerts Provider, see alerts/README.md. Optional, a
+# cluster without it has no alert issues for failed reconciliations. The key goes to Vault on stdin, not the command line
+if [[ -n "${GITHUB_CLAUDE_MON_APP_ID:-}" && -n "${GITHUB_CLAUDE_MON_APP_PRIVATE_KEY:-}" ]]; then
+  jq -n --arg id "${GITHUB_CLAUDE_MON_APP_ID}" --arg key "${GITHUB_CLAUDE_MON_APP_PRIVATE_KEY}" \
+      --arg owner "${GITHUB_MGMT_ORG:?GITHUB_MGMT_ORG must be set, the account the alerts App is installed on}" \
+      '{githubAppID: $id, githubAppPrivateKey: $key, githubAppInstallationOwner: $owner}' |
+    vault kv put ${tls_skip} -mount="${VAULT_KV_MOUNT}" "${VAULT_SECRETS_PREFIX}github-alerts" - >/dev/null
+  echo "Wrote ${VAULT_SECRETS_PREFIX}github-alerts for the alerts GitHub App ${GITHUB_CLAUDE_MON_APP_ID}"
+else
+  echo "GITHUB_CLAUDE_MON_APP_ID and GITHUB_CLAUDE_MON_APP_PRIVATE_KEY aren't set, not writing ${VAULT_SECRETS_PREFIX}github-alerts" >&2
+fi
 vault kv put ${tls_skip} -mount="${VAULT_KV_MOUNT}" "${VAULT_SECRETS_PREFIX}github-repo-read-credentials" username=git password=${GITHUB_TOKEN_GITOPS_READ}
 
 RECEIVER_TOKEN=$(head -c 12 /dev/urandom | shasum | cut -d ' ' -f1)
