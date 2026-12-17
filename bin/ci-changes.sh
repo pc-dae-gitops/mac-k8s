@@ -7,13 +7,15 @@
 # mac-cleanup.sh, deploy-apps.sh, and bin/test), workflows
 # (.github/workflows, .github/actions, .github/actionlint.yaml and bin/ci-runs-on, the runs-on test), claude_actions (.github/actions) and
 # ci_scripts (bin/ci-*.sh) and alert_issues (the alert issues action and workflow, alerts/, and
-# the files that apply alerts/flux and its secret, bin/secrets.sh, bin/lib.sh and local-cluster/release.yaml, and
-# resources/cluster-config.yaml, which has the variables alerts/flux uses and the alerts App's IDs). A change to the CI
+# the files that apply alerts/flux and its secret, bin/secrets.sh, bin/lib.sh and local-cluster/release.yaml,
+# resources/cluster-config.yaml, which has the variables alerts/flux uses and the alerts App's IDs, and the
+# Kustomizations whose health check timeouts it checks, resources/flux.yaml, resources/*-ks.yaml,
+# local-cluster/resourcesets/apps.yaml and local-cluster/core/charts/crc/release.yaml). A change to the CI
 # scripts or workflow runs every check.
 # arc_runner_build is for the CD workflow, .github/workflows/cd.yaml, which builds and pushes the arc-runner image when
 # images/arc-runner or cd.yaml changes, but not for a change to the CI scripts, which doesn't change the image.
 # Usage: bin/ci-changes.sh <base commit> [<head commit>]
-# Version: 1.10
+# Version: 1.11
 
 set -euo pipefail
 
@@ -42,5 +44,5 @@ echo "kind=$(check '^(bin/kind-cluster\.sh|bin/setup\.sh|bin/envs\.sh|bin/lib\.s
 echo "workflows=$(check '^(\.github/(workflows/|actions/|actionlint\.yaml$)|bin/ci-runs-on/)')"
 echo "claude_actions=$(check '^\.github/actions/')"
 echo "ci_scripts=${ci}"
-echo "alert_issues=$(check '^(\.github/actions/alert-issues/|\.github/workflows/alert-issues\.yaml$|alerts/|bin/secrets\.sh$|bin/lib\.sh$|local-cluster/release\.yaml$|resources/cluster-config\.yaml$)')"
+echo "alert_issues=$(check '^(\.github/actions/alert-issues/|\.github/workflows/alert-issues\.yaml$|alerts/|bin/secrets\.sh$|bin/lib\.sh$|local-cluster/release\.yaml$|resources/cluster-config\.yaml$|resources/flux\.yaml$|resources/[^/]*-ks\.yaml$|local-cluster/resourcesets/apps\.yaml$|local-cluster/core/charts/crc/release\.yaml$)')"
 echo "arc_runner_build=$(changed '^(images/arc-runner/|\.github/workflows/cd\.yaml$)')"

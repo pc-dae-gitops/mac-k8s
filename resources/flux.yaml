@@ -21,7 +21,7 @@ metadata:
 spec:
   interval: 5m0s
   retryInterval: 30s
-  timeout: 30s
+  timeout: 3m
   path: ./local-cluster
   prune: true
   wait: true

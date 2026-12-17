@@ -148,14 +148,27 @@ def amalert(fp, status="firing", runbook="https://runbooks.prometheus-operator.d
             "generatorURL": "http://vmalert.example.com/vmalert/alert?group_id=1&alert_id=2"}
 
 
-def flux(severity, reason, name="apps", cluster=None):
+def flux(severity, reason, name="apps", cluster=None, message="kustomize build failed", at="2026-12-16T12:00:00Z"):
     meta = {"revision": "main@sha1:abc"}
     if cluster:
         meta["cluster"] = cluster
     return {"action": f"Kustomization/{name}.flux-system", "client_payload": {
         "involvedObject": {"kind": "Kustomization", "namespace": "flux-system", "name": name},
-        "severity": severity, "reason": reason, "message": "kustomize build failed", "metadata": meta,
-        "reportingController": "kustomize-controller", "timestamp": "2026-12-16T12:00:00Z"}}
+        "severity": severity, "reason": reason, "message": message, "metadata": meta,
+        "reportingController": "kustomize-controller", "timestamp": at}}
+
+
+def health_failed(at, name="namespace-arc-system"):
+    """kustomize-controller v1.9.6's event for a health check that timed out, e.g. at a cluster's bootstrap."""
+    return flux("error", "HealthCheckFailed", name=name, cluster="voters", at=at,
+                message="health check failed after 30.13s: timeout waiting for: "
+                        "[GitRepository/flux-system/mac-k8s-config status: 'InProgress']")
+
+
+def health_passed(at, name="namespace-arc-system"):
+    """kustomize-controller v1.9.6's recovery event: sent when a health check passes after failing, with the Ready
+    condition's reason at that point, Progressing."""
+    return flux("info", "Progressing", name=name, cluster="voters", at=at, message="Health check passed in 2.02s")
 
 
 class AlertIssuesTest(unittest.TestCase):
@@ -169,9 +182,9 @@ class AlertIssuesTest(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
 
-    def handle(self, event, close=True):
+    def handle(self, event, close=True, grace=0, state=None):
         with redirect_stdout(io.StringIO()):
-            return ai.handle(event, self.gh, "alert", "claude", close)
+            return ai.handle(event, self.gh, "alert", "claude", close, 10, grace, state)
 
     def test_firing_opens_one_issue_then_comments(self):
         self.assertEqual(self.handle(grafana(galert("aaaa000000000001"))), [("opened", "aaaa000000000001", 100)])
@@ -293,6 +306,92 @@ class AlertIssuesTest(unittest.TestCase):
         self.assertEqual(self.handle(flux("info", "Progressing")), [])
         self.assertEqual(self.handle(flux("info", "ReconciliationSucceeded"))[0][0], "closed")
 
+    def test_flux_health_check_passed_closes_the_issue(self):
+        self.assertEqual(self.handle(health_failed("2026-12-17T12:39:00Z"))[0][0], "opened")
+        self.assertEqual(self.handle(health_passed("2026-12-17T12:40:00Z"))[0][0], "closed")
+        self.assertEqual(self.stub.issues[0]["state"], "closed")
+        self.assertIn("Resolved, closing.", self.stub.comments[100][-1])
+
+    def test_flux_progressing_without_health_check_passed_is_ignored(self):
+        self.handle(health_failed("2026-12-17T12:39:00Z"))
+        self.assertEqual(self.handle(flux("info", "Progressing", message="Server-side apply completed")), [])
+        self.assertEqual(self.stub.issues[0]["state"], "open")
+
+    def test_flux_helmrelease_succeeded_still_resolves(self):
+        event = flux("info", "UpgradeSucceeded")
+        event["client_payload"]["involvedObject"]["kind"] = "HelmRelease"
+        failed = flux("error", "UpgradeFailed")
+        failed["client_payload"]["involvedObject"]["kind"] = "HelmRelease"
+        self.assertEqual(self.handle(failed)[0][0], "opened")
+        self.assertEqual(self.handle(event)[0][0], "closed")
+
+    def test_flux_grace_period_opens_no_issue_inside_it(self):
+        state = {}
+        self.assertEqual(self.handle(health_failed("2026-12-17T12:39:00Z"), grace=5, state=state)[0][0], "pending")
+        self.assertEqual(self.handle(health_failed("2026-12-17T12:42:30Z"), grace=5, state=state)[0][0], "pending")
+        self.assertEqual(self.stub.issues, [])
+        self.assertEqual(list(state.values()), [{"first": "2026-12-17T12:39:00+00:00", "last": "2026-12-17T12:42:30+00:00"}])
+
+    def test_flux_grace_period_opens_an_issue_after_it(self):
+        state = {}
+        self.handle(health_failed("2026-12-17T12:39:00Z"), grace=5, state=state)
+        self.assertEqual(self.handle(health_failed("2026-12-17T12:44:00Z"), grace=5, state=state)[0][0], "opened")
+        self.assertEqual(len(self.stub.issues), 1)
+        self.assertEqual([l["name"] for l in self.stub.issues[0]["labels"]], ["alert", "claude"])
+        self.assertIn("**Failing since:** 2026-12-17T12:39:00+00:00", self.stub.issues[0]["body"])
+        self.assertEqual(state, {})
+        # Then it comments, as without a grace period
+        self.assertEqual(self.handle(health_failed("2026-12-17T12:45:00Z"), grace=5, state=state)[0][0], "commented")
+        self.assertEqual(state, {})
+
+    def test_flux_recovery_in_the_grace_period_starts_it_again(self):
+        state = {}
+        self.handle(health_failed("2026-12-17T12:39:00Z"), grace=5, state=state)
+        self.assertEqual(self.handle(health_passed("2026-12-17T12:40:00Z"), grace=5, state=state)[0][0], "ignored")
+        self.assertEqual(state, {})
+        self.assertEqual(self.handle(health_failed("2026-12-17T12:45:00Z"), grace=5, state=state)[0][0], "pending")
+        self.assertEqual(self.stub.issues, [])
+
+    def test_flux_stale_grace_period_record_starts_again(self):
+        # The object recovered without a recovery event reaching the workflow, e.g. after a build failure
+        state = {}
+        self.handle(health_failed("2026-12-17T12:39:00Z"), grace=5, state=state)
+        self.assertEqual(self.handle(health_failed("2026-12-17T14:00:00Z"), grace=5, state=state)[0][0], "pending")
+        self.assertEqual(state[ai.flux_fingerprint("Kustomization", "flux-system", "namespace-arc-system")]["first"],
+                         "2026-12-17T14:00:00+00:00")
+
+    def test_flux_grace_period_is_per_object(self):
+        state = {}
+        self.handle(health_failed("2026-12-17T12:39:00Z", name="a"), grace=5, state=state)
+        self.assertEqual(self.handle(health_failed("2026-12-17T12:45:00Z", name="b"), grace=5, state=state)[0][0],
+                         "pending")
+        self.assertEqual(len(state), 2)
+
+    def test_flux_capped_after_grace_period_keeps_the_record(self):
+        state = {}
+        for i in range(10):
+            self.handle(grafana(galert(f"cccc00000000000{i}")))
+        self.handle(health_failed("2026-12-17T12:39:00Z"), grace=5, state=state)
+        self.assertEqual(self.handle(health_failed("2026-12-17T12:45:00Z"), grace=5, state=state)[0][0], "capped")
+        self.assertEqual(len(state), 1)
+
+    def test_grafana_has_no_grace_period(self):
+        state = {}
+        self.assertEqual(self.handle(grafana(galert("dddd000000000001")), grace=5, state=state)[0][0], "opened")
+        self.assertEqual(state, {})
+
+    def test_flux_grace_period_off(self):
+        state = {}
+        self.assertEqual(self.handle(health_failed("2026-12-17T12:39:00Z"), grace=0, state=state)[0][0], "opened")
+        self.assertEqual(state, {})
+
+    def test_state_key(self):
+        key = ai.state_key(health_failed("2026-12-17T12:39:00Z"), 5)
+        self.assertEqual(key, "alert-issues-" + ai.flux_fingerprint("Kustomization", "flux-system", "namespace-arc-system"))
+        self.assertRegex(key, r"^alert-issues-flux-[0-9a-f]{16}$")
+        self.assertEqual(ai.state_key(health_failed("2026-12-17T12:39:00Z"), 0), "")
+        self.assertEqual(ai.state_key(grafana(galert("dddd000000000001")), 5), "")
+
     def test_flux_cluster_in_title(self):
         self.handle(flux("error", "BuildFailed", cluster="voters"))
         self.assertIn("flux-system/apps is failing on voters: BuildFailed", self.stub.issues[0]["title"])
@@ -347,6 +446,37 @@ class CliTest(unittest.TestCase):
 
     def test_usage(self):
         self.assertEqual(self.run_cli("target").returncode, 2)
+
+    def test_flux_grace_period_state_file(self):
+        """As the action runs it: the record is kept in STATE_FILE between runs, and state-changed=true is written to
+        GITHUB_OUTPUT when it changes, so the action saves it to the Actions cache."""
+        directory = tempfile.mkdtemp()
+        state_file = os.path.join(directory, "state", "state.json")
+        output = os.path.join(directory, "output")
+        self.env.update(STATE_FILE=state_file, GITHUB_OUTPUT=output)
+        self.env.pop("FLUX_GRACE_MINUTES", None)
+
+        def send(event):
+            with open(self.event, "w") as f:
+                json.dump(event, f)
+            open(output, "w").close()
+            out = self.run_cli("handle")
+            self.assertEqual(out.returncode, 0, out.stderr)
+            with open(output) as f:
+                return out.stdout.strip().splitlines()[-1].split()[0], f.read()
+
+        self.assertEqual(send(health_failed("2026-12-17T12:39:00Z")), ("pending", "state-changed=true\n"))
+        self.assertTrue(os.path.exists(state_file))
+        self.assertEqual(send(health_failed("2026-12-17T12:44:30Z")), ("opened", "state-changed=true\n"))
+        self.assertEqual(send(health_failed("2026-12-17T12:45:00Z")), ("commented", ""))
+        self.assertEqual(send(health_passed("2026-12-17T12:46:00Z")), ("closed", ""))
+        out = self.run_cli("state-key")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertRegex(out.stdout, r"^key=alert-issues-flux-[0-9a-f]{16}\n$")
+        self.env["FLUX_GRACE_MINUTES"] = "0"
+        self.assertEqual(self.run_cli("state-key").stdout, "key=\n")
+        self.env["FLUX_GRACE_MINUTES"] = "five"
+        self.assertEqual(self.run_cli("state-key").returncode, 1)
 
 
 class RenderedPayloadTest(unittest.TestCase):

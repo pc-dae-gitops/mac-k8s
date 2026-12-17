@@ -7,7 +7,7 @@ metadata:
     commit-status: config
 spec:
   interval: 5m0s
-  timeout: 30s
+  timeout: 3m
   path: ./local-cluster/core/charts/${clusterType}
   prune: true
   wait: true
@@ -31,7 +31,7 @@ spec:
   dependsOn:
     - name: core-${clusterType}
   interval: 5m0s
-  timeout: 30s
+  timeout: 3m
   path: ./local-cluster/core/charts/common
   prune: true
   wait: true
@@ -53,7 +53,7 @@ metadata:
 spec:
   interval: 5m0s
   retryInterval: 30s
-  timeout: 30s
+  timeout: 3m
   # secrets-external when EXTERNAL_VAULT is set, it adds the Vault Enterprise namespace to the SecretStore
   path: ./local-cluster/secrets${vaultStoreSuffix:=}
   prune: true
@@ -78,7 +78,7 @@ metadata:
 spec:
   interval: 5m0s
   retryInterval: 30s
-  timeout: 30s
+  timeout: 3m
   dependsOn:
     - name: secrets
   path: ./local-cluster/bases/flux
@@ -102,7 +102,7 @@ metadata:
 spec:
   interval: 5m0s
   retryInterval: 30s
-  timeout: 30s
+  timeout: 3m
   dependsOn:
     - name: secrets
   # The apps of a target cluster, e.g. EKS, are in its folder, target-cluster

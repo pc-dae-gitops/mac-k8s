@@ -25,7 +25,8 @@ Flux notification-controller ──githubdispatch, to its own cluster's reposito
   delay raising an alert, `repeat_interval` repeats it while it fires, a rule's keep firing for delays its resolution.
 - **Alertmanager**, with vmalert, which pc-dae/observability#11 adds to the `victoria-metrics` app, can send the
   alerts of rules evaluated outside Grafana, e.g. the kubernetes-mixin rules, the same way.
-- **Flux** reports failed reconciliations directly, with no metrics needed.
+- **Flux** reports failed reconciliations directly, with no metrics needed. It has no pending period, so the workflow
+  gives a Flux object a grace period before raising its issue, see below.
 - **The workflow** turns each alert into an issue on the repository the event was sent to: it opens one for a new
   alert, comments while the alert is still firing, and closes the issue when it resolves.
 - **The agent** does the diagnosis, and decides what to do: fix the configuration, or raise an issue on the repository
@@ -84,6 +85,7 @@ the search API, which lags.
 
 | Alert | Open issue | Action |
 | --- | --- | --- |
+| firing, a Flux object in its grace period | none | Records when it was first seen, nothing else |
 | firing | none | Opens an issue labelled `alert`, with the alert's labels, annotations, values and links, and a link to the last closed issue for the same alert, then adds the `claude` label. Adding it after, as `raise-issue` does, starts the agent on the issue being opened: the agent's workflow ignores its own App adding a label |
 | firing | yes | Comments "Still firing." |
 | resolved | yes | Comments and closes it, unless an open pull request refers to the issue, the `claude` label has been removed, so a human is looking at it, or `close-on-resolve` is false. Then it comments and leaves the issue open |
@@ -93,8 +95,31 @@ No new issue is opened while `max-open-issues`, 10 by default, alert issues are 
 the agent. The workflow logs a warning for each alert it skips, and raises it on its next notification once there is
 room.
 
-Flux error events fire, and its info events with a reason ending `Succeeded` or `Ready`, e.g.
-`ReconciliationSucceeded`, resolve. Other Flux info events are ignored.
+Flux error events fire. Its info events resolve when their reason ends `Succeeded` or `Ready`, e.g. a HelmRelease's
+`UpgradeSucceeded`, or their message starts `Health check passed`. Other Flux info events are ignored.
+
+**Kustomizations' recovery.** kustomize-controller v1.9 sends two events when a Kustomization recovers.
+`ReconciliationSucceeded` carries commit status metadata, and notification-controller only sends those to Git and
+generic providers, so a `githubdispatch` Provider never gets it. `Health check passed in ...` is sent only after a
+failed health check, with the reason `Progressing`, and is what closes a Kustomization's issue, so the `Alert` in
+[`flux/provider.yaml`](flux/provider.yaml) mustn't exclude it. A Kustomization that recovers from a failure other than
+its health check, e.g. a build failure, sends no recovery event the workflow gets, and its issue stays open for the
+agent or a human to close.
+
+**Grace period.** Flux `Alert`s have no "for" duration: notification-controller sends each event as it happens. So a
+Flux error event for an object without an open issue only raises one when the object is still failing
+`flux-grace-minutes`, 5 by default, after its first error event, with no recovery in between. The first error event's
+time is kept in the Actions cache, keyed by the object, and a recovery clears it. A record whose last error event is
+more than 15 minutes older than the next is started again, as the object recovered without a recovery event the
+workflow got. A failing object sends an error event on each retry, at least every 5 minutes, notification-controller's
+duplicate suppression, so the issue is raised on the first error event after the grace period. Set
+`flux-grace-minutes` to 0 to raise one on the first error event. Grafana's and Alertmanager's alerts have their own
+pending periods, so they get none.
+
+**Health check timeouts.** The Kustomizations that wait for their objects, in `local-cluster/release.yaml`,
+`local-cluster/resourcesets/apps.yaml`, `local-cluster/core/charts/crc/release.yaml` and `resources/`, give their health
+checks 3 minutes, not 30 seconds, so one whose GitRepositories or ExternalSecrets are still starting, at a cluster's
+bootstrap or when Vault or the External Secrets Operator restarts, doesn't send an error event at all.
 
 The issue asks the agent to investigate and fix the cause, or raise an issue on the repository the fix belongs in, and
 allows it to judge: to say the alert is transient, already being fixed or not worth a change, or to remove the `claude`
@@ -208,5 +233,8 @@ payloads in its `testdata`. It also builds
 `flux/` with kustomize and checks the result with `kubeconform`, after substituting the `cluster-config` variables,
 checks that the `Provider`'s address comes from `cluster-config`, that the `flux-alerts` Kustomization applies `flux/`
 without waiting, and that `bin/secrets.sh` writes the secret and the `flux-system` Vault policy reads it. It lints the configuration repositories' alerts workflow with `actionlint`, and checks it accepts Grafana's,
-Alertmanager's and Flux's events. CI
-runs it when any of these files change, or `bin/secrets.sh`, `bin/lib.sh` or `local-cluster/release.yaml`.
+Alertmanager's and Flux's events. It checks the `Alert` doesn't exclude `Health check passed`, that every Kustomization
+that waits gives its health checks at least 2 minutes, and that the action restores and saves the grace period record
+at the path the script writes it to. CI runs it when any of these files change, or `bin/secrets.sh`, `bin/lib.sh`,
+`local-cluster/release.yaml`, `local-cluster/resourcesets/apps.yaml`, `local-cluster/core/charts/crc/release.yaml`,
+`resources/flux.yaml` or `resources/*-ks.yaml`.

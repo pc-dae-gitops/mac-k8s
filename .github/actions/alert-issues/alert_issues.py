@@ -14,6 +14,19 @@ githubdispatch Provider, send the events. For each alert in an event:
 
 It opens no new issue while MAX_OPEN_ISSUES alert issues are open, so an alert storm can't flood the agent.
 
+Flux alerts have no pending period of their own: notification-controller sends each event as it happens, and a
+Kustomization whose health check times out while its sources are still starting sends an error event at once. So a Flux
+error event for an object without an open issue only raises one when the object has been failing for
+FLUX_GRACE_MINUTES: the first error event records when it was first seen in STATE_FILE, which the action keeps in the
+Actions cache, and a later error event after the grace period, with no recovery in between, raises the issue. A record
+whose last error event is more than STALE_MINUTES older than the new one is started again, the object recovered
+without a recovery event reaching the workflow.
+
+A Flux info event resolves when its reason ends Succeeded or Ready, e.g. a HelmRelease's UpgradeSucceeded, or its
+message starts "Health check passed", which kustomize-controller sends, with the reason Progressing, when a
+Kustomization's health check passes after failing. Its ReconciliationSucceeded events carry commit status metadata, so
+notification-controller doesn't send them to a githubdispatch Provider.
+
 Each issue's body holds the alert's fingerprint in an HTML comment, which finds it again. Only the standard library is
 used, so it runs on any runner with Python 3.
 
@@ -21,7 +34,9 @@ The issues are raised on the repository the events were sent to, the cluster's c
 there diagnoses the alert, and raises issues on other repositories, e.g. an application's, when the fix belongs there.
 
 Usage:
-  alert_issues.py handle   raises, updates and closes the issues on TARGET_REPO
+  alert_issues.py handle      raises, updates and closes the issues on TARGET_REPO
+  alert_issues.py state-key   prints key=<the Actions cache key of the event's grace period record>, for
+                              $GITHUB_OUTPUT, key= when the event is not from Flux or FLUX_GRACE_MINUTES is 0
 
 Environment:
   GITHUB_EVENT_PATH  the repository_dispatch event
@@ -32,8 +47,12 @@ Environment:
   AGENT_LABEL        default claude
   CLOSE_ON_RESOLVE   default true
   MAX_OPEN_ISSUES    default 10, 0 for no limit
+  FLUX_GRACE_MINUTES default 5, 0 to raise an issue on a Flux object's first error event
+  STATE_FILE         the grace period records, JSON, read when it exists and written when they change, when set
+  GITHUB_OUTPUT      handle appends state-changed=true to it when it wrote STATE_FILE
 """
 
+import datetime
 import hashlib
 import json
 import os
@@ -43,13 +62,17 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.1"
+VERSION = "2.2"
 
 MARKER = "<!-- alert-fingerprint: {} -->"
 MARKER_RE = re.compile(r"<!-- alert-fingerprint: ([A-Za-z0-9_.:-]{1,128}) -->")
 FINGERPRINT_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 # Flux reasons that mean an object it reported an error for has recovered
 FLUX_RECOVERED = re.compile(r"(Succeeded|Ready)$")
+# The message of the event kustomize-controller sends when a health check passes after failing, its reason is Progressing
+FLUX_HEALTH_PASSED = re.compile(r"^Health check passed")
+# A grace period record whose last error event is older than this is started again
+STALE_MINUTES = 15
 # The sources that send alerts in the webhook format, Alertmanager's, with an alerts list, and their names in issues
 WEBHOOK_SOURCES = {"grafana": "Grafana", "alertmanager": "Alertmanager"}
 MAX_TITLE = 200
@@ -57,12 +80,22 @@ MAX_BODY = 60000
 
 
 class Alert:
-    def __init__(self, source, fingerprint, status, title, details):
+    def __init__(self, source, fingerprint, status, title, details, at=None):
         self.source = source
         self.fingerprint = fingerprint
         self.status = status  # firing or resolved
         self.title = title
         self.details = details  # Markdown, for the issue and comments
+        self.at = at  # when the event happened, an aware datetime, for Flux's grace period
+
+
+def timestamp(value):
+    """An event's RFC 3339 timestamp as an aware datetime, now when it is missing or invalid."""
+    try:
+        at = datetime.datetime.fromisoformat(re.sub(r"Z$", "+00:00", str(value or "")))
+        return at if at.tzinfo else at.replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return datetime.datetime.now(datetime.timezone.utc)
 
 
 def text(value, limit=500):
@@ -155,13 +188,12 @@ def flux_alerts(payload, event_type):
     reason = payload.get("reason") or ""
     if severity == "error":
         status = "firing"
-    elif FLUX_RECOVERED.search(reason):
+    elif FLUX_RECOVERED.search(reason) or FLUX_HEALTH_PASSED.match(str(payload.get("message") or "")):
         status = "resolved"
     else:
         print(f"::notice::Ignoring a Flux {severity} event, {reason}, for {kind}/{namespace}/{name}")
         return []
-    key = f"{kind}/{namespace}/{name}"
-    fingerprint = "flux-" + hashlib.sha256(key.encode()).hexdigest()[:16]
+    fingerprint = flux_fingerprint(kind, namespace, name)
     metadata = payload.get("metadata") or {}
     cluster = metadata.get("cluster") or ""
     title = (f"Flux {kind} {namespace}/{name} is failing" + (f" on {cluster}" if cluster else "")
@@ -180,7 +212,20 @@ def flux_alerts(payload, event_type):
         "",
         table(metadata),
     ]
-    return [Alert("flux", fingerprint, status, title, "\n".join(details))]
+    return [Alert("flux", fingerprint, status, title, "\n".join(details), timestamp(payload.get("timestamp")))]
+
+
+def flux_fingerprint(kind, namespace, name):
+    return "flux-" + hashlib.sha256(f"{kind}/{namespace}/{name}".encode()).hexdigest()[:16]
+
+
+def state_key(event, grace_minutes):
+    """The Actions cache key of a Flux event's grace period record, empty for other events or no grace period."""
+    payload = event.get("client_payload") or {}
+    obj = payload.get("involvedObject") if isinstance(payload, dict) else None
+    if grace_minutes <= 0 or not isinstance(obj, dict) or not obj.get("kind") or not obj.get("name"):
+        return ""
+    return "alert-issues-" + flux_fingerprint(obj.get("kind"), obj.get("namespace") or "", obj.get("name"))
 
 
 def parse(event):
@@ -294,11 +339,38 @@ def comment_body(heading, alert):
     return body[:MAX_BODY]
 
 
-def handle(event, gh, alert_label, agent_label, close_on_resolve, max_open=10):
+def pending(alert, state, grace_minutes):
+    """Whether a Flux alert, firing with no open issue, is still in its grace period. Records it in state, until its
+    issue is opened."""
+    if alert.source != "flux" or grace_minutes <= 0 or state is None:
+        return False
+    record = state.get(alert.fingerprint)
+    try:
+        first, last = timestamp(record["first"]), timestamp(record["last"])
+    except (TypeError, KeyError):
+        first = last = None
+    if first is None or alert.at - last > datetime.timedelta(minutes=STALE_MINUTES) or alert.at < first:
+        first = alert.at
+    state[alert.fingerprint] = {"first": first.isoformat(), "last": alert.at.isoformat()}
+    if alert.at - first >= datetime.timedelta(minutes=grace_minutes):
+        alert.details += f"\n\n**Failing since:** {first.isoformat()}, the first error event in the grace period"
+        return False
+    print(f"::notice::Not raising {alert.fingerprint}, {alert.title}, yet: failing since {first.isoformat()}, "
+          f"it is raised when it is still failing after {grace_minutes} minutes")
+    return True
+
+
+def handle(event, gh, alert_label, agent_label, close_on_resolve, max_open=10, grace_minutes=0, state=None):
+    """Raises, updates and closes the event's alerts' issues. state holds the Flux grace period records, it is
+    changed in place."""
     alerts = parse(event)
     if not alerts:
         print("No alerts to act on")
         return []
+    if state is not None:
+        for alert in alerts:
+            if alert.status == "resolved" and state.pop(alert.fingerprint, None):
+                print(f"::notice::{alert.fingerprint}, {alert.title}, recovered in its grace period")
     gh.ensure_label(alert_label, "D93F0B", "Raised from an alert, by the alert workflow")
     gh.ensure_label(agent_label, "FBCA04", "The Claude agent acts on every comment")
     open_list = gh.issues("open", alert_label)
@@ -308,7 +380,9 @@ def handle(event, gh, alert_label, agent_label, close_on_resolve, max_open=10):
     actions = []
     for alert in alerts:
         issue = open_issues.get(alert.fingerprint)
-        if alert.status == "firing" and issue is None and max_open and open_count >= max_open:
+        if alert.status == "firing" and issue is None and pending(alert, state, grace_minutes):
+            actions.append(("pending", alert.fingerprint, None))
+        elif alert.status == "firing" and issue is None and max_open and open_count >= max_open:
             print(f"::warning::Not raising {alert.fingerprint}, {alert.title}: {open_count} alert issues are open, "
                   f"the limit is {max_open}")
             actions.append(("capped", alert.fingerprint, None))
@@ -331,9 +405,13 @@ def handle(event, gh, alert_label, agent_label, close_on_resolve, max_open=10):
             labelled, _ = gh.request("POST", f"/issues/{created['number']}/labels", {"labels": [agent_label]})
             created["labels"] = labelled or created.get("labels") or []
             open_issues[alert.fingerprint] = created
+            if state is not None:
+                state.pop(alert.fingerprint, None)
             open_count += 1
             actions.append(("opened", alert.fingerprint, created["number"]))
         elif alert.status == "firing":
+            if state is not None:
+                state.pop(alert.fingerprint, None)
             gh.request("POST", f"/issues/{issue['number']}/comments", {"body": comment_body("Still firing.", alert)})
             actions.append(("commented", alert.fingerprint, issue["number"]))
         elif issue is None:
@@ -364,12 +442,45 @@ def handle(event, gh, alert_label, agent_label, close_on_resolve, max_open=10):
     return actions
 
 
+def load_state(path):
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            state = json.load(f)
+        return state if isinstance(state, dict) else {}
+    except (OSError, ValueError) as e:
+        print(f"::warning::Ignoring the grace period records in {path}: {e}")
+        return {}
+
+
+def save_state(path, state):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(state, f, sort_keys=True)
+    output = os.environ.get("GITHUB_OUTPUT")
+    if output:
+        with open(output, "a", encoding="utf-8") as f:
+            f.write("state-changed=true\n")
+
+
 def main(argv):
-    if len(argv) != 2 or argv[1] != "handle":
+    if len(argv) != 2 or argv[1] not in ("handle", "state-key"):
         print(__doc__, file=sys.stderr)
         return 2
     with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
         event = json.load(f)
+    try:
+        grace = int(os.environ.get("FLUX_GRACE_MINUTES") or "5")
+    except ValueError:
+        print(f"::error::FLUX_GRACE_MINUTES, {os.environ.get('FLUX_GRACE_MINUTES')!r}, isn't a number", file=sys.stderr)
+        return 1
+    if argv[1] == "state-key":
+        print(f"key={state_key(event, grace)}")
+        return 0
+    state_file = os.environ.get("STATE_FILE") or ""
+    state = load_state(state_file)
+    before = json.dumps(state, sort_keys=True)
     try:
         repo = os.environ.get("TARGET_REPO") or os.environ.get("GITHUB_REPOSITORY") or ""
         if not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", repo):
@@ -382,10 +493,15 @@ def main(argv):
             os.environ.get("AGENT_LABEL") or "claude",
             (os.environ.get("CLOSE_ON_RESOLVE") or "true").lower() == "true",
             int(os.environ.get("MAX_OPEN_ISSUES") or "10"),
+            grace,
+            state,
         )
     except (ValueError, RuntimeError) as e:
         print(f"::error::{e}", file=sys.stderr)
         return 1
+    finally:
+        if state_file and json.dumps(state, sort_keys=True) != before:
+            save_state(state_file, state)
     return 0
 
 
