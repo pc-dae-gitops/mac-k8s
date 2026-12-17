@@ -100,6 +100,11 @@ module "eks" {
         }
       })
     }
+    # VolumeSnapshot CRDs and the snapshot-controller. The EBS CSI driver's csi-snapshotter sidecar needs them, without
+    # them it logs errors continuously, issue #85. A Deployment, so not before_compute
+    snapshot-controller = {
+      most_recent = true
+    }
   }
 
   eks_managed_node_groups = {
