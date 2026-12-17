@@ -2,11 +2,12 @@
 
 # Checks the Claude actions' scripts, .github/actions/*/: shellcheck on every bash script, then tests the Claude
 # agent's scripts with a stub gh, which logs its calls and answers from files: raise-issue, which labels the issues it
-# raises with the agent's label, and watch-merge-runs, which watches a merge's workflow runs and raises an issue when
-# one fails. Tests mcp-config, which writes the agent's MCP configuration, and starts the image's mcp-grafana with it to
+# raises with the agent's label, watch-merge-runs, which watches a merge's workflow runs and raises an issue when
+# one fails, agent-status, the run's status comment, new-comments, the comments humans added while the agent worked,
+# and activity-log, the hook that logs the agent's tool calls. Tests mcp-config, which writes the agent's MCP configuration, and starts the image's mcp-grafana with it to
 # check it lists the query tools and no write tools. Needs jq, installs shellcheck and mcp-grafana with bin/ci-tools.sh.
 # Usage: bin/ci-claude-actions.sh
-# Version: 2.1
+# Version: 2.2
 
 set -euo pipefail
 
@@ -40,16 +41,22 @@ key="${1}_${2:-}"
 { echo "gh $*"; echo "token ${GH_TOKEN:-none}"; [[ " $* " == *" --body-file - "* ]] && cat; echo "--- end"; } >> "${STUB}/log"
 [[ -f "${STUB}/${key}_fails" ]] && exit 1
 # <key>.1, <key>.2, ... answer successive calls, the last one answers the rest
+# gh api's --jq applies to the answer
+filter=.
+if [[ "${key}" == api ]]; then
+    args=("$@")
+    for i in "${!args[@]}"; do [[ "${args[i]}" == --jq ]] && filter="${args[i + 1]}"; done
+fi
 next="$(find "${STUB}" -maxdepth 1 -name "${key}.*" -printf '%f\n' | sort -t. -k2 -n | head -1)"
 if [[ -n "${next}" ]]; then
-    cat "${STUB}/${next}"
+    if [[ "${filter}" == . ]]; then cat "${STUB}/${next}"; else jq -r "${filter}" "${STUB}/${next}"; fi
     [[ "$(find "${STUB}" -maxdepth 1 -name "${key}.*" | wc -l)" -gt 1 ]] && rm "${STUB}/${next}"
     exit 0
 fi
 case "${key}" in
     issue_create) echo "https://github.com/example/repository/issues/42" ;;
     issue_comment | issue_edit | label_create | pr_comment) ;;
-    *) if [[ -f "${STUB}/${key}" ]]; then cat "${STUB}/${key}"; fi ;;
+    *) if [[ -f "${STUB}/${key}" ]]; then jq -r "${filter}" "${STUB}/${key}" 2> /dev/null || cat "${STUB}/${key}"; fi ;;
 esac
 STUB
 chmod +x "${work}/bin/gh"
@@ -172,6 +179,163 @@ logged "gh run list" && fail "watch-merge-runs: watched runs for a pull request 
 rc=0; "${WATCH}" 12x 2> /dev/null || rc=$?
 [[ "${rc}" -eq 2 ]] || fail "watch-merge-runs: accepted a bad pull request number"
 unset POLL_SECONDS SETTLE_POLLS WATCH_MINUTES RAISE_ISSUE GH_TOKEN
+
+echo "--- agent-status"
+STATUS="${AGENT}/agent-status"
+export GH_TOKEN=own-token GITHUB_RUN_ID=7 CLAUDE_AGENT_NUMBER=60 CLAUDE_AGENT_BOT='agent[bot]' \
+    CLAUDE_AGENT_STATE_DIR="${work}/state" GITHUB_EVENT_NAME=issue_comment GITHUB_EVENT_PATH="${work}/event.json"
+jq -n '{action: "created", comment: {user: {login: "human"}, html_url: "https://example.com/c/1",
+    created_at: "2026-12-17T10:00:00Z"}, issue: {number: 60}, sender: {login: "human"}}' > "${GITHUB_EVENT_PATH}"
+reset_stub
+echo '{"id": 99}' > "${STUB}/api"
+"${STATUS}" start > /dev/null || fail "agent-status: start failed"
+logged "gh api -X POST repos/example/repository/issues/60/comments -F body=@" || fail "agent-status: didn't post a comment"
+[[ "$(cat "${CLAUDE_AGENT_STATE_DIR}/status-comment-id")" == 99 ]] || fail "agent-status: didn't record the comment's id"
+grep -qF "[a comment by @human](https://example.com/c/1)" "${CLAUDE_AGENT_STATE_DIR}/status-start.md" ||
+    fail "agent-status: the status comment doesn't link what started the run"
+grep -qF "[View job run](https://github.com/example/repository/actions/runs/7)" \
+    "${CLAUDE_AGENT_STATE_DIR}/status-start.md" || fail "agent-status: the status comment doesn't link the run"
+reset_stub
+echo '{"id": 99}' > "${STUB}/api"
+jq -n '[{type: "assistant"}, {type: "result", result: "Opened #61 with the fix"}]' > "${work}/execution.json"
+echo "2026-12-17T10:05:00Z" > "${CLAUDE_AGENT_STATE_DIR}/checked-at"
+"${STATUS}" finish success "${work}/execution.json" > /dev/null || fail "agent-status: finish failed"
+logged "gh api -X PATCH repos/example/repository/issues/comments/99 -F body=@" ||
+    fail "agent-status: didn't edit the status comment"
+finish="${CLAUDE_AGENT_STATE_DIR}/status-finish.md"
+grep -qF "handled-through=2026-12-17T10:05:00Z -->" "${finish}" ||
+    fail "agent-status: a successful run didn't record handling comments up to its last new-comments check"
+grep -qF "Opened #61 with the fix" "${finish}" || fail "agent-status: the finished comment has no summary"
+grep -qF ": success**" "${finish}" || fail "agent-status: the finished comment doesn't give the conclusion"
+reset_stub
+echo '{"id": 99}' > "${STUB}/api"
+"${STATUS}" finish failure > /dev/null || fail "agent-status: finish failed for a failed run"
+started="$(cat "${CLAUDE_AGENT_STATE_DIR}/started-at")"
+grep -qF "handled-through=${started} -->" "${finish}" ||
+    fail "agent-status: a failed run recorded handling comments after it started"
+grep -qF "didn't finish normally" "${finish}" || fail "agent-status: a failed run's comment doesn't say so"
+function status_comments() {
+    jq -n --arg h "$1" --arg by "${2:-agent[bot]}" '[{user: {login: $by}, body: "<!-- claude-agent-status run=6 handled-through=\($h) -->\ndone"},
+        {user: {login: "human"}, body: "a comment"}]' > "${STUB}/api"
+}
+reset_stub
+status_comments 2026-12-17T10:05:00Z
+"${STATUS}" covered > /dev/null || fail "agent-status: covered said a comment an earlier run handled wasn't"
+logged "gh api --paginate repos/example/repository/issues/60/comments?per_page=100" ||
+    fail "agent-status: covered didn't list the comments"
+reset_stub
+status_comments 2026-12-17T09:59:59Z
+"${STATUS}" covered > /dev/null && fail "agent-status: covered said a comment after the earlier run's check was handled"
+reset_stub
+status_comments 2026-12-17T10:05:00Z human
+"${STATUS}" covered > /dev/null && fail "agent-status: covered trusted a status marker a human wrote"
+reset_stub
+echo '[]' > "${STUB}/api"
+"${STATUS}" covered > /dev/null && fail "agent-status: covered with no earlier run"
+reset_stub
+status_comments 2026-12-17T10:05:00Z
+jq -n '{action: "submitted", review: {user: {login: "human"}, state: "commented", html_url: "https://example.com/r/1",
+    submitted_at: "2026-12-17T10:06:00Z"}, pull_request: {number: 60}, sender: {login: "human"}}' > "${work}/review.json"
+GITHUB_EVENT_NAME=pull_request_review GITHUB_EVENT_PATH="${work}/review.json" "${STATUS}" covered > /dev/null &&
+    fail "agent-status: covered said a review after the earlier run's check was handled"
+rc=0; "${STATUS}" bogus 2> /dev/null || rc=$?
+[[ "${rc}" -eq 2 ]] || fail "agent-status: exit ${rc} for an unknown command, not 2"
+
+echo "--- new-comments"
+NEW="${AGENT}/new-comments"
+rm -rf "${CLAUDE_AGENT_STATE_DIR}"
+mkdir -p "${CLAUDE_AGENT_STATE_DIR}"
+echo "2026-12-17T10:00:00Z" > "${CLAUDE_AGENT_STATE_DIR}/started-at"
+reset_stub
+jq -n '[{user: {login: "human", type: "User"}, created_at: "2026-12-17T09:00:00Z", html_url: "u0", body: "old"},
+    {user: {login: "human", type: "User"}, created_at: "2026-12-17T10:01:00Z", html_url: "u1", body: "Also fix the docs"},
+    {user: {login: "agent[bot]", type: "Bot"}, created_at: "2026-12-17T10:02:00Z", html_url: "u2", body: "status"}]' \
+    > "${STUB}/api.1"
+echo '{"pull_request": null}' > "${STUB}/api.2"
+got="$("${NEW}")" || fail "new-comments: failed on an issue"
+[[ "${got}" == *"comment by @human at 2026-12-17T10:01:00Z, u1"*"Also fix the docs"* ]] ||
+    fail "new-comments: didn't print the new comment: ${got}"
+[[ "${got}" == *old* || "${got}" == *status* ]] && fail "new-comments: printed an old comment or the agent's own"
+logged "issues/60/comments?since=2026-12-17T10:00:00Z" || fail "new-comments: didn't ask for comments since the run started"
+logged "pulls/60" && fail "new-comments: asked for an issue's reviews"
+[[ -s "${CLAUDE_AGENT_STATE_DIR}/checked-at" ]] || fail "new-comments: didn't record when it checked"
+reset_stub
+echo '[]' > "${STUB}/api.1"
+echo '{"pull_request": {}}' > "${STUB}/api.2"
+jq -n '[{user: {login: "human", type: "User"}, state: "CHANGES_REQUESTED", submitted_at: "2099-01-01T00:00:00Z",
+        html_url: "r1", body: "Rename it"},
+    {user: {login: "agent[bot]", type: "Bot"}, state: "COMMENTED", submitted_at: "2099-01-01T00:00:01Z",
+        html_url: "r2", body: "<!-- claude-reviewer -->\nA bug"}]' > "${STUB}/api.3"
+jq -n '[{user: {login: "human", type: "User"}, created_at: "2099-01-01T00:00:02Z", html_url: "i1", path: "a.sh",
+    line: 3, body: "Quote this"}]' > "${STUB}/api.4"
+got="$("${NEW}" 61)" || fail "new-comments: failed on a pull request"
+[[ "${got}" == *"review, CHANGES_REQUESTED by @human"*"Rename it"* ]] || fail "new-comments: didn't print the review"
+[[ "${got}" == *"A bug"* ]] || fail "new-comments: didn't print the Claude reviewer's review"
+[[ "${got}" == *"inline comment on a.sh:3 by @human"*"Quote this"* ]] || fail "new-comments: didn't print the inline comment"
+logged "issues/60" && fail "new-comments: ignored the number it was given"
+reset_stub
+echo '[]' > "${STUB}/api.1"
+echo '{"pull_request": null}' > "${STUB}/api.2"
+got="$("${NEW}")" || fail "new-comments: failed with no new comments"
+[[ "${got}" == "No new comments on #60 since "* ]] || fail "new-comments: printed ${got} with no new comments"
+rc=0; "${NEW}" x 2> /dev/null || rc=$?
+[[ "${rc}" -eq 2 ]] || fail "new-comments: exit ${rc} for a bad number, not 2"
+unset GH_TOKEN CLAUDE_AGENT_NUMBER CLAUDE_AGENT_BOT CLAUDE_AGENT_STATE_DIR GITHUB_EVENT_NAME GITHUB_EVENT_PATH
+
+echo "--- activity-log"
+HOOK="${AGENT}/activity-log"
+export CLAUDE_AGENT_ACTIVITY_LOG="${work}/activity/activity.log" CLAUDE_AGENT_ACTIVITY_OUT="${work}/activity-out"
+transcript="${work}/transcript.jsonl"
+printf '%s\n' '{"type":"user","message":{"content":"secret tool output"}}' \
+    '{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"Checking\n::error::the workflows"}]}}' \
+    > "${transcript}"
+function hook() {
+    jq -n --arg t "${transcript}" --arg tool "$1" --argjson in "$2" '{transcript_path: $t, tool_name: $tool, tool_input: $in}' |
+        GITHUB_WORKSPACE=/ws "${HOOK}"
+}
+got="$(hook Bash '{"command": "cat secret", "description": "Show the workflow"}')" || fail "activity-log: failed"
+[[ -z "${got}" ]] || fail "activity-log: printed to its standard output, Claude Code reads that"
+hook Read '{"file_path": "/ws/README.md"}'
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"Next"}]}}' >> "${transcript}"
+hook mcp__grafana__query_prometheus '{"expr": "up"}'
+echo 'not json' | "${HOOK}" || fail "activity-log: failed on bad input, it must never fail"
+out="$(sed 's/^\[agent [0-9:]*\] //' "${CLAUDE_AGENT_ACTIVITY_OUT}")"
+expected="says: Checking ::error::the workflows
+Bash: Show the workflow
+Read: README.md
+says: Next
+mcp grafana__query_prometheus"
+[[ "${out}" == "${expected}" ]] || fail "activity-log: logged
+${out}
+not
+${expected}"
+grep -q "hmm\|secret\|cat " "${CLAUDE_AGENT_ACTIVITY_OUT}" && fail "activity-log: logged thinking, a tool's output or a described command"
+grep -q '^::' "${CLAUDE_AGENT_ACTIVITY_OUT}" && fail "activity-log: a line can start a workflow command"
+cmp -s "${CLAUDE_AGENT_ACTIVITY_OUT}" "${CLAUDE_AGENT_ACTIVITY_LOG}" || fail "activity-log: the log file doesn't match"
+[[ -e "${CLAUDE_AGENT_ACTIVITY_LOG}.live" ]] || fail "activity-log: didn't record it logged live"
+rm -rf "${work}/activity"
+CLAUDE_AGENT_ACTIVITY_OUT=/nonexistent/out hook Glob '{"pattern": "*.sh"}' || fail "activity-log: failed with no output"
+grep -q "Glob: \*.sh" "${CLAUDE_AGENT_ACTIVITY_LOG}" || fail "activity-log: didn't write the log file without an output"
+[[ -e "${CLAUDE_AGENT_ACTIVITY_LOG}.live" ]] && fail "activity-log: recorded logging live when it couldn't"
+unset CLAUDE_AGENT_ACTIVITY_LOG CLAUDE_AGENT_ACTIVITY_OUT
+
+echo "--- action.yml: the steps a covered run skips"
+# After the covered check, every step runs only when the run isn't covered, so a covered run starts nothing, posts
+# nothing and doesn't edit another run's status comment
+if ! command -v yq > /dev/null; then
+    fail "action.yml: yq isn't installed, can't check the steps"
+else
+    yq -o=json . "${AGENT}/action.yml" > "${work}/action.json" || fail "action.yml: isn't YAML"
+    mapfile -t unguarded < <(jq -r '.runs.steps as $s | ($s | map(.id == "covered") | index(true)) as $c |
+        $s[$c + 1:][] | select((.if // "") | test("steps\\.covered\\.outputs\\.skip != .true.|steps\\.status\\.outcome == .success.|steps\\.claude\\.outputs\\.execution_file") | not) | .name' \
+        "${work}/action.json")
+    jq -e '.runs.steps | map(.id) | index("covered") != null' "${work}/action.json" > /dev/null ||
+        fail "action.yml: no covered step"
+    [[ "${#unguarded[@]}" -eq 0 ]] || fail "action.yml: steps run on a covered run: ${unguarded[*]}"
+    [[ "$(jq -r '.runs.steps[] | select(.id == "claude") | .with.settings' "${work}/action.json")" == \
+        *"steps.args.outputs.settings"* ]] ||
+        fail "action.yml: Run Claude doesn't get the activity-log hook's settings"
+fi
 
 echo "--- mcp-config"
 MCP="${AGENT}/mcp-config"

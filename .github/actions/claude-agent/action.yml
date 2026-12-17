@@ -89,7 +89,50 @@ runs:
         echo "login=${APP_SLUG}[bot]" >> "${GITHUB_OUTPUT}"
         echo "id=$(gh api "users/${APP_SLUG}%5Bbot%5D" --jq .id)" >> "${GITHUB_OUTPUT}"
 
+    # The run's state, for agent-status, new-comments and activity-log: the status comment's id, when the run started
+    # and when the agent last checked for new comments
+    - name: Set up the run's state
+      shell: bash
+      env:
+        NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+        AGENT_BOT: ${{ steps.bot.outputs.login }}
+      run: |
+        state="${RUNNER_TEMP}/claude-agent/state"
+        mkdir -p "${state}"
+        {
+          echo "CLAUDE_AGENT_NUMBER=${NUMBER}"
+          echo "CLAUDE_AGENT_BOT=${AGENT_BOT}"
+          echo "CLAUDE_AGENT_STATE_DIR=${state}"
+          echo "CLAUDE_AGENT_ACTIVITY_LOG=${RUNNER_TEMP}/claude-agent/activity.log"
+        } >> "${GITHUB_ENV}"
+
+    # A run queued behind another on the same issue or pull request, the workflow's concurrency group, whose comment
+    # the earlier run already handled, the agent checks for new comments with new-comments before it finishes. It stops
+    # here, without a status comment or starting Claude
+    - name: Check whether an earlier run handled this
+      id: covered
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
+      run: |
+        if bash "${GITHUB_ACTION_PATH}/agent-status" covered; then
+          echo "::notice::An earlier run of the agent on #${CLAUDE_AGENT_NUMBER} handled what started this run, nothing to do"
+          echo "skip=true" >> "${GITHUB_OUTPUT}"
+        else
+          echo "skip=false" >> "${GITHUB_OUTPUT}"
+        fi
+
+    # So a human can follow the run from the issue or pull request, agent-status finish edits it when the run ends
+    - name: Post the agent's status comment
+      id: status
+      if: steps.covered.outputs.skip != 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
+      run: bash "${GITHUB_ACTION_PATH}/agent-status" start
+
     - name: Get the agent's tokens for raising issues on other repositories
+      if: steps.covered.outputs.skip != 'true'
       id: issue-tokens
       shell: bash
       env:
@@ -104,6 +147,7 @@ runs:
     # mcp-config. The URL comes from the configuration repository's apps.yaml, the Viewer token from the runner's
     # envFromSecrets, mcp-grafana inherits it and it isn't written to the configuration
     - name: Install the agent's policy and raise-issue
+      if: steps.covered.outputs.skip != 'true'
       id: policy
       shell: bash
       env:
@@ -118,6 +162,8 @@ runs:
         install -m 755 "${GITHUB_ACTION_PATH}/read-repo" "${HOME}/.local/bin/read-repo"
         install -m 755 "${GITHUB_ACTION_PATH}/repo-gh" "${HOME}/.local/bin/repo-gh"
         install -m 755 "${GITHUB_ACTION_PATH}/push-branch" "${HOME}/.local/bin/push-branch"
+        install -m 755 "${GITHUB_ACTION_PATH}/new-comments" "${HOME}/.local/bin/new-comments"
+        install -m 755 "${GITHUB_ACTION_PATH}/activity-log" "${HOME}/.local/bin/activity-log"
         mcp_config="$(bash "${GITHUB_ACTION_PATH}/mcp-config" "${RUNNER_TEMP}/claude-agent/mcp.json")"
         echo "mcp-config=${mcp_config}" >> "${GITHUB_OUTPUT}"
         if [[ -n "${mcp_config}" ]]; then
@@ -147,6 +193,7 @@ runs:
         } > "${HOME}/.claude/CLAUDE.md"
 
     - name: Check out the repository
+      if: steps.covered.outputs.skip != 'true'
       uses: actions/checkout@v4
       with:
         token: ${{ steps.app-token.outputs.token }}
@@ -155,12 +202,14 @@ runs:
     # The agent's scratch directory, in the workspace because Claude Code denies paths outside it, e.g. /tmp, and
     # ignored by git so it is never committed
     - name: Make the agent's scratch directory
+      if: steps.covered.outputs.skip != 'true'
       shell: bash
       run: |
         mkdir -p .claude-agent/tmp
         grep -qxF '/.claude-agent/' .git/info/exclude || echo '/.claude-agent/' >> .git/info/exclude
 
     - name: Set up the prompt and Claude Code arguments
+      if: steps.covered.outputs.skip != 'true'
       id: args
       shell: bash
       env:
@@ -220,14 +269,14 @@ runs:
                 "${ISSUE_IS_PR}" == "true" && "${ISSUE_AUTHOR}" == "${AGENT_BOT}" ]]; then
           # A comment on the agent's own pull request, it's for the agent, no trigger phrase needed
           prompt="A new comment has been added to your pull request #${ISSUE_NUMBER} in ${GITHUB_REPOSITORY}. Read the conversation with
-        gh pr view ${ISSUE_NUMBER} --comments, and its reviews with pr-review-comments ${ISSUE_NUMBER}, and act on the latest comment from a human.
+        gh pr view ${ISSUE_NUMBER} --comments, and its reviews with pr-review-comments ${ISSUE_NUMBER}, and act on the comments from humans since your last reply.
         Follow the policy in your user instructions. If it asks for a change, make it on the pull request's branch, commit and
         push to it, then reply with gh pr comment ${ISSUE_NUMBER} --body-file."
         elif [[ "${GITHUB_EVENT_NAME}" == "issue_comment" && "${COMMENT_BODY}" != *"${TRIGGER}"* &&
                 ",${ISSUE_LABELS}," == *",${LABEL},"* ]]; then
           # A comment on an issue with the label, no trigger phrase needed while the label is on it
           prompt="A new comment has been added to issue #${ISSUE_NUMBER} in ${GITHUB_REPOSITORY}, which has the ${LABEL} label. Read the
-        issue and its comments with gh issue view ${ISSUE_NUMBER} --comments, and act on the latest comment from a human.
+        issue and its comments with gh issue view ${ISSUE_NUMBER} --comments, and act on the comments from humans since your last reply.
         Follow the policy in your user instructions, and reply with a comment on the issue, or a pull request if it asks for a change."
         fi
         {
@@ -252,7 +301,13 @@ runs:
           echo "CLAUDE_AGENT_EOF"
         } >> "${GITHUB_OUTPUT}"
 
+        # activity-log logs each tool call, and what the agent said before it, to the run's log as it happens
+        jq -cn --arg hook "${HOME}/.local/bin/activity-log" \
+          '{hooks: {PreToolUse: [{matcher: "*", hooks: [{type: "command", command: $hook, timeout: 10}]}]}}' |
+          sed 's/^/settings=/' >> "${GITHUB_OUTPUT}"
+
     - name: Run Claude
+      if: steps.covered.outputs.skip != 'true'
       id: claude
       uses: anthropics/claude-code-action@v1
       env:
@@ -270,6 +325,31 @@ runs:
         allowed_bots: ${{ steps.bot.outputs.login }}
         prompt: ${{ steps.args.outputs.prompt }}
         claude_args: ${{ steps.args.outputs.claude-args }}
+        settings: ${{ steps.args.outputs.settings }}
+
+    # When activity-log couldn't write to the step's log as it ran, its lines are in the activity log file
+    - name: Show the agent's activity
+      if: always() && steps.covered.outputs.skip != 'true'
+      shell: bash
+      run: |
+        log="${CLAUDE_AGENT_ACTIVITY_LOG:-}"
+        if [[ -n "${log}" && -s "${log}" && ! -e "${log}.live" ]]; then
+          cat "${log}"
+        fi
+
+    - name: Update the agent's status comment
+      if: always() && steps.status.outcome == 'success'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        CONCLUSION: ${{ steps.claude.outputs.conclusion || steps.claude.outcome }}
+        EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+      run: |
+        case "${CONCLUSION}" in
+          success|failure|cancelled) ;;
+          *) CONCLUSION=failure ;;
+        esac
+        bash "${GITHUB_ACTION_PATH}/agent-status" finish "${CONCLUSION}" "${EXECUTION_FILE}"
 
     # The tool calls Claude Code denied, so a run that did less than asked can be diagnosed from its log. Only the
     # tool and the start of its command or path, never the conversation
