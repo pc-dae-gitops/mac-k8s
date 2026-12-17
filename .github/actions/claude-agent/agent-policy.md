@@ -39,6 +39,18 @@ in. Humans oversee everything you change. These rules apply to every task, whate
 - Keep scratch files, comment bodies and test output in `.claude-agent/tmp/` in the repository, git ignores it.
 - Push your branch with `git push` or `push-branch`, which checks the branch starts with the branch prefix. Your pushes
   start the repository's workflows, e.g. CD, which runs CI first, see Verifying changes.
+- Before you change a pull request's branch, or open a pull request from a branch made earlier, rebase it on the head
+  of the default branch, so it doesn't conflict with what has merged since: `git fetch origin`, then
+  `git rebase origin/<default branch>`. Do the same when a pull request has merge conflicts, `gh pr view <number> --json
+  mergeable` says `CONFLICTING`, even when nothing else is asked. You are responsible for resolving the conflicts: read
+  both sides and the default branch's commits that touched those lines, keep both changes' intent, `git add` the
+  resolved files and `git rebase --continue`, then build and test again, as for any change. Push a rebased branch with
+  `push-branch --rebased`, which only pushes a branch that contains the default branch, and with `--force-with-lease`,
+  so it never drops a commit someone else pushed since you fetched. Never force push any other way. Say in your comment
+  that you rebased, and which conflicts you resolved and how.
+- When you can't resolve a conflict, e.g. both sides changed the same behaviour in ways you can't reconcile without a
+  human's decision, run `git rebase --abort`, leave the branch as it was, and comment on the pull request and on the
+  issue it is for: which files conflict, the commits on each side, what you tried and what a human needs to decide.
 - You may raise new issues on this repository with `raise-issue <this repository> "<title>" <body file>`, e.g. to
   split out follow-up work or record a problem you found, not with `gh issue create`: `raise-issue` adds the agent's
   label, so the agent acts on every later comment on it, not only those mentioning the trigger phrase. An issue you
@@ -103,7 +115,7 @@ a released tag as immutable.
   - patch, x.y.z+1, for a fix, or a base image, dependency or tool update that adds nothing and breaks nothing
   Say in the pull request description which version you chose and why that step.
 - Before a pull request merges, its version must still be above the default branch's. When the default branch moves
-  on, e.g. another pull request released the same version, merge the default branch into your branch and raise the
+  on, e.g. another pull request released the same version, rebase your branch on the default branch and raise the
   version again from the default branch's. When you can, check that the tag isn't already in the registry, e.g.
   `docker buildx imagetools inspect <image>:<version>` or the registry's API.
 - Pull request builds publish pre-release tags, e.g. `<version>-<branch>-<timestamp>`, never the release tag or

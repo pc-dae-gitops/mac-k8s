@@ -2,22 +2,31 @@
 
 # Pushes the agent's current branch to origin. Claude Code requires approval for git push in a headless run whatever
 # the allow rules say, so the agent pushes with this instead.
-# usage: push-branch
-# Only a branch whose name starts with the branch prefix, never the default branch, and never a force push. The
-# default branch's ruleset rejects a push to it anyway.
+# usage: push-branch [--rebased]
+# Only a branch whose name starts with the branch prefix, never the default branch. --rebased pushes a branch the agent
+# rebased on the default branch, which replaces its commits on origin: only when HEAD contains origin's default branch,
+# and with --force-with-lease against the origin branch head it last fetched, so it never drops a commit someone else
+# pushed since. The default branch's ruleset rejects a push to it anyway.
 
 set -euo pipefail
 
-if [[ $# -ne 0 ]]; then
-  echo "usage: push-branch, it pushes the current branch" >&2
+function usage() {
+  echo "usage: push-branch [--rebased], it pushes the current branch, --rebased after rebasing it on the default branch" >&2
   exit 2
-fi
+}
+
+rebased=false
+case "$#:${1:-}" in
+  0:) ;;
+  1:--rebased) rebased=true ;;
+  *) usage ;;
+esac
 prefix="${CLAUDE_AGENT_BRANCH_PREFIX:?CLAUDE_AGENT_BRANCH_PREFIX is not set}"
 default="${CLAUDE_AGENT_DEFAULT_BRANCH:-main}"
 
 branch="$(git symbolic-ref --quiet --short HEAD || true)"
 if [[ -z "${branch}" ]]; then
-  echo "push-branch: not on a branch, create or switch to one whose name starts with ${prefix}" >&2
+  echo "push-branch: not on a branch, create or switch to one whose name starts with ${prefix}, or finish the rebase" >&2
   exit 1
 fi
 if [[ "${branch}" == "${default}" || "${branch}" != "${prefix}"* ]]; then
@@ -25,4 +34,15 @@ if [[ "${branch}" == "${default}" || "${branch}" != "${prefix}"* ]]; then
   exit 1
 fi
 
-git push --set-upstream origin "HEAD:refs/heads/${branch}"
+if [[ "${rebased}" == false ]]; then
+  git push --set-upstream origin "HEAD:refs/heads/${branch}"
+  exit 0
+fi
+
+if ! git merge-base --is-ancestor "refs/remotes/origin/${default}" HEAD 2> /dev/null; then
+  echo "push-branch: ${branch} doesn't contain origin/${default}, run git fetch origin and git rebase origin/${default} first" >&2
+  exit 1
+fi
+# The lease: origin's branch head as last fetched, or none when the branch isn't on origin yet
+expected="$(git rev-parse --quiet --verify "refs/remotes/origin/${branch}" || true)"
+git push --set-upstream --force-with-lease="refs/heads/${branch}:${expected}" origin "HEAD:refs/heads/${branch}"
