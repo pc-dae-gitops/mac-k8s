@@ -2,6 +2,9 @@
 # commit-status label: config, the global configuration repository, i.e. mac-k8s-config, or cluster, the cluster
 # repository, i.e. the flux-system GitRepository. An app's Kustomization of its own source repository's manifests has a
 # provider and alert of its own, see local-cluster/resourcesets/apps.yaml
+# Each Provider's credentials are in a Secret of its own name, from an ExternalSecret below: the commit status GitHub
+# App, with the owner of the repository it posts to, when bin/secrets.sh has written it, otherwise the token, see the
+# README's Flux commit statuses
 apiVersion: notification.toolkit.fluxcd.io/v1beta3
 kind: Provider
 metadata:
@@ -11,7 +14,7 @@ spec:
   type: github
   address: https://${GitHubServer}/${globalGitHubOrg}/${globalGitHubRepo}
   secretRef:
-    name: github-repo-write-token
+    name: github-status
 ---
 apiVersion: notification.toolkit.fluxcd.io/v1beta3
 kind: Alert
@@ -37,7 +40,7 @@ spec:
   type: github
   address: https://${GitHubServer}/${GitHubOrg}/${GitHubRepo}
   secretRef:
-    name: github-repo-write-token
+    name: github-status-cluster
 ---
 apiVersion: notification.toolkit.fluxcd.io/v1beta3
 kind: Alert
@@ -53,3 +56,65 @@ spec:
       namespace: ${nameSpace}
       matchLabels:
         commit-status: cluster
+---
+# The Providers' credentials, from github-repo-write-token in Vault, see bin/secrets.sh: the commit status GitHub App,
+# with the owner of the repository the Provider posts to, when it is set, otherwise the token. Not both, Flux uses the
+# token when there is one. A fine-grained token can only post to one owner's repositories, the App to every owner it is
+# installed on
+apiVersion: external-secrets.io/v1beta1
+kind: ExternalSecret
+metadata:
+  name: github-status
+  namespace: ${nameSpace}
+spec:
+  refreshInterval: 5m
+  secretStoreRef:
+    kind: SecretStore
+    name: vault
+  target:
+    name: github-status
+    creationPolicy: Owner
+    template:
+      engineVersion: v2
+      templateFrom:
+        - target: Data
+          literal: |
+            {{- if index . "githubAppID" }}
+            githubAppID: {{ index . "githubAppID" | quote }}
+            githubAppPrivateKey: {{ index . "githubAppPrivateKey" | quote }}
+            githubAppInstallationOwner: {{ "${globalGitHubOrg}" | quote }}
+            {{- else }}
+            token: {{ .token | quote }}
+            {{- end }}
+  dataFrom:
+    - extract:
+        key: ${vaultSecretsPrefix:=}github-repo-write-token
+---
+apiVersion: external-secrets.io/v1beta1
+kind: ExternalSecret
+metadata:
+  name: github-status-cluster
+  namespace: ${nameSpace}
+spec:
+  refreshInterval: 5m
+  secretStoreRef:
+    kind: SecretStore
+    name: vault
+  target:
+    name: github-status-cluster
+    creationPolicy: Owner
+    template:
+      engineVersion: v2
+      templateFrom:
+        - target: Data
+          literal: |
+            {{- if index . "githubAppID" }}
+            githubAppID: {{ index . "githubAppID" | quote }}
+            githubAppPrivateKey: {{ index . "githubAppPrivateKey" | quote }}
+            githubAppInstallationOwner: {{ "${GitHubOrg}" | quote }}
+            {{- else }}
+            token: {{ .token | quote }}
+            {{- end }}
+  dataFrom:
+    - extract:
+        key: ${vaultSecretsPrefix:=}github-repo-write-token

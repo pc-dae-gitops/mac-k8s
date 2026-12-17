@@ -14,10 +14,13 @@
 # local-cluster/resourcesets/apps.yaml and local-cluster/core/charts/crc/release.yaml). A change to the CI
 # scripts or workflow runs every check. terraform is the Terraform modules tofu-controller applies, terraform/, and the
 # eks Terraform object and its variables, local-cluster/targets/eks/infra and resources/eks-config.yaml.
+# commit_status is Flux's github commit status Providers and their credentials, bin/ci-commit-status.sh: their manifests,
+# local-cluster/bases/flux/alerts.yaml, local-cluster/templates/namespace and local-cluster/resourcesets/apps.yaml, the
+# script that writes their Vault key, bin/secrets.sh, its Vault policies, bin/lib.sh, and bin/test/eso-template.
 # arc_runner_build is for the CD workflow, .github/workflows/cd.yaml, which builds and pushes the arc-runner image when
 # images/arc-runner or cd.yaml changes, but not for a change to the CI scripts, which doesn't change the image.
 # Usage: bin/ci-changes.sh <base commit> [<head commit>]
-# Version: 1.13
+# Version: 1.14
 
 set -euo pipefail
 
@@ -49,3 +52,4 @@ echo "ci_scripts=${ci}"
 echo "alert_issues=$(check '^(\.github/actions/alert-issues/|\.github/workflows/alert-issues\.yaml$|alerts/|bin/secrets\.sh$|bin/lib\.sh$|local-cluster/release\.yaml$|resources/cluster-config\.yaml$|resources/flux\.yaml$|resources/[^/]*-ks\.yaml$|local-cluster/resourcesets/apps\.yaml$|local-cluster/core/charts/crc/release\.yaml$)')"
 echo "terraform=$(check '^(terraform/|local-cluster/targets/eks/infra/|resources/eks-config\.yaml$)')"
 echo "arc_runner_build=$(changed '^(images/arc-runner/|\.github/workflows/cd\.yaml$)')"
+echo "commit_status=$(check '^(local-cluster/bases/flux/alerts\.yaml$|local-cluster/templates/namespace/|local-cluster/resourcesets/apps\.yaml$|bin/secrets\.sh$|bin/lib\.sh$|bin/test/eso-template/)')"

@@ -48,7 +48,8 @@ spec:
     <<- $infra := get $a "infra" | default dict >>
     <<- $sourceSecret := get $source "sourceSecret" >>
     <<- $sourcePath := get $source "sourcePath" | default (ternary "" (printf "apps/%s" $app) (gt (len $releases) 0)) >>
-    <<- $sourceRepo := printf "https://%s/%s/%s" (get $source "sourceGitServer" | default "${GitHubServer}") (get $source "sourceGitHubOrg" | default "${globalGitHubOrg}") (get $source "sourceGitHubRepo" | default "${globalGitHubRepo}") >>
+    <<- $sourceOwner := get $source "sourceGitHubOrg" | default "${globalGitHubOrg}" >>
+    <<- $sourceRepo := printf "https://%s/%s/%s" (get $source "sourceGitServer" | default "${GitHubServer}") $sourceOwner (get $source "sourceGitHubRepo" | default "${globalGitHubRepo}") >>
     <<- $configDep := ternary (printf "app-config-%s" $app) (printf "app-source-%s" $app) (eq (toString (get $a "clusterConfig")) "true") >>
     ---
     apiVersion: v1
@@ -256,7 +257,38 @@ spec:
       type: github
       address: << $sourceRepo >>
       secretRef:
-        name: github-repo-write-token
+        name: << $app >>-source-status
+    ---
+    # The Provider's credentials: the commit status GitHub App, with the source repository's owner, when it is set,
+    # otherwise the token, see local-cluster/bases/flux/alerts.yaml
+    apiVersion: external-secrets.io/v1beta1
+    kind: ExternalSecret
+    metadata:
+      name: << $app >>-source-status
+      namespace: << $ns >>
+    spec:
+      refreshInterval: 5m
+      secretStoreRef:
+        kind: SecretStore
+        name: vault
+      target:
+        name: << $app >>-source-status
+        creationPolicy: Owner
+        template:
+          engineVersion: v2
+          templateFrom:
+            - target: Data
+              literal: |
+                {{- if index . "githubAppID" }}
+                githubAppID: {{ index . "githubAppID" | quote }}
+                githubAppPrivateKey: {{ index . "githubAppPrivateKey" | quote }}
+                githubAppInstallationOwner: {{ << $sourceOwner | quote >> | quote }}
+                {{- else }}
+                token: {{ .token | quote }}
+                {{- end }}
+      dataFrom:
+        - extract:
+            key: ${vaultSecretsPrefix:=}github-repo-write-token
     ---
     apiVersion: notification.toolkit.fluxcd.io/v1beta3
     kind: Alert
@@ -442,7 +474,38 @@ spec:
       type: github
       address: << $sourceRepo >>
       secretRef:
-        name: github-repo-write-token
+        name: << $app >>-source-status
+    ---
+    # The Provider's credentials: the commit status GitHub App, with the source repository's owner, when it is set,
+    # otherwise the token, see local-cluster/bases/flux/alerts.yaml
+    apiVersion: external-secrets.io/v1beta1
+    kind: ExternalSecret
+    metadata:
+      name: << $app >>-source-status
+      namespace: flux-system
+    spec:
+      refreshInterval: 5m
+      secretStoreRef:
+        kind: SecretStore
+        name: vault
+      target:
+        name: << $app >>-source-status
+        creationPolicy: Owner
+        template:
+          engineVersion: v2
+          templateFrom:
+            - target: Data
+              literal: |
+                {{- if index . "githubAppID" }}
+                githubAppID: {{ index . "githubAppID" | quote }}
+                githubAppPrivateKey: {{ index . "githubAppPrivateKey" | quote }}
+                githubAppInstallationOwner: {{ << $sourceOwner | quote >> | quote }}
+                {{- else }}
+                token: {{ .token | quote }}
+                {{- end }}
+      dataFrom:
+        - extract:
+            key: ${vaultSecretsPrefix:=}github-repo-write-token
     ---
     apiVersion: notification.toolkit.fluxcd.io/v1beta3
     kind: Alert

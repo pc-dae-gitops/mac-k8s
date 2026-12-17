@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+
+# Checks Flux's github commit status Providers' credentials, see local-cluster/bases/flux/alerts.yaml:
+# - builds the Providers and their ExternalSecrets, in local-cluster/bases/flux/alerts.yaml, the namespace template,
+#   local-cluster/templates/namespace, and the apps ResourceSet, local-cluster/resourcesets/apps.yaml, with sample apps,
+#   one whose source repository has an owner of its own, substitutes the cluster-config variables and validates them
+#   with kubeconform against the CRD schemas
+# - checks every github Provider's secret comes from an ExternalSecret of its own, from github-repo-write-token in Vault,
+#   not the token's Secret, github-repo-write-token
+# - renders each ExternalSecret's template as External Secrets Operator does, with bin/test/eso-template, and checks it
+#   gives the token when Vault only has the token, as before bin/secrets.sh wrote the App, and the App, with the owner
+#   of the repository the Provider posts to, and not the token, which Flux would use instead, when Vault has the App
+# - checks bin/secrets.sh writes the App to github-repo-write-token, and Flux's and the namespaces' Vault policies,
+#   bin/lib.sh, read it
+# Needs Go, kubectl, yq and jq, installs kubeconform, flux-operator and shellcheck with bin/ci-tools.sh.
+# Usage: bin/ci-commit-status.sh
+# Version: 1.0
+
+set -euo pipefail
+
+ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." &>/dev/null && pwd)"
+CRD_SCHEMAS='https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
+
+"${ROOT_DIR}/bin/ci-tools.sh" kubeconform flux-operator shellcheck
+PATH="${HOME}/.local/bin:${PATH}"
+
+work="$(mktemp -d)"
+trap 'rm -rf "${work}"' EXIT
+
+failures=0
+function fail() {
+    echo "FAIL: $*" >&2
+    failures=$((failures + 1))
+}
+
+echo "--- shellcheck"
+shellcheck "${ROOT_DIR}/bin/ci-commit-status.sh" || fail "shellcheck bin/ci-commit-status.sh"
+
+echo "--- Build the commit status Providers and their ExternalSecrets"
+cat >"${work}/inputs.yaml" <<'EOF'
+- apps:
+    - name: other-owner
+      namespace: other-owner
+      source:
+        sourceGitHubOrg: source-org
+        sourceGitHubRepo: source-repo
+      infra:
+        path: infra
+    - name: same-owner
+      namespace: same-owner
+EOF
+{
+    cat "${ROOT_DIR}/local-cluster/bases/flux/alerts.yaml"
+    echo "---"
+    kubectl kustomize "${ROOT_DIR}/local-cluster/templates/namespace" || fail "kustomize build local-cluster/templates/namespace"
+    echo "---"
+    flux-operator build rset -f "${ROOT_DIR}/local-cluster/resourcesets/apps.yaml" --inputs-from "${work}/inputs.yaml" ||
+        fail "flux-operator build local-cluster/resourcesets/apps.yaml"
+} >"${work}/build.yaml"
+# The Kustomizations' postBuild substitutes these from cluster-config, resources/cluster-config.yaml, and the namespace
+# Kustomization's nameSpace. The ${...} are Flux's variables, not the shell's
+# shellcheck disable=SC2016
+sed -e 's/\${GitHubServer}/github.com/g' -e 's/\${GitHubOrg}/cluster-org/g' -e 's/\${GitHubRepo}/cluster-repo/g' \
+    -e 's/\${globalGitHubOrg}/global-org/g' -e 's/\${globalGitHubRepo}/global-repo/g' \
+    -e 's/\${nameSpace}/example-ns/g' -e 's/\${vaultSecretsPrefix:=}/example-cluster\//g' \
+    "${work}/build.yaml" | yq 'select(.kind == "Provider" or .kind == "Alert" or .kind == "ExternalSecret")' \
+    >"${work}/objects.yaml"
+kubeconform -strict -summary -schema-location default -schema-location "${CRD_SCHEMAS}" "${work}/objects.yaml" ||
+    fail "kubeconform the Providers, Alerts and ExternalSecrets"
+yq -o=json -I=0 'select(.kind == "Provider" and .spec.type == "github")' "${work}/objects.yaml" >"${work}/providers.json"
+yq -o=json -I=0 'select(.kind == "ExternalSecret")' "${work}/objects.yaml" | jq -s . >"${work}/externalsecrets.json"
+
+# Each source's Providers, by the owner of the repository they post to: the global configuration repository's, the
+# cluster repository's and an app source repository's, both the default one and one with an owner of its own
+expected="flux-system/github-status global-org
+flux-system/github-status-cluster cluster-org
+example-ns/github-status global-org
+example-ns/github-status-cluster cluster-org
+other-owner/other-owner-source-status source-org
+flux-system/other-owner-source-status source-org
+same-owner/same-owner-source-status global-org"
+actual="$(jq -r '"\(.metadata.namespace)/\(.metadata.name) \(.spec.address | split("/")[3])"' "${work}/providers.json")"
+[[ "$(sort <<<"${expected}")" == "$(sort <<<"${actual}")" ]] ||
+    fail "the github Providers aren't the expected ones, expected:
+${expected}
+got:
+${actual}"
+
+echo "--- Render each Provider's ExternalSecret's template"
+key="-----BEGIN RSA PRIVATE KEY-----
+line one \"quoted\" \\ backslash
+-----END RSA PRIVATE KEY-----"
+jq -n '{token: "example-token"}' >"${work}/token.json"
+jq -n --arg key "${key}" '{token: "example-token", githubAppID: "12345", githubAppPrivateKey: $key}' >"${work}/app.json"
+jq -n '{token: "example-token", githubAppID: "", githubAppPrivateKey: ""}' >"${work}/empty-app.json"
+(cd "${ROOT_DIR}/bin/test/eso-template" && go build -o "${work}/eso-template" .) || fail "build bin/test/eso-template"
+
+checked=0
+while IFS= read -r provider; do
+    namespace="$(jq -r .metadata.namespace <<<"${provider}")"
+    name="$(jq -r .metadata.name <<<"${provider}")"
+    owner="$(jq -r '.spec.address | split("/")[3]' <<<"${provider}")"
+    secret="$(jq -r .spec.secretRef.name <<<"${provider}")"
+    id="${namespace}/${name}"
+    if [[ "${secret}" == "github-repo-write-token" ]]; then
+        fail "${id} uses the token's Secret, github-repo-write-token, which can't post to every owner's repositories"
+        continue
+    fi
+    es="$(jq -c --arg ns "${namespace}" --arg name "${secret}" \
+        '[.[] | select(.metadata.namespace == $ns and .spec.target.name == $name)] | first // empty' \
+        "${work}/externalsecrets.json")"
+    if [[ -z "${es}" ]]; then
+        fail "${id}'s secret, ${secret}, isn't made by an ExternalSecret in ${namespace}"
+        continue
+    fi
+    [[ "$(jq -r '.spec.dataFrom[0].extract.key' <<<"${es}")" == "example-cluster/github-repo-write-token" ]] ||
+        fail "${id}'s ExternalSecret doesn't read github-repo-write-token from Vault"
+    jq -r '.spec.target.template.templateFrom[] | select(.target == "Data") | .literal' <<<"${es}" >"${work}/literal"
+    [[ -s "${work}/literal" ]] || { fail "${id}'s ExternalSecret has no templateFrom literal"; continue; }
+
+    if out="$("${work}/eso-template" "${work}/literal" "${work}/token.json")"; then
+        [[ "${out}" == '{"token":"example-token"}' ]] || fail "${id}, Vault with only the token: got ${out}"
+    else
+        fail "${id}, Vault with only the token: the template failed"
+    fi
+    if out="$("${work}/eso-template" "${work}/literal" "${work}/empty-app.json")"; then
+        [[ "${out}" == '{"token":"example-token"}' ]] || fail "${id}, Vault with an empty App ID: got ${out}"
+    else
+        fail "${id}, Vault with an empty App ID: the template failed"
+    fi
+    if out="$("${work}/eso-template" "${work}/literal" "${work}/app.json")"; then
+        want="$(jq -c -n --arg key "${key}" --arg owner "${owner}" \
+            '{githubAppID: "12345", githubAppInstallationOwner: $owner, githubAppPrivateKey: $key}')"
+        [[ "${out}" == "${want}" ]] || fail "${id}, Vault with the App: expected ${want}, got ${out}"
+    else
+        fail "${id}, Vault with the App: the template failed"
+    fi
+    checked=$((checked + 1))
+done <"${work}/providers.json"
+echo "Checked ${checked} Providers' ExternalSecrets"
+[[ "${checked}" -gt 0 ]] || fail "found no github Providers"
+
+echo "--- bin/secrets.sh and the Vault policies"
+for field in githubAppID githubAppPrivateKey; do
+    grep -q "${field}: \\\$" "${ROOT_DIR}/bin/secrets.sh" ||
+        fail "bin/secrets.sh doesn't write ${field} to github-repo-write-token"
+done
+# shellcheck disable=SC2016
+grep -q '"${VAULT_SECRETS_PREFIX}github-repo-write-token" -' "${ROOT_DIR}/bin/secrets.sh" ||
+    fail "bin/secrets.sh doesn't write github-repo-write-token from stdin"
+for policy in namespace-common flux-system; do
+    # shellcheck disable=SC2016
+    grep -q 'path "${secrets}github-repo-write-token"' <<<"$(sed -n "/VAULT_POLICY_PREFIX}${policy}\"/,/^EOF/p" "${ROOT_DIR}/bin/lib.sh")" ||
+        fail "bin/lib.sh's ${policy} Vault policy can't read github-repo-write-token"
+done
+
+if [[ "${failures}" -gt 0 ]]; then
+    echo "${failures} check(s) failed" >&2
+    exit 1
+fi
+echo "All commit status checks passed"
