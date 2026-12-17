@@ -2,16 +2,20 @@
 
 # Checks the Claude actions' scripts, .github/actions/*/: shellcheck on every bash script, then tests the Claude
 # agent's scripts with a stub gh, which logs its calls and answers from files: raise-issue, which labels the issues it
-# raises with the agent's label, watch-merge-runs, which watches a merge's workflow runs and raises an issue when
+# raises with the agent's label and records the issue they were raised from, report-origin, which reports an issue's
+# outcome there, wait-pr-checks, which waits for the approved commit's workflow runs before the merge job merges, and
+# reruns transient failures, watch-merge-runs, which watches a merge's workflow runs and raises an issue when
 # one fails, agent-status, the run's status comment, new-comments, the comments humans added while the agent worked,
 # activity-log, the hook that logs the agent's tool calls, and pr-trust, which turns off claude-code-action's
 # untrusted pull request restriction on the agent's own pull requests, and push-branch, which pushes only the agent's
 # own branches, and a branch it rebased on the default branch only with a lease, against a local origin. Tests mcp-config, which writes the agent's MCP configuration, and starts the image's mcp-grafana with it to
 # check it lists the query tools and no write tools. Runs action.yml's prompt step for new issues, the agent App's with
-# the label or without, and checks which get the new-issue prompt. Tests target-access, the "This run" lines for the
+# the label or without, and checks which get the new-issue prompt, that the agents' issues are implemented without
+# asking, and that the agents' reports get the report prompt. Runs claude-agent.yaml's authorise step, which lets the
+# agents' App's reports start the agent but not its other comments. Tests target-access, the "This run" lines for the
 # read-only target cluster and AWS account, with stub kubectl and aws. Needs jq, installs shellcheck and mcp-grafana with bin/ci-tools.sh.
 # Usage: bin/ci-claude-actions.sh
-# Version: 2.6
+# Version: 2.7
 
 set -euo pipefail
 
@@ -45,12 +49,10 @@ key="${1}_${2:-}"
 { echo "gh $*"; echo "token ${GH_TOKEN:-none}"; [[ " $* " == *" --body-file - "* ]] && cat; echo "--- end"; } >> "${STUB}/log"
 [[ -f "${STUB}/${key}_fails" ]] && exit 1
 # <key>.1, <key>.2, ... answer successive calls, the last one answers the rest
-# gh api's --jq applies to the answer
+# --jq applies to the answer
 filter=.
-if [[ "${key}" == api ]]; then
-    args=("$@")
-    for i in "${!args[@]}"; do [[ "${args[i]}" == --jq ]] && filter="${args[i + 1]}"; done
-fi
+args=("$@")
+for i in "${!args[@]}"; do [[ "${args[i]}" == --jq ]] && filter="${args[i + 1]}"; done
 next="$(find "${STUB}" -maxdepth 1 -name "${key}.*" -printf '%f\n' | sort -t. -k2 -n | head -1)"
 if [[ -n "${next}" ]]; then
     if [[ "${filter}" == . ]]; then cat "${STUB}/${next}"; else jq -r "${filter}" "${STUB}/${next}"; fi
@@ -111,6 +113,56 @@ rc=0; echo "Body" | "${RAISE}" unknown/repository "Fix it" - 2> /dev/null || rc=
 logged "gh issue create" && fail "raise-issue: raised an issue on a repository it has no token for"
 rc=0; echo "Body" | "${RAISE}" not-a-repo "Fix it" - 2> /dev/null || rc=$?
 [[ "${rc}" -eq 2 ]] || fail "raise-issue: accepted a target that isn't owner/repo"
+reset_stub
+echo "Body" | env -u CLAUDE_AGENT_NUMBER "${RAISE}" other/repository "Fix it" - > /dev/null
+logged "claude-origin" && fail "raise-issue: recorded an originating issue without CLAUDE_AGENT_NUMBER"
+reset_stub
+echo "Body" | CLAUDE_AGENT_NUMBER=5 "${RAISE}" other/repository "Fix it" - > /dev/null
+logged "<!-- claude-origin: example/repository#5 -->" || fail "raise-issue: didn't record the issue it was raised from"
+logged "Raised for example/repository#5" || fail "raise-issue: didn't say which issue it was raised for"
+
+echo "--- report-origin"
+REPORT="${AGENT}/report-origin"
+# issue <body>: the issue report-origin reads
+function issue() {
+    jq -n --arg b "$1" '{body: $b}' > "${STUB}/issue_view"
+}
+reset_stub
+issue $'Fix it\n\n---\nRaised by the Claude agent in other/repository\n<!-- claude-origin: other/repository#3 -->'
+echo "Merged, set FOO" | "${REPORT}" 8 - > /dev/null || fail "report-origin: failed for an issue raised from another"
+logged "gh issue view 8 --repo example/repository --json body" || fail "report-origin: didn't read the issue"
+logged "gh issue comment 3 --repo other/repository --body-file -" ||
+    fail "report-origin: didn't comment on the originating issue"
+logged "<!-- claude-agent-report: example/repository#8 -->" || fail "report-origin: no report marker"
+[[ "$(sed -n '/^gh issue comment/,/^--- end/p' "${STUB}/log" | sed -n 3p)" == "<!-- claude-agent-report: example/repository#8 -->" ]] ||
+    fail "report-origin: the report doesn't start with its marker, the originating agent wouldn't start"
+logged "Merged, set FOO" || fail "report-origin: the report doesn't have the body"
+logged "token other-token" || fail "report-origin: didn't use the originating repository's token"
+reset_stub
+issue $'Raised from other/repository#4 by that repository\'s agent.'
+echo "Done" | "${REPORT}" 8 - > /dev/null || fail "report-origin: failed for an older issue that says Raised from"
+logged "gh issue comment 4 --repo other/repository" || fail "report-origin: didn't read an older issue's Raised from"
+reset_stub
+issue $'Follow up\n<!-- claude-origin: example/repository#2 -->'
+echo "Done" | "${REPORT}" 8 - > /dev/null || fail "report-origin: failed for an issue raised from this repository"
+logged "gh issue comment 2 --repo example/repository" || fail "report-origin: didn't report on this repository"
+logged "token own-token" || fail "report-origin: didn't use the agent's own token on this repository"
+reset_stub
+issue "A human's issue"
+rc=0; echo "Done" | "${REPORT}" 8 - 2> /dev/null || rc=$?
+[[ "${rc}" -eq 3 ]] || fail "report-origin: exit ${rc} for an issue not raised from another, not 3"
+logged "gh issue comment" && fail "report-origin: reported for an issue not raised from another"
+reset_stub
+issue $'<!-- claude-origin: unknown/repository#1 -->'
+rc=0; echo "Done" | "${REPORT}" 8 - 2> /dev/null || rc=$?
+[[ "${rc}" -eq 1 ]] || fail "report-origin: exit ${rc} for a repository it has no token for, not 1"
+reset_stub
+issue $'<!-- claude-origin: other/repository#3 -->'
+touch "${STUB}/issue_comment_fails"
+rc=0; echo "Done" | "${REPORT}" 8 - 2> /dev/null || rc=$?
+[[ "${rc}" -eq 1 ]] || fail "report-origin: exit ${rc} when it couldn't comment, not 1"
+rc=0; "${REPORT}" x - 2> /dev/null || rc=$?
+[[ "${rc}" -eq 2 ]] || fail "report-origin: accepted a bad issue number"
 unset CLAUDE_AGENT_ISSUE_TOKEN_DIR CLAUDE_AGENT_ISSUE_TARGETS GH_TOKEN
 
 echo "--- watch-merge-runs"
@@ -184,6 +236,104 @@ rc=0; "${WATCH}" 12x 2> /dev/null || rc=$?
 [[ "${rc}" -eq 2 ]] || fail "watch-merge-runs: accepted a bad pull request number"
 unset POLL_SECONDS SETTLE_POLLS WATCH_MINUTES RAISE_ISSUE GH_TOKEN
 
+echo "--- wait-pr-checks"
+WAITC="${AGENT}/wait-pr-checks"
+export POLL_SECONDS=0 SETTLE_POLLS=2 WAIT_MINUTES=5 GH_TOKEN=own-token GITHUB_WORKFLOW="Claude agent" APPROVER=human
+# pr_open [head]: the pull request, open at abc1234 or head, closing issue 83
+function pr_open() {
+    jq -n --arg h "${1:-abc1234}" '{state: "OPEN", headRefOid: $h, closingIssuesReferences: [{number: 83}]}' > "${STUB}/pr_view"
+}
+# pr_runs <status>:<conclusion>:<workflow>:<event>:<attempt>:<id>...
+function pr_runs() {
+    local spec status conclusion workflow event attempt id
+    for spec in "$@"; do
+        IFS=: read -r status conclusion workflow event attempt id <<< "${spec}"
+        jq -n --argjson id "${id:-1}" --arg status "${status}" --arg conclusion "${conclusion}" \
+            --arg workflow "${workflow:-CD}" --arg event "${event:-pull_request}" --argjson attempt "${attempt:-1}" \
+            '{databaseId: $id, name: $workflow, workflowName: $workflow, event: $event, status: $status,
+              conclusion: $conclusion, url: "https://example.com/runs/\($id)", attempt: $attempt}'
+    done | jq -s .
+}
+reset_stub
+pr_open
+pr_runs in_progress::CD > "${STUB}/run_list.1"
+pr_runs completed:success:CD:pull_request:1:2 completed:failure:CD:pull_request:1:1 \
+    "completed:failure:Claude agent:pull_request_review:1:3" completed:failure:Other:issue_comment:1:4 \
+    completed:skipped:Review:pull_request:1:5 > "${STUB}/run_list.2"
+"${WAITC}" 12 abc1234 > /dev/null || fail "wait-pr-checks: failed when the approved commit's runs passed"
+logged "gh run list --repo example/repository --commit abc1234" || fail "wait-pr-checks: didn't list the commit's runs"
+logged "gh pr comment" && fail "wait-pr-checks: commented when the runs passed, or for the agent's own or an older run"
+logged "gh run rerun" && fail "wait-pr-checks: reran a run when the runs passed"
+reset_stub
+pr_open
+pr_runs completed:failure:CD > "${STUB}/run_list"
+echo "Error: test failed, expected 1 got 2" > "${STUB}/run_view"
+echo '{"jobs": []}' > "${STUB}/api"
+rc=0; "${WAITC}" 12 abc1234 > /dev/null 2>&1 || rc=$?
+[[ "${rc}" -eq 1 ]] || fail "wait-pr-checks: exit ${rc} when a run failed, not 1"
+logged "gh run rerun" && fail "wait-pr-checks: reran a failure that doesn't look transient"
+logged "gh pr comment 12 --repo example/repository --body-file -" || fail "wait-pr-checks: didn't comment on the pull request"
+[[ "$(sed -n '/^gh pr comment/,/^--- end/p' "${STUB}/log" | sed -n 3p)" == "<!-- claude-agent-report: merge checks abc1234 -->" ]] ||
+    fail "wait-pr-checks: the failure report doesn't start with the report marker, the agent wouldn't start"
+logged "https://example.com/runs/1" || fail "wait-pr-checks: the report doesn't link the failed run"
+logged "gh issue comment 83 --repo example/repository --body-file -" ||
+    fail "wait-pr-checks: didn't report the failure on the pull request's issue"
+reset_stub
+pr_open
+pr_runs completed:failure:CD:pull_request:1 > "${STUB}/run_list.1"
+pr_runs in_progress::CD:pull_request:2 > "${STUB}/run_list.2"
+pr_runs completed:success:CD:pull_request:2 > "${STUB}/run_list.3"
+echo "dial tcp: lookup registry: i/o timeout" > "${STUB}/run_view"
+echo '{"jobs": []}' > "${STUB}/api"
+"${WAITC}" 12 abc1234 > /dev/null || fail "wait-pr-checks: failed after a transient failure's rerun passed"
+logged "gh run rerun 1 --repo example/repository --failed" || fail "wait-pr-checks: didn't rerun a transient failure"
+[[ "$(grep -c '^gh run rerun' "${STUB}/log")" -eq 1 ]] || fail "wait-pr-checks: reran a run more than once for one attempt"
+reset_stub
+pr_open
+pr_runs completed:failure:CD:pull_request:1 > "${STUB}/run_list.1"
+pr_runs completed:success:CD:pull_request:2 > "${STUB}/run_list.2"
+echo "Error: build failed" > "${STUB}/run_view"
+jq -n '{jobs: [{id: 50, conclusion: "failure"}, {id: 51, conclusion: "success"}]}' > "${STUB}/api.1"
+jq -n '[{message: "The runner has received a shutdown signal."}]' > "${STUB}/api.2"
+"${WAITC}" 12 abc1234 > /dev/null || fail "wait-pr-checks: failed after rerunning a run whose runner was lost"
+logged "repos/example/repository/check-runs/50/annotations" || fail "wait-pr-checks: didn't read the failed job's annotations"
+logged "check-runs/51/" && fail "wait-pr-checks: read a successful job's annotations"
+logged "gh run rerun 1" || fail "wait-pr-checks: didn't rerun a run whose runner was lost"
+reset_stub
+pr_open
+pr_runs completed:failure:CD:pull_request:3 > "${STUB}/run_list"
+echo "i/o timeout" > "${STUB}/run_view"
+echo '{"jobs": []}' > "${STUB}/api"
+"${WAITC}" 12 abc1234 > /dev/null 2>&1 && fail "wait-pr-checks: passed when a run failed after its reruns"
+logged "gh run rerun" && fail "wait-pr-checks: reran a run more than MAX_RERUNS times"
+reset_stub
+pr_open
+pr_runs completed:cancelled:CD > "${STUB}/run_list"
+touch "${STUB}/run_rerun_fails"
+"${WAITC}" 12 abc1234 > /dev/null 2>&1 && fail "wait-pr-checks: passed when a rerun was refused"
+logged "Couldn't rerun CD" || fail "wait-pr-checks: didn't say the rerun was refused"
+reset_stub
+pr_open def5678
+"${WAITC}" 12 abc1234 > /dev/null 2>&1 && fail "wait-pr-checks: passed when the head isn't the approved commit"
+logged "gh run list" && fail "wait-pr-checks: waited for the runs of a commit that isn't the head"
+logged "gh pr comment 12" || fail "wait-pr-checks: didn't say on the pull request the head moved"
+reset_stub
+pr_open
+pr_runs in_progress::CD > "${STUB}/run_list"
+rc=0; WAIT_MINUTES=0 "${WAITC}" 12 abc1234 > /dev/null 2>&1 || rc=$?
+[[ "${rc}" -eq 1 ]] || fail "wait-pr-checks: exit ${rc} when runs were still going at the deadline, not 1"
+logged "still going" || fail "wait-pr-checks: didn't say the runs were still going"
+logged "claude-agent-report" && fail "wait-pr-checks: started the agent for runs still going"
+reset_stub
+pr_open
+echo '[]' > "${STUB}/run_list"
+"${WAITC}" 12 abc1234 > /dev/null || fail "wait-pr-checks: failed when the commit has no runs"
+rc=0; "${WAITC}" 12 2> /dev/null || rc=$?
+[[ "${rc}" -eq 2 ]] || fail "wait-pr-checks: exit ${rc} without a commit, not 2"
+rc=0; "${WAITC}" 12 'abc;x' 2> /dev/null || rc=$?
+[[ "${rc}" -eq 2 ]] || fail "wait-pr-checks: accepted a commit that isn't a sha"
+unset POLL_SECONDS SETTLE_POLLS WAIT_MINUTES GH_TOKEN GITHUB_WORKFLOW APPROVER
+
 echo "--- agent-status"
 STATUS="${AGENT}/agent-status"
 export GH_TOKEN=own-token GITHUB_RUN_ID=7 CLAUDE_AGENT_NUMBER=60 CLAUDE_AGENT_BOT='agent[bot]' \
@@ -253,13 +403,17 @@ echo "2026-12-17T10:00:00Z" > "${CLAUDE_AGENT_STATE_DIR}/started-at"
 reset_stub
 jq -n '[{user: {login: "human", type: "User"}, created_at: "2026-12-17T09:00:00Z", html_url: "u0", body: "old"},
     {user: {login: "human", type: "User"}, created_at: "2026-12-17T10:01:00Z", html_url: "u1", body: "Also fix the docs"},
-    {user: {login: "agent[bot]", type: "Bot"}, created_at: "2026-12-17T10:02:00Z", html_url: "u2", body: "status"}]' \
+    {user: {login: "agent[bot]", type: "Bot"}, created_at: "2026-12-17T10:02:00Z", html_url: "u2", body: "status"},
+    {user: {login: "agent[bot]", type: "Bot"}, created_at: "2026-12-17T10:03:00Z", html_url: "u3",
+        body: "<!-- claude-agent-report: other/repository#3 -->\nMerged"}]' \
     > "${STUB}/api.1"
 echo '{"pull_request": null}' > "${STUB}/api.2"
 got="$("${NEW}")" || fail "new-comments: failed on an issue"
 [[ "${got}" == *"comment by @human at 2026-12-17T10:01:00Z, u1"*"Also fix the docs"* ]] ||
     fail "new-comments: didn't print the new comment: ${got}"
 [[ "${got}" == *old* || "${got}" == *status* ]] && fail "new-comments: printed an old comment or the agent's own"
+[[ "${got}" == *"comment by @agent[bot] at 2026-12-17T10:03:00Z, u3"*Merged* ]] ||
+    fail "new-comments: didn't print an agent's report: ${got}"
 logged "issues/60/comments?since=2026-12-17T10:00:00Z" || fail "new-comments: didn't ask for comments since the run started"
 logged "pulls/60" && fail "new-comments: asked for an issue's reviews"
 [[ -s "${CLAUDE_AGENT_STATE_DIR}/checked-at" ]] || fail "new-comments: didn't record when it checked"
@@ -471,6 +625,64 @@ opened|someone||A request|true|prompt
 opened|someone||A request|false|none
 labeled|agent[bot]|claude|An alert is firing|false|none
 CASES
+    [[ "$(prompt_for opened 'agent[bot]' claude 'Raised by the agent' false)" == *"without asking first"*"report-origin 7"* ]] ||
+        fail "action.yml: an agent's issue isn't to be implemented without asking, and reported with report-origin"
+    [[ "$(prompt_for opened someone '' 'A request' true)" == *"without asking first"* ]] &&
+        fail "action.yml: a human's issue is to be implemented without asking"
+    # comment_prompt <sender> <labels> <comment body>: the prompt for a comment on issue 7
+    function comment_prompt() {
+        : > "${work}/args.out"
+        env -i PATH="${PATH}" HOME="${work}" GITHUB_EVENT_NAME=issue_comment GITHUB_EVENT_PATH="${work}/opened.json" \
+            GITHUB_OUTPUT="${work}/args.out" GITHUB_REPOSITORY=example/repository AUTO_RESPOND=false \
+            TRIGGER=@claude LABEL=claude BRANCH_PREFIX=claude/ MAX_TURNS=10 ISSUE_NUMBER=7 ISSUE_TITLE="Alert" \
+            ISSUE_LABELS="${2}" COMMENT_BODY="${3}" SENDER="${1}" AGENT_BOT="agent[bot]" ISSUE_IS_PR=false \
+            bash "${work}/args.sh" > /dev/null || return 1
+        sed -n '/^prompt<<CLAUDE_AGENT_EOF$/,/^CLAUDE_AGENT_EOF$/p' "${work}/args.out" | sed '1d;$d'
+    }
+    report=$'<!-- claude-agent-report: other/repository#3 -->\nMerged'
+    [[ "$(comment_prompt 'agent[bot]' '' "${report}")" == "A report has been posted on #7"* ]] ||
+        fail "action.yml: no report prompt for an agent's report on an issue without the label"
+    [[ "$(comment_prompt 'agent[bot]' claude "${report}")" == "A report has been posted on #7"* ]] ||
+        fail "action.yml: no report prompt for an agent's report on a labelled issue"
+    [[ "$(comment_prompt human claude "${report}")" == "A report has been posted"* ]] &&
+        fail "action.yml: a report prompt for a human's comment with the marker"
+    [[ "$(comment_prompt 'agent[bot]' claude "Quoting <!-- claude-agent-report: x/y#1 -->")" == "A report has been posted"* ]] &&
+        fail "action.yml: a report prompt for an agent's comment that doesn't start with the marker"
+fi
+
+echo "--- claude-agent.yaml: authorise"
+# The authorise step with each case's actor, event and body, and a stub gh answering the actor's permission: the agents'
+# App's issues, its reviewer's reviews and its reports, comments starting with the report marker, start the agent, its
+# other comments don't
+WORKFLOW="${ROOT_DIR}/.github/workflows/claude-agent.yaml"
+if command -v yq > /dev/null; then
+    yq '.jobs.authorise.steps[] | select(.id == "check") | .run' "${WORKFLOW}" > "${work}/authorise.sh"
+    while IFS='|' read -r actor event action permission body want; do
+        reset_stub
+        jq -n --arg p "${permission}" '{permission: $p}' > "${STUB}/api"
+        : > "${work}/authorise.out"
+        env -i PATH="${PATH}" STUB="${STUB}" GH_TOKEN=t GITHUB_REPOSITORY=example/repository \
+            GITHUB_OUTPUT="${work}/authorise.out" ACTOR="${actor}" AGENT_BOT='agent[bot]' EVENT="${event}" \
+            ACTION="${action}" REVIEW_BODY="" COMMENT_BODY="${body//\\n/$'\n'}" bash "${work}/authorise.sh" > /dev/null 2>&1 ||
+            { fail "authorise: failed for ${actor} ${event}"; continue; }
+        got="$(sed -n 's/^allowed=//p' "${work}/authorise.out")"
+        [[ "${got}" == "${want}" ]] || fail "authorise: ${actor} ${event} ${action} '${body}': allowed=${got}, not ${want}"
+    done <<'CASES'
+agent[bot]|issue_comment|created||<!-- claude-agent-report: other/repository#3 -->\nMerged|true
+agent[bot]|issue_comment|created||Quoting <!-- claude-agent-report: x/y#1 -->|false
+agent[bot]|issue_comment|created||<!-- claude-agent-status run=1 -->|false
+agent[bot]|issues|opened||Raised by the agent|true
+agent[bot]|issues|labeled||Raised by the agent|false
+human|issue_comment|created|write|@claude fix it|true
+human|issue_comment|created|read|<!-- claude-agent-report: x/y#1 -->|false
+CASES
+    grep -qF "startsWith(github.event.comment.body, '<!-- claude-agent-report')" <<< "$(yq '.jobs.authorise.if' "${WORKFLOW}")" ||
+        fail "claude-agent.yaml: authorise's if doesn't let the agents' reports through, only when they start with the marker"
+    # shellcheck disable=SC2016 # the literal command in the workflow
+    grep -qF 'wait-pr-checks "${PR}" "${HEAD_SHA}"' <<< "$(yq '.jobs.merge.steps[].run' "${WORKFLOW}")" ||
+        fail "claude-agent.yaml: the merge job doesn't wait for the approved commit's runs"
+    [[ "$(yq '[.jobs.merge.steps[].name] | (to_entries | map(select(.value | test("^Wait for the approved"))) | .[0].key) < (to_entries | map(select(.value == "Merge the approved pull request")) | .[0].key)' "${WORKFLOW}")" == true ]] ||
+        fail "claude-agent.yaml: the merge job merges before waiting for the approved commit's runs"
 fi
 
 echo "--- mcp-config"

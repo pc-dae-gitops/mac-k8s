@@ -22,10 +22,11 @@
 #
 # The agent answers questions with comments and makes changes with pull requests from claude/ branches, and watches the
 # checks its pushes start. It never merges, the merge job merges the agent's pull requests once a human with write
-# access has approved them, the default branch's ruleset requires the approval, then watches the workflow runs the merge
-# starts and raises an issue for the agent when one fails. Only people who can write to the repository, the agents of
-# the other repositories and the Claude reviewer can start it, the authorise job checks, it can read the cluster its
-# runner is in.
+# access has approved them, the default branch's ruleset requires the approval, and every workflow run on the approved
+# commit has passed, then watches the workflow runs the merge starts and raises an issue for the agent when one fails.
+# Only people who can write to the repository, the agents of the other repositories, their reports on the issues they
+# raised issues from, and the Claude reviewer can start it, the authorise job checks, it can read the cluster its runner
+# is in.
 name: Claude agent
 
 on:
@@ -64,10 +65,18 @@ on:
         description: Merge the agent's pull requests once a human with write access approves them
         type: boolean
         default: true
-      merge-watch-minutes:
-        description: How long the merge job watches the runs a merge starts, at most 80, the job's timeout is 90
+      merge-wait-minutes:
+        description: How long the merge job waits for the workflow runs on the approved commit to pass before it merges, merge-wait-minutes and merge-watch-minutes together at most 140, the job's timeout is 150
         type: number
         default: 60
+      merge-watch-minutes:
+        description: How long the merge job watches the runs a merge starts, merge-wait-minutes and merge-watch-minutes together at most 140, the job's timeout is 150
+        type: number
+        default: 60
+      merge-max-reruns:
+        description: How many times the merge job reruns a workflow run on the approved commit whose failure looks transient
+        type: number
+        default: 2
       # Claude Opus, for multi-file changes, workflows and cluster diagnosis. A caller can pass another, or "" for
       # Claude Code's default for the OAuth token's account
       model:
@@ -97,10 +106,17 @@ permissions:
 jobs:
   # Whether the event is one for the agent, and whether the person who triggered it can write to the repository. Asks
   # the API, the events' author_association isn't enough, it says CONTRIBUTOR or NONE for members whose organisation
-  # membership is private. On the Claude runner, like the other jobs: it only asks the API, it checks nothing out
+  # membership is private. On the Claude runner, like the other jobs: it only asks the API, it checks nothing out. The
+  # agents' App's comments don't start the agent, except reports, which start with a <!-- claude-agent-report marker:
+  # another repository's agent reporting the outcome of an issue raised from this one, see report-origin, or the merge
+  # job reporting failed runs on the agent's pull request, see wait-pr-checks
   authorise:
     if: >-
       (
+        github.event_name == 'issue_comment' &&
+        github.event.comment.user.login == format('{0}[bot]', inputs.app-slug) &&
+        startsWith(github.event.comment.body, '<!-- claude-agent-report')
+      ) || (
         github.event_name == 'issues' &&
         (
           (github.event.action == 'opened' &&
@@ -141,12 +157,15 @@ jobs:
           EVENT: ${{ github.event_name }}
           ACTION: ${{ github.event.action }}
           REVIEW_BODY: ${{ github.event.review.body }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
         run: |
-          # Issues the agents raise, e.g. the other repositories' agents and the merge job, and the reviews
-          # claude-reviewer.yaml posts, marked in their body, the bot has no repository permission to check
+          # Issues the agents raise, e.g. the other repositories' agents and the merge job, the reviews
+          # claude-reviewer.yaml posts, marked in their body, and the agents' reports, starting with their marker, the
+          # bot has no repository permission to check
           if [[ "${ACTOR}" == "${AGENT_BOT}" ]]; then
             if [[ "${EVENT}" == "issues" && "${ACTION}" == "opened" ]] ||
-               [[ "${EVENT}" == "pull_request_review" && "${REVIEW_BODY}" == *"<!-- claude-reviewer -->"* ]]; then
+               [[ "${EVENT}" == "pull_request_review" && "${REVIEW_BODY}" == *"<!-- claude-reviewer -->"* ]] ||
+               [[ "${EVENT}" == "issue_comment" && "${COMMENT_BODY}" == "<!-- claude-agent-report"* ]]; then
               allowed=true
             else
               allowed=false
@@ -192,9 +211,10 @@ jobs:
           max-turns: ${{ inputs.max-turns }}
           extra-allowed-tools: ${{ inputs.extra-allowed-tools }}
 
-  # Not Claude, merges the agent's pull request once a human with write access approves it, the ruleset's required
-  # approval and checks still apply. Then watches the workflow runs the merge starts on the default branch, e.g. CD, and
-  # when one fails raises an issue for the agent to fix it, see watch-merge-runs
+  # Not Claude, merges the agent's pull request once a human with write access approves it and every workflow run on the
+  # approved commit has passed, see wait-pr-checks, the ruleset's required approval and checks still apply. Then watches
+  # the workflow runs the merge starts on the default branch, e.g. CD, and when one fails raises an issue for the agent
+  # to fix it, see watch-merge-runs, and tells the issues the merged issues were raised from, see report-origin
   merge:
     needs: authorise
     if: >-
@@ -207,8 +227,9 @@ jobs:
       startsWith(github.event.pull_request.head.ref, inputs.branch-prefix) &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ${{ inputs.runner != '' && inputs.runner || vars.CLAUDE_AGENT_RUNNER || format('{0}claude-{1}-{2}', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}
-    # Watching the merge's runs takes up to merge-watch-minutes
-    timeout-minutes: 90
+    # Waiting for the approved commit's runs takes up to merge-wait-minutes, watching the merge's up to
+    # merge-watch-minutes
+    timeout-minutes: 150
     concurrency:
       group: claude-agent-merge-${{ github.repository }}-${{ github.event.pull_request.number }}
       cancel-in-progress: true
@@ -222,7 +243,30 @@ jobs:
           private-key: ${{ secrets.CLAUDE_AGENT_APP_PRIVATE_KEY }}
           repositories: ${{ github.event.repository.name }}
 
+      - name: Get the agent's scripts
+        uses: actions/checkout@v4
+        with:
+          repository: pc-dae-gitops/mac-k8s
+          ref: main
+          sparse-checkout: .github/actions/claude-agent
+          path: .claude-agent-scripts
+          persist-credentials: false
+
+      # Every workflow run on the approved commit, e.g. CI and CD, not only the ruleset's required checks. Reruns
+      # failures that look transient, and when a run fails, or they are still going after merge-wait-minutes, says so
+      # on the pull request and its issues, and the pull request isn't merged
+      - name: Wait for the approved commit's workflow runs to pass
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR: ${{ github.event.pull_request.number }}
+          APPROVER: ${{ github.event.review.user.login }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          WAIT_MINUTES: ${{ inputs.merge-wait-minutes }}
+          MAX_RERUNS: ${{ inputs.merge-max-reruns }}
+        run: .claude-agent-scripts/.github/actions/claude-agent/wait-pr-checks "${PR}" "${HEAD_SHA}"
+
       - name: Merge the approved pull request
+        id: merge
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           PR: ${{ github.event.pull_request.number }}
@@ -233,7 +277,7 @@ jobs:
           if output="$(gh pr merge "${PR}" --repo "${GITHUB_REPOSITORY}" --squash --delete-branch \
               --match-head-commit "${HEAD_SHA}" 2>&1)"; then
             echo "${output}"
-            gh pr comment "${PR}" --repo "${GITHUB_REPOSITORY}" --body "Merged after @${APPROVER}'s approval."
+            gh pr comment "${PR}" --repo "${GITHUB_REPOSITORY}" --body "Merged after @${APPROVER}'s approval, once every workflow run on ${HEAD_SHA} had passed."
           else
             echo "${output}" >&2
             gh pr comment "${PR}" --repo "${GITHUB_REPOSITORY}" --body "Approved by @${APPROVER}, but it can't be merged yet:
@@ -246,18 +290,24 @@ jobs:
             exit 1
           fi
 
-      - name: Get the agent's scripts
-        uses: actions/checkout@v4
-        with:
-          repository: pc-dae-gitops/mac-k8s
-          ref: main
-          sparse-checkout: .github/actions/claude-agent
-          path: .claude-agent-scripts
-          persist-credentials: false
+      # For report-origin, the other repositories' issues tokens, as the agent gets them. The App's private key stays in
+      # this step
+      - name: Get the agent's tokens for reporting on other repositories
+        id: issue-tokens
+        # Without them report-origin only reports on this repository's issues
+        continue-on-error: true
+        env:
+          APP_ID: ${{ secrets.CLAUDE_AGENT_APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.CLAUDE_AGENT_APP_PRIVATE_KEY }}
+          TARGETS: ${{ inputs.cross-repo-targets }}
+          OWN_REPO: ${{ github.repository }}
+          TOKEN_DIR: ${{ runner.temp }}/claude-agent/issue-tokens
+        run: bash .claude-agent-scripts/.github/actions/claude-agent/mint-issue-tokens.sh
 
       # The App's token can read actions and write issues and pull request comments. An issue the App opens starts the
       # agent, raise-issue adds the agent's label after
       - name: Watch the merge's workflow runs
+        id: watch
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           PR: ${{ github.event.pull_request.number }}
@@ -266,3 +316,30 @@ jobs:
         run: |
           scripts=.claude-agent-scripts/.github/actions/claude-agent
           RAISE_ISSUE="${scripts}/raise-issue" "${scripts}/watch-merge-runs" "${PR}"
+
+      # Each issue the pull request closed that another agent raised, from an issue in its repository or this one, is
+      # reported there, which starts that issue's agent, so it can carry on with what waited for this change
+      - name: Report the merge on the issues the closed issues were raised from
+        if: always() && steps.merge.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR: ${{ github.event.pull_request.number }}
+          WATCH: ${{ steps.watch.outcome }}
+          CLAUDE_AGENT_ISSUE_TOKEN_DIR: ${{ runner.temp }}/claude-agent/issue-tokens
+        run: |
+          case "${WATCH}" in
+            success) runs="Every workflow run the merge started on the default branch passed." ;;
+            failure) runs="A workflow run the merge started on the default branch failed, see the pull request, the agent here has an issue to fix it." ;;
+            *) runs="The merge's workflow runs on the default branch weren't watched to the end, see the pull request." ;;
+          esac
+          url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/pull/${PR}"
+          for issue in $(gh pr view "${PR}" --repo "${GITHUB_REPOSITORY}" --json closingIssuesReferences \
+              --jq '.closingIssuesReferences[].number'); do
+            rc=0
+            printf 'Merged: pull request %s, which closes #%s, has been approved and merged. %s\n' "${url}" "${issue}" "${runs}" |
+              .claude-agent-scripts/.github/actions/claude-agent/report-origin "${issue}" - || rc=$?
+            case "${rc}" in
+              0|3) ;;
+              *) echo "::warning::Couldn't report #${issue}'s merge on the issue it was raised from" ;;
+            esac
+          done

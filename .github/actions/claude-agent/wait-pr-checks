@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+
+# Waits for every workflow run on an approved pull request's head commit to finish, for the merge job in
+# .github/workflows/claude-agent.yaml, so it only merges a commit whose runs, e.g. CI and CD, all passed, not only the
+# ruleset's required checks. Takes the latest run of each workflow and event, ignores the Claude agent's own workflow,
+# GITHUB_WORKFLOW, and the runs comments and reviews start, and waits until every run is complete on two polls in a
+# row, as a completed run can start another. A failed run whose failure looks transient, e.g. a lost runner, a network
+# or registry timeout, or a cancelled run, is rerun with gh run rerun --failed, at most MAX_RERUNS times.
+# When a run fails, or the runs are still going after WAIT_MINUTES, it comments on the pull request and on the issues it
+# closes. The pull request's comment on a failure starts with a <!-- claude-agent-report --> marker, so the agent looks
+# at the failure on the pull request's branch.
+# usage: wait-pr-checks <pull request number> <approved head commit>
+# Exit status: 0 every run passed, or there were none, 1 a run failed, the runs were still going at the deadline, or
+# the pull request's head isn't the approved commit, 2 a usage error.
+# Environment: GITHUB_REPOSITORY, GH_TOKEN, a token that can read and rerun actions and write issue and pull request
+# comments, GITHUB_WORKFLOW, the merge job's workflow, APPROVER, who approved, WAIT_MINUTES (60), POLL_SECONDS (30),
+# SETTLE_POLLS (4), the polls to wait for the first runs, MAX_RERUNS (2), and TRANSIENT_PATTERN, an extended regular
+# expression matched, case insensitive, against the failed jobs' logs and annotations.
+# Version: 1.0
+
+set -euo pipefail
+
+if [[ $# -ne 2 || ! "$1" =~ ^[0-9]+$ || ! "$2" =~ ^[0-9a-f]{7,40}$ ]]; then
+    echo "usage: wait-pr-checks <pull request number> <approved head commit>" >&2
+    exit 2
+fi
+pr="$1"
+sha="$2"
+repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is not set}"
+own_workflow="${GITHUB_WORKFLOW:-}"
+approver="${APPROVER:+@${APPROVER}}"
+approver="${approver:-A human}"
+wait_minutes="${WAIT_MINUTES:-60}"
+poll_seconds="${POLL_SECONDS:-30}"
+settle_polls="${SETTLE_POLLS:-4}"
+max_reruns="${MAX_RERUNS:-2}"
+transient="${TRANSIENT_PATTERN:-runner has received a shutdown signal|lost communication with the server|runner .*(lost|went offline)|the operation was canceled|connection reset by peer|connection timed out|i/o timeout|tls handshake timeout|temporary failure in name resolution|could not resolve host|no such host|econnreset|etimedout|eai_again|socket hang up|502 bad gateway|503 service unavailable|504 gateway time-?out|toomanyrequests|too many requests|rate limit exceeded|net/http: request canceled}"
+deadline=$(($(date +%s) + wait_minutes * 60))
+
+# comment <pull request number> < body
+function comment() {
+    gh pr comment "$1" --repo "${repo}" --body-file - > /dev/null || echo "wait-pr-checks: couldn't comment on #$1" >&2
+}
+
+# report <pull request comment's first line, or ""> <message> < nothing: posts the message on the pull request, and a
+# note linking it on each issue the pull request closes
+function report() {
+    local marker="$1" message="$2" issue
+    { [[ -n "${marker}" ]] && echo "${marker}"; printf '%s\n' "${message}"; } | comment "${pr}"
+    for issue in $(gh pr view "${pr}" --repo "${repo}" --json closingIssuesReferences \
+        --jq '.closingIssuesReferences[].number' 2> /dev/null || true); do
+        printf 'Pull request #%s was approved but not merged:\n\n%s\n' "${pr}" "${message}" |
+            gh issue comment "${issue}" --repo "${repo}" --body-file - > /dev/null ||
+            echo "wait-pr-checks: couldn't comment on issue #${issue}" >&2
+    done
+}
+
+head="$(gh pr view "${pr}" --repo "${repo}" --json state,headRefOid --jq '"\(.state) \(.headRefOid)"')"
+if [[ "${head}" != "OPEN ${sha}"* ]]; then
+    echo "wait-pr-checks: #${pr} is ${head%% *} at ${head#* }, not open at the approved commit ${sha}" >&2
+    printf "%s approved %s, but the pull request is now %s at %s, so it wasn't merged. Review and approve its head commit.\n" \
+        "${approver}" "${sha}" "${head%% *}" "${head#* }" | comment "${pr}"
+    exit 1
+fi
+echo "Waiting for the workflow runs on #${pr}'s head commit ${sha}"
+
+# Whether run $1's failure looks transient: it was cancelled, or its failed jobs' logs or annotations match $transient
+function is_transient() {
+    local id="$1" conclusion="$2" job
+    [[ "${conclusion}" == cancelled ]] && return 0
+    grep -Eiq -- "${transient}" < <(
+        gh run view "${id}" --repo "${repo}" --log-failed 2> /dev/null | tail -c 500000 || true
+        for job in $(gh api "repos/${repo}/actions/runs/${id}/jobs" \
+            --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | .id' \
+            2> /dev/null || true); do
+            gh api "repos/${repo}/check-runs/${job}/annotations" --jq '.[].message' 2> /dev/null || true
+        done
+    )
+}
+
+declare -A reran=()
+notes=""
+runs="[]"
+empty_polls=0
+settled=false
+outcome="timeout"
+while true; do
+    runs="$(gh run list --repo "${repo}" --commit "${sha}" --limit 100 \
+        --json databaseId,name,workflowName,event,status,conclusion,url,attempt |
+        jq -c --arg own "${own_workflow}" '
+            [.[] | select(.workflowName != $own and
+                (.event | IN("issues", "issue_comment", "pull_request_review", "pull_request_review_comment") | not))]
+            | group_by([.workflowName, .event]) | map(max_by(.databaseId))')"
+    count="$(jq length <<< "${runs}")"
+    pending="$(jq '[.[] | select(.status != "completed")] | length' <<< "${runs}")"
+    failed="$(jq -c '[.[] | select(.status == "completed" and
+        (.conclusion | IN("failure", "timed_out", "startup_failure", "cancelled", "action_required")))]' <<< "${runs}")"
+    stuck=0
+    while read -r id attempt conclusion name; do
+        [[ -z "${id}" ]] && continue
+        if [[ "${reran[${id}]:-}" == "${attempt}" ]]; then
+            # Rerun requested, the run list hasn't caught up yet
+            pending=$((pending + 1))
+        elif [[ "${attempt}" -le "${max_reruns}" ]] && is_transient "${id}" "${conclusion}"; then
+            if gh run rerun "${id}" --repo "${repo}" --failed > /dev/null 2> "${RUNNER_TEMP:-/tmp}/wait-pr-checks-rerun.err"; then
+                echo "Rerunning ${name}, attempt ${attempt} ${conclusion}, the failure looks transient"
+                notes="${notes}- Reran ${name}'s failed jobs after attempt ${attempt}, ${conclusion}, the failure looked transient
+"
+                reran[${id}]="${attempt}"
+                pending=$((pending + 1))
+            else
+                echo "wait-pr-checks: couldn't rerun ${name}: $(head -c 300 "${RUNNER_TEMP:-/tmp}/wait-pr-checks-rerun.err")" >&2
+                notes="${notes}- Couldn't rerun ${name}, the App may need Actions write, a human can rerun it
+"
+                stuck=$((stuck + 1))
+            fi
+        else
+            stuck=$((stuck + 1))
+        fi
+    done < <(jq -r '.[] | "\(.databaseId) \(.attempt) \(.conclusion) \(.name)"' <<< "${failed}")
+
+    if [[ "${stuck}" -gt 0 ]]; then
+        outcome=failed
+        break
+    elif [[ "${count}" -eq 0 ]]; then
+        empty_polls=$((empty_polls + 1))
+        if [[ "${empty_polls}" -gt "${settle_polls}" ]]; then
+            echo "No workflow runs for ${sha}, nothing to wait for"
+            exit 0
+        fi
+    elif [[ "${pending}" -eq 0 ]]; then
+        if [[ "${settled}" == "true" ]]; then
+            outcome=passed
+            break
+        fi
+        settled=true
+    else
+        settled=false
+    fi
+    if [[ "$(date +%s)" -ge "${deadline}" ]]; then
+        break
+    fi
+    echo "${count} runs, ${pending} still running"
+    sleep "${poll_seconds}"
+done
+
+jq -r '.[] | "  \(.name): \(.status) \(.conclusion // "") \(.url)"' <<< "${runs}"
+list="$(jq -r '.[] | "- [\(.name)](\(.url)), \(.event), attempt \(.attempt): \(if .status == "completed" then .conclusion else .status end)"' <<< "${runs}")"
+[[ -n "${notes}" ]] && list="${list}
+
+${notes}"
+
+case "${outcome}" in
+    passed)
+        echo "Every run on ${sha} passed"
+        ;;
+    failed)
+        report "<!-- claude-agent-report: merge checks ${sha} -->" "${approver} approved ${sha}, but it wasn't merged, as workflow runs on it failed:
+
+${list}
+Claude agent, read the failed jobs' logs with \`gh run view <run id> --log-failed\`, fix the cause on this pull request's branch, or rerun a transient failure, and say what you did. A human then approves again, or merges it themselves."
+        echo "::error::Workflow runs on ${sha} failed, #${pr} wasn't merged"
+        exit 1
+        ;;
+    *)
+        report "" "${approver} approved ${sha}, but it wasn't merged, as workflow runs on it were still going after ${wait_minutes} minutes:
+
+${list}
+Approve again once they have passed, or merge it yourself."
+        echo "::warning::Workflow runs on ${sha} still running after ${wait_minutes} minutes, #${pr} wasn't merged"
+        exit 1
+        ;;
+esac

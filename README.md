@@ -258,7 +258,7 @@ what a change touches and CI runs the checks for it:
 | `images/arc-runner` | `bin/ci-arc-runner-image.sh`: `hadolint`, the pinned docker CLI and buildx downloads for amd64 and arm64, and a `docker login` without a daemon, the pinned AWS CLI's downloads for both are signed with `awscli-public-key.asc` and it runs, and that the `Makefile`'s builder caps its build cache. `bin/ci-arc-runner-apt-test.sh`: `apt-get-update.sh`, which the Dockerfile runs to retry `apt-get update`, e.g. while Ubuntu's mirrors sync, retries and gives up as it should, and every `apt-get install` uses it. `bin/ci-arc-runner-version.sh`: `VERSION` is `x.y.z`, the chart's `runnerImageTag`, and raised by one patch, minor or major step when anything in the image but the `Makefile`, `VERSION` and Markdown changes |
 | `bin/kind-cluster.sh`, `bin/envs.sh`, `bin/lib.sh`, `bin/registry-gc.sh`, `bin/mac-cleanup.sh`, `bin/test`, `resources/kind*` | `shellcheck`, `bin/test/kind-cluster-test.sh` renders the kind configuration with stub `kind`, `docker` and `kubectl`, `bin/test/registry-gc-test.sh` runs `registry-gc.sh` against a real registry, `bin/test/mac-cleanup-test.sh` runs `mac-cleanup.sh` with stub `docker` and `launchctl` and checks the launchd agent it writes, and `bin/test/deploy-apps-test.sh` runs `deploy-apps.sh` with a stub `vault`, e.g. checks `targetReader`'s Vault policy |
 | `.github/workflows`, `.github/actions`, `bin/ci-runs-on` | `actionlint`, with the runner labels in `.github/actionlint.yaml`. `bin/ci-runs-on-test.sh` evaluates every job's `runs-on` with GitHub's expression evaluator, `@actions/expressions`, and checks it names the kind cluster's scale set, one of those labels, with `RUNNER_PREFIX` unset, empty or `local`, `aws-<that scale set>` with `aws`, and the `runner` input or `CLAUDE_AGENT_RUNNER` when they're set |
-| `.github/actions` | `bin/ci-claude-actions.sh`: `shellcheck` on the actions' scripts, and tests of the Claude agent's `raise-issue`, `watch-merge-runs`, `agent-status`, `new-comments` and `activity-log` with a stub `gh`, `target-access` with stub `kubectl` and `aws`, and a check that a covered run skips the action's later steps |
+| `.github/actions`, `.github/workflows/claude-agent.yaml` | `bin/ci-claude-actions.sh`: `shellcheck` on the actions' scripts, and tests of the Claude agent's `raise-issue`, `report-origin`, `wait-pr-checks`, `watch-merge-runs`, `agent-status`, `new-comments` and `activity-log` with a stub `gh`, of its prompts and of `claude-agent.yaml`'s `authorise` step, `target-access` with stub `kubectl` and `aws`, and a check that a covered run skips the action's later steps |
 | `terraform`, `local-cluster/targets/eks/infra`, `resources/eks-config.yaml` | `bin/ci-terraform.sh`: `tofu fmt -check`, `tofu init -backend=false` and `tofu validate` on each module, and checks the Claude agent's role in `terraform/aws/eks/claude-agent.tf` only describes, lists and gets, denies the Terraform state and secret values, and has EKS's view policy |
 | `.github/actions/alert-issues`, `.github/workflows/alert-issues.yaml`, `alerts` | `bin/ci-alert-issues.sh`: tests `alert_issues.py` against a stub GitHub API and on Grafana's rendered payloads in its `testdata`, `kubeconform` on the Flux `Provider` and `Alert` and a check that its address comes from `cluster-config`, and `actionlint` on the configuration repositories' alerts workflow |
 | `bin/ci-*.sh`, `ci.yaml` | all of the above, `shellcheck`, `bin/ci-changes-test.sh` and `bin/ci-arc-runner-version-test.sh` |
@@ -293,7 +293,7 @@ runner in the cluster, so it can diagnose the cluster's problems.
 | Part | What it does |
 | ---- | ------------ |
 | `.github/workflows/claude.yaml`, in each repository | Calls the reusable workflow on issue, comment and review events |
-| `.github/workflows/claude-agent.yaml` | The reusable workflow. The `agent` job runs the agent, the `merge` job merges the agent's pull requests once a human approves them, then watches the runs the merge starts |
+| `.github/workflows/claude-agent.yaml` | The reusable workflow. The `agent` job runs the agent, the `merge` job merges the agent's pull requests once a human approves them and every workflow run on the approved commit has passed, then watches the runs the merge starts |
 | `.github/actions/claude-agent` | The composite action the `agent` job runs: gets the agent's GitHub tokens, installs its policy, `agent-policy.md`, as `~/.claude/CLAUDE.md`, and runs claude-code-action |
 | `local-cluster/apps/arc-runners` | The `claude-<owner>-<repository>` runner scale sets, with `clusterReader`, `runner.envFromSecrets` and `runner.serviceAccountName: claude-runner-sa` |
 | `images/arc-runner` | The runner image, with kubectl, flux, helm, gh, openssl, mcp-grafana and the docker CLI and buildx, and JDK 21, Maven, Go, Node.js and a C compiler to build and test changes. and `sudo`, which works only on the Claude runners, so the agent installs other tools it needs |
@@ -324,7 +324,8 @@ How it works:
   comment, goes to the agent without `@claude`: it reads the review's inline comments with `pr-review-comments`, pushes
   the changes to the pull request's branch and replies. Inline comments start it once, with their review, not one by
   one. On other pull requests a comment or review needs `@claude`. An approval
-  starts the `merge` job, not Claude, which squash-merges the approved commit. The agent can't merge or push to the
+  starts the `merge` job, not Claude, which waits for every workflow run on the approved commit to pass, see Workflow
+  failures, then squash-merges it. The agent can't merge or push to the
   default branch: the default branch's ruleset requires a pull request approved by someone other than the last pusher,
   and `gh pr merge` and `gh pr review` are denied as a backstop.
 - The agent runs Claude Code with `--permission-mode bypassPermissions`: no permission prompts, it can do anything in
@@ -347,6 +348,16 @@ How it works:
   repository with `raise-issue`, which start the agent like any new issue, the gate is a human approving the pull
   request that results. `raise-issue` labels each issue with the agent's label, `claude`, after opening it, so the
   agent acts on every later comment on it, not only those mentioning `@claude`, and starts once, on the issue opening.
+- An issue an agent raised is a request to act: its agent makes the change and opens the pull request without asking
+  first, unless the right solution is clearly ambiguous, then it comments with the specific question and the option it
+  recommends.
+- `raise-issue` records the issue or pull request the agent was working on, the issue it was raised from, with a
+  `<!-- claude-origin: owner/repo#number -->` marker. The agent working on the raised issue reports its outcome there
+  with `report-origin`: the pull request it opened, the questions it needs answered, or what a human must do, copied in
+  full, so the humans following the originating issue see it there. Once the pull request has merged, the merge job
+  reports that too. A report is a comment of the agents' App starting with a `<!-- claude-agent-report` marker, the
+  only comment of the App's that `authorise` lets start the agent, so the originating issue's agent carries on with
+  whatever waited on it. Reports only go to the issue an issue was raised from, so they can't loop.
 - The runner's `claude-runner-sa` can get, list and watch everything in the cluster except Secrets and `pods/exec`, see
   `clusterReader` in the chart's values. It isn't in the namespace's Vault role, so the agent can't read Vault, unlike
   `arc-runner-sa`.
@@ -392,6 +403,15 @@ There is no separate monitor of workflow runs, whoever starts a run looks after 
   per run, rather than pushing an empty commit, which needs the App's Actions read and write permission, see Set up.
   When it can't fix a failure it says so on the pull request and the issue it is for, see Verifying changes
   in `.github/actions/claude-agent/agent-policy.md`.
+- **The approved commit's runs.** When a human approves the agent's pull request, the merge job runs `wait-pr-checks`
+  before merging: it waits up to `merge-wait-minutes`, 60 by default, for every workflow run on the approved commit,
+  e.g. CI and CD, not only the ruleset's required checks, taking the latest run of each workflow and ignoring the Claude
+  agent's own runs. A failure that looks transient, a cancelled run, or a failed job whose log or annotations show a lost
+  runner, or a network, DNS or registry timeout or rate limit, is rerun with `gh run rerun --failed`, at most
+  `merge-max-reruns` times, 2 by default. When a run still fails, the pull request isn't merged: the job comments on the
+  pull request, with a report that starts the agent to fix it on the branch, and on the issues it closes, and a human
+  approves again once it is fixed. Runs still going at the deadline are reported the same way, without starting the
+  agent. A head commit that isn't the approved one isn't merged either.
 - **The merge job's merges.** After merging an approved pull request, the merge job in `claude-agent.yaml` runs
   `watch-merge-runs`, which waits up to `merge-watch-minutes`, 60 by default, for the merge commit's `push` and
   `workflow_run` runs on the default branch, e.g. CD. When one fails, `failure`, `timed_out` or `startup_failure`, it

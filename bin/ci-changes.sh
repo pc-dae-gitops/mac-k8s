@@ -5,7 +5,8 @@
 # resources/cluster-config.yaml), arc_runner_image (images/arc-runner),
 # kind (kind-cluster.sh, the scripts it sources, its configuration and extras, the clean-up scripts registry-gc.sh and
 # mac-cleanup.sh, deploy-apps.sh, aws-creds.sh, and bin/test), workflows
-# (.github/workflows, .github/actions, .github/actionlint.yaml and bin/ci-runs-on, the runs-on test), claude_actions (.github/actions) and
+# (.github/workflows, .github/actions, .github/actionlint.yaml and bin/ci-runs-on, the runs-on test), claude_actions (.github/actions and
+# .github/workflows/claude-agent.yaml, whose authorise step it tests) and
 # ci_scripts (bin/ci-*.sh) and alert_issues (the alert issues action and workflow, alerts/, and
 # the files that apply alerts/flux and its secret, bin/secrets.sh, bin/lib.sh and local-cluster/release.yaml,
 # resources/cluster-config.yaml, which has the variables alerts/flux uses and the alerts App's IDs, and the
@@ -16,7 +17,7 @@
 # arc_runner_build is for the CD workflow, .github/workflows/cd.yaml, which builds and pushes the arc-runner image when
 # images/arc-runner or cd.yaml changes, but not for a change to the CI scripts, which doesn't change the image.
 # Usage: bin/ci-changes.sh <base commit> [<head commit>]
-# Version: 1.12
+# Version: 1.13
 
 set -euo pipefail
 
@@ -43,7 +44,7 @@ echo "arc_runners_chart=$(check '^(local-cluster/apps/arc-runners/|resources/clu
 echo "arc_runner_image=$(check '^images/arc-runner/')"
 echo "kind=$(check '^(bin/kind-cluster\.sh|bin/setup\.sh|bin/envs\.sh|bin/lib\.sh|bin/registry-gc\.sh|bin/mac-cleanup\.sh|bin/deploy-apps\.sh|bin/aws-creds\.sh|bin/test/|resources/kind)')"
 echo "workflows=$(check '^(\.github/(workflows/|actions/|actionlint\.yaml$)|bin/ci-runs-on/)')"
-echo "claude_actions=$(check '^\.github/actions/')"
+echo "claude_actions=$(check '^(\.github/actions/|\.github/workflows/claude-agent\.yaml$)')"
 echo "ci_scripts=${ci}"
 echo "alert_issues=$(check '^(\.github/actions/alert-issues/|\.github/workflows/alert-issues\.yaml$|alerts/|bin/secrets\.sh$|bin/lib\.sh$|local-cluster/release\.yaml$|resources/cluster-config\.yaml$|resources/flux\.yaml$|resources/[^/]*-ks\.yaml$|local-cluster/resourcesets/apps\.yaml$|local-cluster/core/charts/crc/release\.yaml$)')"
 echo "terraform=$(check '^(terraform/|local-cluster/targets/eks/infra/|resources/eks-config\.yaml$)')"

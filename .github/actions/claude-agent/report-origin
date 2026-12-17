@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+
+# Reports the outcome of an issue another agent raised, on the issue that agent was working on when it raised it, the
+# originating issue, so its agent can carry on with what depended on it and the humans following it see what they
+# need to do. raise-issue records the originating issue in the issues it raises, with a
+# <!-- claude-origin: owner/repo#number --> marker, older issues say "Raised from owner/repo#number".
+# usage: report-origin <issue number in this repository> <body file, - for stdin>
+# The comment starts with a <!-- claude-agent-report: <this repository>#<issue> --> marker, which lets the agent's
+# workflow start the originating repository's agent on it, though the agents' App posted it, see the authorise job in
+# .github/workflows/claude-agent.yaml. On another repository it is posted with the token mint-issue-tokens.sh minted
+# for it, on this one with GH_TOKEN.
+# Prints the comment's URL. Exit status: 0 reported, 1 it couldn't be posted, 2 a usage error, 3 the issue has no
+# originating issue, there is nothing to report to.
+# Environment: GITHUB_REPOSITORY, GH_TOKEN, CLAUDE_AGENT_ISSUE_TOKEN_DIR, the other repositories' tokens.
+# Version: 1.0
+
+set -euo pipefail
+
+if [[ $# -ne 2 || ! "$1" =~ ^[0-9]+$ ]]; then
+  echo "usage: report-origin <issue number in this repository> <body file, - for stdin>" >&2
+  exit 2
+fi
+number="$1"
+body_file="$2"
+repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is not set}"
+name='[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+'
+
+issue_body="$(gh issue view "${number}" --repo "${repo}" --json body --jq '.body // ""')"
+origin="$(grep -oE "<!-- claude-origin: ${name}#[0-9]+ -->" <<< "${issue_body}" | tail -1 |
+  sed -E 's/^<!-- claude-origin: (.*) -->$/\1/' || true)"
+if [[ -z "${origin}" ]]; then
+  origin="$(grep -oE "Raised from ${name}#[0-9]+" <<< "${issue_body}" | head -1 | sed 's/^Raised from //' || true)"
+fi
+if [[ -z "${origin}" ]]; then
+  echo "report-origin: ${repo}#${number} has no originating issue, there is nothing to report to" >&2
+  exit 3
+fi
+target="${origin%#*}"
+target_number="${origin##*#}"
+if [[ "${target,,}" == "${repo,,}" && "${target_number}" == "${number}" ]]; then
+  echo "report-origin: ${repo}#${number} names itself as its originating issue" >&2
+  exit 3
+fi
+
+if [[ "${target,,}" != "${repo,,}" ]]; then
+  token_file="${CLAUDE_AGENT_ISSUE_TOKEN_DIR:-}/${target}"
+  if [[ -z "${CLAUDE_AGENT_ISSUE_TOKEN_DIR:-}" || ! -f "${token_file}" ]]; then
+    echo "report-origin: no token for ${target}, ask a human, in a comment, to copy the report to ${origin}" >&2
+    exit 1
+  fi
+  GH_TOKEN="$(cat "${token_file}")"
+  export GH_TOKEN
+fi
+
+body="$(cat "${body_file}")"
+if [[ -z "${body//[[:space:]]/}" ]]; then
+  echo "report-origin: the report is empty" >&2
+  exit 2
+fi
+comment="<!-- claude-agent-report: ${repo}#${number} -->
+**Report from ${repo}#${number}**, which the Claude agent raised from this issue:
+
+${body}
+
+---
+Reported by the Claude agent in ${repo}, ${GITHUB_SERVER_URL:-https://github.com}/${repo}/actions/runs/${GITHUB_RUN_ID:-0}"
+
+if ! url="$(printf '%s\n' "${comment}" | gh issue comment "${target_number}" --repo "${target}" --body-file -)"; then
+  echo "report-origin: couldn't comment on ${origin}, ask a human, in a comment, to copy the report there" >&2
+  exit 1
+fi
+echo "${url}"
