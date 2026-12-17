@@ -16,7 +16,8 @@
 #
 # It raises the issues on that repository, the agent there diagnoses them and raises issues on other repositories when
 # the fix belongs there. It runs on the repository's self-hosted runner scale set, <owner>-<repository>-runners, e.g.
-# pc-dae-gitops-aws-eks-voters-runners, unless the runner input names another, never on GitHub-hosted runners. Run that
+# pc-dae-gitops-aws-eks-voters-runners, with <prefix>- before it when the repository's or its organisation's
+# RUNNER_PREFIX variable is set and isn't local, unless the runner input names another, never on GitHub-hosted runners. Run that
 # scale set on the cluster that runs the agent's runners, the Kind cluster, not on a cluster being watched, so alerts
 # about a broken cluster are still handled. It only calls the GitHub API, so the scale set needs no cluster access.
 name: Alert issues
@@ -38,7 +39,7 @@ on:
         type: number
         default: 10
       runner:
-        description: The self-hosted runner scale set, <owner>-<repository>-runners of the calling repository when empty
+        description: The self-hosted runner scale set, [<RUNNER_PREFIX>-]<owner>-<repository>-runners of the calling repository when empty, with no prefix when its RUNNER_PREFIX variable is unset or local
         type: string
         default: ""
     secrets:
@@ -52,7 +53,7 @@ permissions: {}
 jobs:
   alert-issues:
     if: github.event_name == 'repository_dispatch'
-    runs-on: ${{ inputs.runner != '' && inputs.runner || format('{0}-{1}-runners', github.repository_owner, github.event.repository.name) }}
+    runs-on: ${{ inputs.runner != '' && inputs.runner || format('{0}{1}-{2}-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}
     timeout-minutes: 10
     # One run at a time per Grafana notification group or Flux object, so two notifications for the same alert can't
     # both open an issue. A newer notification replaces a pending one, it carries the alerts' latest state

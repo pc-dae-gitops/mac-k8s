@@ -26,7 +26,7 @@ on:
   workflow_call:
     inputs:
       runner:
-        description: The runner scale set, the calling repository's CLAUDE_AGENT_RUNNER variable when empty, or claude-<owner>-<repository> when that isn't set
+        description: The runner scale set, the calling repository's CLAUDE_AGENT_RUNNER variable when empty, or [<RUNNER_PREFIX>-]claude-<owner>-<repository> when that isn't set, with no prefix when the RUNNER_PREFIX variable is unset or local
         type: string
         default: ""
       app-slug:
@@ -71,7 +71,7 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       (contains(github.event.pull_request.labels.*.name, inputs.label-trigger) ||
         github.event.pull_request.user.login == format('{0}[bot]', inputs.app-slug))
-    runs-on: ${{ inputs.runner != '' && inputs.runner || vars.CLAUDE_AGENT_RUNNER || format('claude-{0}-{1}', github.repository_owner, github.event.repository.name) }}
+    runs-on: ${{ inputs.runner != '' && inputs.runner || vars.CLAUDE_AGENT_RUNNER || format('{0}claude-{1}-{2}', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}
     timeout-minutes: 5
     outputs:
       allowed: ${{ steps.check.outputs.allowed }}
@@ -113,7 +113,7 @@ jobs:
   review:
     needs: authorise
     if: needs.authorise.outputs.allowed == 'true'
-    runs-on: ${{ inputs.runner != '' && inputs.runner || vars.CLAUDE_AGENT_RUNNER || format('claude-{0}-{1}', github.repository_owner, github.event.repository.name) }}
+    runs-on: ${{ inputs.runner != '' && inputs.runner || vars.CLAUDE_AGENT_RUNNER || format('{0}claude-{1}-{2}', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     # A newer commit supersedes a review in progress
     concurrency:

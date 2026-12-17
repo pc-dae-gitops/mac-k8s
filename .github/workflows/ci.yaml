@@ -3,7 +3,9 @@
 # other branch, so a branch is checked before it has a pull request. A push checks what it changed, a pull request what
 # it changes against its base.
 # Its jobs run on the repository's runner scale set, pc-dae-gitops-mac-k8s-runners, which has no publishing
-# credentials: they run the change's own code.
+# credentials: they run the change's own code. The RUNNER_PREFIX Actions variable, the repository's or else the
+# organisation's, picks the cluster: unset or local, the kind cluster's scale set, otherwise <prefix>-<scale set>, e.g.
+# aws-pc-dae-gitops-mac-k8s-runners, see the README's Where the runners run.
 name: CI
 
 on:
@@ -22,7 +24,7 @@ concurrency:
 
 jobs:
   changes:
-    runs-on: pc-dae-gitops-mac-k8s-runners
+    runs-on: ${{ format('{0}pc-dae-gitops-mac-k8s-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '') }}
     outputs:
       arc_runners_chart: ${{ steps.changes.outputs.arc_runners_chart }}
       arc_runner_image: ${{ steps.changes.outputs.arc_runner_image }}
@@ -43,7 +45,7 @@ jobs:
   arc-runners-chart:
     needs: changes
     if: needs.changes.outputs.arc_runners_chart == 'true'
-    runs-on: pc-dae-gitops-mac-k8s-runners
+    runs-on: ${{ format('{0}pc-dae-gitops-mac-k8s-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '') }}
     steps:
       - uses: actions/checkout@v4
       - run: bin/ci-arc-runners-chart.sh
@@ -53,7 +55,7 @@ jobs:
   arc-runner-image:
     needs: changes
     if: needs.changes.outputs.arc_runner_image == 'true'
-    runs-on: pc-dae-gitops-mac-k8s-runners
+    runs-on: ${{ format('{0}pc-dae-gitops-mac-k8s-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -72,7 +74,7 @@ jobs:
   kind:
     needs: changes
     if: needs.changes.outputs.kind == 'true'
-    runs-on: pc-dae-gitops-mac-k8s-runners
+    runs-on: ${{ format('{0}pc-dae-gitops-mac-k8s-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '') }}
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
@@ -97,7 +99,7 @@ jobs:
   workflows:
     needs: changes
     if: needs.changes.outputs.workflows == 'true'
-    runs-on: pc-dae-gitops-mac-k8s-runners
+    runs-on: ${{ format('{0}pc-dae-gitops-mac-k8s-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '') }}
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
@@ -106,11 +108,13 @@ jobs:
           echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
       - name: actionlint
         run: PATH="${HOME}/.local/bin:${PATH}" actionlint
+      - name: Every job's runs-on follows RUNNER_PREFIX
+        run: bin/ci-runs-on-test.sh
 
   claude-actions:
     needs: changes
     if: needs.changes.outputs.claude_actions == 'true'
-    runs-on: pc-dae-gitops-mac-k8s-runners
+    runs-on: ${{ format('{0}pc-dae-gitops-mac-k8s-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '') }}
     steps:
       - uses: actions/checkout@v4
       - run: bin/ci-claude-actions.sh
@@ -119,7 +123,7 @@ jobs:
   alert-issues:
     needs: changes
     if: needs.changes.outputs.alert_issues == 'true'
-    runs-on: pc-dae-gitops-mac-k8s-runners
+    runs-on: ${{ format('{0}pc-dae-gitops-mac-k8s-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '') }}
     steps:
       - uses: actions/checkout@v4
       - run: bin/ci-alert-issues.sh
@@ -127,7 +131,7 @@ jobs:
   ci-scripts:
     needs: changes
     if: needs.changes.outputs.ci_scripts == 'true'
-    runs-on: pc-dae-gitops-mac-k8s-runners
+    runs-on: ${{ format('{0}pc-dae-gitops-mac-k8s-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '') }}
     steps:
       - uses: actions/checkout@v4
         with:

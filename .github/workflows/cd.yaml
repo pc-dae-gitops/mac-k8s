@@ -10,7 +10,9 @@
 # Only the image job runs on the cluster's CD runner scale set, cd-pc-dae-gitops-mac-k8s, whose environment has
 # DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (a write token, see pc-dae-gitops/aws-eks-voters) and BUILDKIT_HOST, its
 # rootless BuildKit sidecar, see the README's Building images on the CD runners. The other jobs, including CI's, which
-# run the change's own code, run on pc-dae-gitops-mac-k8s-runners, which has no push token.
+# run the change's own code, run on pc-dae-gitops-mac-k8s-runners, which has no push token. A RUNNER_PREFIX Actions
+# variable other than local puts <prefix>- before both, e.g. aws-cd-pc-dae-gitops-mac-k8s, see the README's Where the
+# runners run.
 name: CD
 
 on:
@@ -40,7 +42,7 @@ jobs:
   changes:
     # Not a fork's pull request
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: pc-dae-gitops-mac-k8s-runners
+    runs-on: ${{ format('{0}pc-dae-gitops-mac-k8s-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '') }}
     outputs:
       build: ${{ steps.changes.outputs.arc_runner_build }}
       tag: ${{ steps.tag.outputs.tag }}
@@ -65,7 +67,7 @@ jobs:
     if: >-
       !cancelled() && needs.ci.result == 'success' && needs.changes.result == 'success' &&
       needs.changes.outputs.build == 'true'
-    runs-on: cd-pc-dae-gitops-mac-k8s
+    runs-on: ${{ format('{0}cd-pc-dae-gitops-mac-k8s', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '') }}
     env:
       TAG: ${{ needs.changes.outputs.tag }}
       RELEASE: ${{ needs.changes.outputs.release }}

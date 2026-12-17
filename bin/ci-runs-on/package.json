@@ -1,0 +1,10 @@
+{
+  "name": "ci-runs-on",
+  "private": true,
+  "description": "Tests the workflows' runs-on expressions, see bin/ci-runs-on-test.sh",
+  "type": "module",
+  "dependencies": {
+    "@actions/expressions": "0.3.62",
+    "yaml": "2.9.1"
+  }
+}

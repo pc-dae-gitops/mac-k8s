@@ -2,7 +2,7 @@
 
 # Tests bin/ci-changes.sh on commits in a scratch git repository, checking its output for each kind of change.
 # Usage: bin/ci-changes-test.sh
-# Version: 1.8
+# Version: 1.9
 
 set -euo pipefail
 
@@ -85,6 +85,10 @@ expect "${base}" "${head}" "$(outputs false false false true true false false fa
 
 base="${head}"
 head="$(commit .github/actionlint.yaml)"
+expect "${base}" "${head}" "$(outputs false false false true false false false false)"
+
+base="${head}"
+head="$(commit bin/ci-runs-on/test.mjs)"
 expect "${base}" "${head}" "$(outputs false false false true false false false false)"
 
 base="${head}"
