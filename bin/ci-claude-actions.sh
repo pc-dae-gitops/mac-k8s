@@ -4,10 +4,11 @@
 # agent's scripts with a stub gh, which logs its calls and answers from files: raise-issue, which labels the issues it
 # raises with the agent's label, watch-merge-runs, which watches a merge's workflow runs and raises an issue when
 # one fails, agent-status, the run's status comment, new-comments, the comments humans added while the agent worked,
-# and activity-log, the hook that logs the agent's tool calls. Tests mcp-config, which writes the agent's MCP configuration, and starts the image's mcp-grafana with it to
+# activity-log, the hook that logs the agent's tool calls, and pr-trust, which turns off claude-code-action's
+# untrusted pull request restriction on the agent's own pull requests. Tests mcp-config, which writes the agent's MCP configuration, and starts the image's mcp-grafana with it to
 # check it lists the query tools and no write tools. Needs jq, installs shellcheck and mcp-grafana with bin/ci-tools.sh.
 # Usage: bin/ci-claude-actions.sh
-# Version: 2.2
+# Version: 2.3
 
 set -euo pipefail
 
@@ -282,6 +283,45 @@ rc=0; "${NEW}" x 2> /dev/null || rc=$?
 [[ "${rc}" -eq 2 ]] || fail "new-comments: exit ${rc} for a bad number, not 2"
 unset GH_TOKEN CLAUDE_AGENT_NUMBER CLAUDE_AGENT_BOT CLAUDE_AGENT_STATE_DIR GITHUB_EVENT_NAME GITHUB_EVENT_PATH
 
+echo "--- pr-trust"
+TRUST="${AGENT}/pr-trust"
+export GH_TOKEN=own-token CLAUDE_AGENT_BOT='agent[bot]' CLAUDE_AGENT_BRANCH_PREFIX=claude/ GITHUB_EVENT_NAME=issue_comment \
+    GITHUB_EVENT_PATH="${work}/trust-event.json"
+# trust <author> <head repository> <head branch>: pr-trust's answer for a comment on pull request 5 like that
+function trust() {
+    jq -n --arg a "$1" --arg r "$2" --arg h "$3" '{user: {login: $a}, head: {repo: (if $r == "" then null else {full_name: $r} end), ref: $h}}' \
+        > "${STUB}/api"
+    "${TRUST}" 2> /dev/null
+}
+jq -n '{issue: {number: 5, pull_request: {url: "x"}}}' > "${GITHUB_EVENT_PATH}"
+reset_stub
+[[ "$(trust 'agent[bot]' example/repository claude/issue-4-fix)" == false ]] ||
+    fail "pr-trust: restricted the agent's own pull request, it couldn't test its changes"
+logged "gh api repos/example/repository/pulls/5" || fail "pr-trust: didn't look up the pull request the comment is on"
+[[ "$(trust 'agent[bot]' Example/Repository claude/x)" == false ]] || fail "pr-trust: compared repositories' case"
+[[ "$(trust human example/repository claude/x)" == true ]] || fail "pr-trust: trusted a pull request a human opened"
+[[ "$(trust 'dependabot[bot]' example/repository claude/x)" == true ]] || fail "pr-trust: trusted another bot"
+[[ "$(trust 'agent[bot]' fork/repository claude/x)" == true ]] || fail "pr-trust: trusted a branch in a fork"
+[[ "$(trust 'agent[bot]' "" claude/x)" == true ]] || fail "pr-trust: trusted a branch in a deleted repository"
+[[ "$(trust 'agent[bot]' example/repository feature/x)" == true ]] ||
+    fail "pr-trust: trusted a branch without the branch prefix"
+reset_stub
+touch "${STUB}/api_fails"
+[[ "$("${TRUST}" 2> /dev/null)" == true ]] || fail "pr-trust: trusted a pull request it couldn't look up"
+reset_stub
+jq -n '{pull_request: {number: 6}}' > "${GITHUB_EVENT_PATH}"
+GITHUB_EVENT_NAME=pull_request_review trust 'agent[bot]' example/repository claude/x > /dev/null
+logged "gh api repos/example/repository/pulls/6" || fail "pr-trust: didn't look up a review's pull request"
+reset_stub
+jq -n '{issue: {number: 7}}' > "${GITHUB_EVENT_PATH}"
+[[ "$("${TRUST}" 2> /dev/null)" == true ]] || fail "pr-trust: didn't print true for an issue"
+logged "gh api" && fail "pr-trust: looked up a pull request for an issue"
+jq -n '{issue: {number: 5, pull_request: {}}}' > "${GITHUB_EVENT_PATH}"
+[[ "$(CLAUDE_AGENT_BOT='' "${TRUST}" 2> /dev/null)" == true ]] || fail "pr-trust: trusted without CLAUDE_AGENT_BOT"
+rc=0; "${TRUST}" x > /dev/null 2>&1 || rc=$?
+[[ "${rc}" -eq 2 ]] || fail "pr-trust: exit ${rc} with an argument, not 2"
+unset GH_TOKEN CLAUDE_AGENT_BOT CLAUDE_AGENT_BRANCH_PREFIX GITHUB_EVENT_NAME GITHUB_EVENT_PATH
+
 echo "--- activity-log"
 HOOK="${AGENT}/activity-log"
 export CLAUDE_AGENT_ACTIVITY_LOG="${work}/activity/activity.log" CLAUDE_AGENT_ACTIVITY_OUT="${work}/activity-out"
@@ -335,6 +375,9 @@ else
     [[ "$(jq -r '.runs.steps[] | select(.id == "claude") | .with.settings' "${work}/action.json")" == \
         *"steps.args.outputs.settings"* ]] ||
         fail "action.yml: Run Claude doesn't get the activity-log hook's settings"
+    [[ "$(jq -r '.runs.steps[] | select(.id == "claude") | .with.restrict_untrusted_prs' "${work}/action.json")" == \
+        *"steps.trust.outputs.restrict-untrusted-prs || 'true'"* ]] ||
+        fail "action.yml: Run Claude doesn't get restrict_untrusted_prs from pr-trust, defaulting to true"
 fi
 
 echo "--- mcp-config"

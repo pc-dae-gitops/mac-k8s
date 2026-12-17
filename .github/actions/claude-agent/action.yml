@@ -306,6 +306,17 @@ runs:
           '{hooks: {PreToolUse: [{matcher: "*", hooks: [{type: "command", command: $hook, timeout: 10}]}]}}' |
           sed 's/^/settings=/' >> "${GITHUB_OUTPUT}"
 
+    # claude-code-action denies commands that run the checkout's code, e.g. go, make and npm, on pull requests whose
+    # author it can't confirm has write access, bots included, so the agent couldn't test changes on its own pull
+    # requests. pr-trust turns that off only for the agent's own pull requests, from its branches in this repository
+    - name: Check whether the pull request is the agent's own
+      if: steps.covered.outputs.skip != 'true'
+      id: trust
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
+      run: echo "restrict-untrusted-prs=$(bash "${GITHUB_ACTION_PATH}/pr-trust")" >> "${GITHUB_OUTPUT}"
+
     - name: Run Claude
       if: steps.covered.outputs.skip != 'true'
       id: claude
@@ -326,6 +337,7 @@ runs:
         prompt: ${{ steps.args.outputs.prompt }}
         claude_args: ${{ steps.args.outputs.claude-args }}
         settings: ${{ steps.args.outputs.settings }}
+        restrict_untrusted_prs: ${{ steps.trust.outputs.restrict-untrusted-prs || 'true' }}
 
     # When activity-log couldn't write to the step's log as it ran, its lines are in the activity log file
     - name: Show the agent's activity

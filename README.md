@@ -330,6 +330,13 @@ How it works:
   its ephemeral runner pod, including installing packages with `sudo`, which the Claude runners' container security
   context allows (`allowPrivilegeEscalation: true`, default capabilities), and using the internet. The guard rails are
   outside the pod: the ServiceAccount's read-only RBAC, the App token's permissions and the ruleset's human approval.
+- `claude-code-action` denies commands that run the checkout's code, e.g. `go`, `make`, `npm`, `python` and `bash`, on
+  pull requests whose author it can't confirm has write access, and it never trusts a bot, logging a warning that the
+  author "is not confirmed to have write access" and that `claude_args` turns off permission checks. The action's
+  `pr-trust` turns that restriction off only on the agent's own pull requests, opened by its bot from a `claude/` branch
+  in the repository, so the agent can test the changes a review asks for. Only the agent's App and people with write
+  access can push those branches. Other pull requests, e.g. a fork's or Dependabot's, keep it, and their runs still log
+  both warnings: commands on the action's deny list are denied, other commands run without approval.
 - The agent verifies a change in the runner, adds the CI checks that prove it, pushes, which starts CD and so CI, and
   fixes what CI finds, see Verifying changes in `.github/actions/claude-agent/agent-policy.md`.
 - The agent's GitHub App token for its own repository has contents, pull request, issue and actions write. For the other

@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+
+# Prints the value for claude-code-action's restrict_untrusted_prs input, true or false, and why to standard error.
+# usage: pr-trust
+#
+# The action denies the commands that run code from the checkout, e.g. go, make, npm, python and bash, on a pull
+# request whose author it can't confirm has write access, and it never trusts a bot. So on the agent's own pull
+# requests, opened by the agent's App, it couldn't build or test the changes a review asks for, and the run logs a
+# warning. This prints false, turning that off, only for the agent's own pull requests: opened by the agent's bot, from
+# a branch in this repository whose name starts with the branch prefix. Only the agent's App and people with write
+# access can push to those branches, and the agent already runs the code it writes there in its issue runs, where
+# nothing is restricted. Every other pull request, e.g. a fork's or another bot's, keeps the restriction, and so does
+# a pull request it can't look up.
+# Needs GITHUB_REPOSITORY, GITHUB_EVENT_NAME, GITHUB_EVENT_PATH, CLAUDE_AGENT_BOT and CLAUDE_AGENT_BRANCH_PREFIX, and
+# gh with a token that can read the repository's pull requests.
+
+set -euo pipefail
+
+if [[ $# -ne 0 ]]; then
+  echo "usage: pr-trust" >&2
+  exit 2
+fi
+
+function restrict() {
+  echo "pr-trust: $*" >&2
+  echo true
+  exit 0
+}
+
+repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is not set}"
+bot="${CLAUDE_AGENT_BOT:-}"
+prefix="${CLAUDE_AGENT_BRANCH_PREFIX:-}"
+[[ -n "${bot}" && -n "${prefix}" ]] || restrict "CLAUDE_AGENT_BOT or CLAUDE_AGENT_BRANCH_PREFIX isn't set, keeping the restriction"
+
+# The pull request the event names, a comment on a pull request arrives as an issue
+number="$(jq -r 'if .pull_request then .pull_request.number elif .issue.pull_request then .issue.number else empty end' \
+  "${GITHUB_EVENT_PATH:?GITHUB_EVENT_PATH is not set}" 2> /dev/null || true)"
+if [[ -z "${number}" ]]; then
+  echo "pr-trust: ${GITHUB_EVENT_NAME:-the event} doesn't name a pull request, the restriction doesn't apply" >&2
+  echo true
+  exit 0
+fi
+[[ "${number}" =~ ^[0-9]+$ ]] || restrict "the event's pull request number ${number} isn't a number, keeping the restriction"
+
+# Asks the API rather than trusting the event, an issue_comment event has no head branch
+if ! pr="$(gh api "repos/${repo}/pulls/${number}" \
+  --jq '[.user.login // "", .head.repo.full_name // "", .head.ref // ""] | @tsv' 2> /dev/null)"; then
+  restrict "couldn't look up pull request #${number}, keeping the restriction"
+fi
+IFS=$'\t' read -r author head_repo head_ref <<< "${pr}"
+
+if [[ "${author}" != "${bot}" ]]; then
+  restrict "#${number} was opened by ${author:-unknown}, not ${bot}, keeping the restriction"
+fi
+if [[ "${head_repo,,}" != "${repo,,}" ]]; then
+  restrict "#${number}'s branch is in ${head_repo:-a deleted repository}, not ${repo}, keeping the restriction"
+fi
+if [[ "${head_ref}" != "${prefix}"* ]]; then
+  restrict "#${number}'s branch ${head_ref} doesn't start with ${prefix}, keeping the restriction"
+fi
+echo "pr-trust: #${number} is the agent's own pull request, from ${head_ref}, its commands aren't restricted" >&2
+echo false
