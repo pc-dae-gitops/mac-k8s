@@ -4,7 +4,8 @@
 # agent's scripts with a stub gh, which logs its calls and answers from files: raise-issue, which labels the issues it
 # raises with the agent's label and records the issue they were raised from, report-origin, which reports an issue's
 # outcome there, wait-pr-checks, which waits for the approved commit's workflow runs before the merge job merges, and
-# reruns transient failures, watch-merge-runs, which watches a merge's workflow runs and raises an issue when
+# reruns transient failures, wait-agent-runs, which waits for the agent's runs on the pull request and its issues before
+# the merge job merges, wait-checks, which the agent waits for its checks with and stops when a human comments, watch-merge-runs, which watches a merge's workflow runs and raises an issue when
 # one fails, agent-status, the run's status comment, new-comments, the comments humans added while the agent worked,
 # activity-log, the hook that logs the agent's tool calls, and pr-trust, which turns off claude-code-action's
 # untrusted pull request restriction on the agent's own pull requests, and push-branch, which pushes only the agent's
@@ -15,7 +16,7 @@
 # agents' App's reports start the agent but not its other comments. Tests target-access, the "This run" lines for the
 # read-only target cluster and AWS account, with stub kubectl and aws. Needs jq, installs shellcheck and mcp-grafana with bin/ci-tools.sh.
 # Usage: bin/ci-claude-actions.sh
-# Version: 2.7
+# Version: 2.8
 
 set -euo pipefail
 
@@ -333,6 +334,103 @@ rc=0; "${WAITC}" 12 2> /dev/null || rc=$?
 rc=0; "${WAITC}" 12 'abc;x' 2> /dev/null || rc=$?
 [[ "${rc}" -eq 2 ]] || fail "wait-pr-checks: accepted a commit that isn't a sha"
 unset POLL_SECONDS SETTLE_POLLS WAIT_MINUTES GH_TOKEN GITHUB_WORKFLOW APPROVER
+
+echo "--- wait-agent-runs"
+WAITA="${AGENT}/wait-agent-runs"
+export POLL_SECONDS=0 GH_TOKEN=own-token CLAUDE_AGENT_BOT='agent[bot]' APPROVER=human
+# status <run id> [handled-through] [author]: an agent status comment, finished when handled-through is set
+function status() {
+    jq -n --arg id "$1" --arg h "${2:-}" --arg by "${3:-agent[bot]}" \
+        '{user: {login: $by}, body: "<!-- claude-agent-status run=\($id)\(if $h == "" then "" else " handled-through=\($h)" end) -->\nworking"}'
+}
+reset_stub
+pr_open
+status 5 2026-12-18T12:00:00Z | jq -s . > "${STUB}/api.1"
+echo '[]' > "${STUB}/api.2"
+"${WAITA}" 12 > /dev/null || fail "wait-agent-runs: failed with no agent run going"
+logged "repos/example/repository/issues/12/comments" || fail "wait-agent-runs: didn't read the pull request's comments"
+logged "repos/example/repository/issues/83/comments" || fail "wait-agent-runs: didn't read the closed issue's comments"
+logged "actions/runs/" && fail "wait-agent-runs: looked up a run whose status comment says it finished"
+reset_stub
+pr_open
+echo '[]' > "${STUB}/api.1"
+status 6 | jq -s . > "${STUB}/api.2"
+echo '{"status": "in_progress"}' > "${STUB}/api.3"
+echo '[]' > "${STUB}/api.4"
+status 6 2026-12-18T12:36:30Z | jq -s . > "${STUB}/api.5"
+"${WAITA}" 12 > /dev/null || fail "wait-agent-runs: failed once the agent's run on the issue finished"
+logged "repos/example/repository/actions/runs/6" || fail "wait-agent-runs: didn't check the agent's run on the issue"
+[[ "$(grep -c 'repos/example/repository/issues/83/comments' "${STUB}/log")" -eq 2 ]] ||
+    fail "wait-agent-runs: didn't wait for the agent's run on the issue to finish"
+logged "gh pr comment" && fail "wait-agent-runs: commented when the agent's run finished in time"
+reset_stub
+pr_open
+{ status 7; status 8 "" human; } | jq -s . > "${STUB}/api.1"
+echo '[]' > "${STUB}/api.2"
+"${WAITA}" 12 > /dev/null || fail "wait-agent-runs: waited for its own run or a status marker a human wrote"
+logged "actions/runs/" && fail "wait-agent-runs: looked up its own run or a run a human's comment names"
+reset_stub
+pr_open
+echo '[]' > "${STUB}/api.1"
+status 6 | jq -s . > "${STUB}/api.2"
+echo '{"status": "in_progress"}' > "${STUB}/api.3"
+rc=0; DEADLINE=0 "${WAITA}" 12 > /dev/null 2>&1 || rc=$?
+[[ "${rc}" -eq 1 ]] || fail "wait-agent-runs: exit ${rc} when the agent was still working at the deadline, not 1"
+logged "gh pr comment 12 --repo example/repository --body-file -" || fail "wait-agent-runs: didn't say why it wasn't merged"
+logged "actions/runs/6" || fail "wait-agent-runs: the comment doesn't link the agent's run"
+logged "claude-agent-report" && fail "wait-agent-runs: started the agent while it was still working"
+rc=0; "${WAITA}" x 2> /dev/null || rc=$?
+[[ "${rc}" -eq 2 ]] || fail "wait-agent-runs: exit ${rc} for a bad number, not 2"
+unset POLL_SECONDS GH_TOKEN CLAUDE_AGENT_BOT APPROVER
+
+echo "--- wait-checks"
+WAITK="${AGENT}/wait-checks"
+export POLL_SECONDS=0 SETTLE_POLLS=2 GH_TOKEN=own-token GITHUB_WORKFLOW="Claude agent" NEW_COMMENTS="${work}/bin/new-comments"
+# A stub new-comments, prints $STUB/comments, or that there are none
+cat > "${NEW_COMMENTS}" <<'STUB'
+#!/usr/bin/env bash
+echo "new-comments" >> "${STUB}/log"
+if [[ -s "${STUB}/comments" ]]; then cat "${STUB}/comments"; else echo "No new comments on #60 since 2026-12-18T12:00:00Z"; fi
+STUB
+chmod +x "${NEW_COMMENTS}"
+# checks <bucket>:<workflow>:<event>...
+function checks() {
+    local spec bucket workflow event
+    for spec in "$@"; do
+        IFS=: read -r bucket workflow event <<< "${spec}"
+        jq -n --arg b "${bucket}" --arg w "${workflow:-CD}" --arg e "${event:-pull_request}" \
+            '{name: "ci", workflow: $w, event: $e, state: $b, bucket: $b, link: "https://example.com/runs/\($w)"}'
+    done | jq -s .
+}
+reset_stub
+checks pending > "${STUB}/pr_checks.1"
+checks pass skipping:Review "pending:Claude agent:pull_request_review" > "${STUB}/pr_checks.2"
+"${WAITK}" 12 > /dev/null || fail "wait-checks: failed when the checks passed"
+logged "gh pr checks 12 --repo example/repository" || fail "wait-checks: didn't read the pull request's checks"
+logged "new-comments" || fail "wait-checks: didn't check for new comments while the checks ran"
+reset_stub
+checks pass fail:CI > "${STUB}/pr_checks"
+rc=0; got="$("${WAITK}" 12)" || rc=$?
+[[ "${rc}" -eq 1 ]] || fail "wait-checks: exit ${rc} when a check failed, not 1"
+[[ "${got}" == *"https://example.com/runs/CI"* ]] || fail "wait-checks: didn't print the failed check's link: ${got}"
+reset_stub
+checks pending > "${STUB}/pr_checks"
+printf -- '--- comment by @human at 2026-12-18T12:30:06Z, u1\nWhat policy said that?\n' > "${STUB}/comments"
+rc=0; got="$("${WAITK}" 12)" || rc=$?
+[[ "${rc}" -eq 4 ]] || fail "wait-checks: exit ${rc} when a human commented, not 4"
+[[ "${got}" == *"What policy said that?"* ]] || fail "wait-checks: didn't print the human's comment: ${got}"
+reset_stub
+checks pending > "${STUB}/pr_checks"
+rc=0; WAIT_MINUTES=0 "${WAITK}" 12 > /dev/null || rc=$?
+[[ "${rc}" -eq 3 ]] || fail "wait-checks: exit ${rc} when checks were still running at the time limit, not 3"
+reset_stub
+checks "pending:Claude agent:pull_request" > "${STUB}/pr_checks"
+"${WAITK}" 12 > /dev/null || fail "wait-checks: waited for the agent's own workflow"
+reset_stub
+"${WAITK}" 12 > /dev/null || fail "wait-checks: failed on a pull request with no checks"
+rc=0; "${WAITK}" 2> /dev/null || rc=$?
+[[ "${rc}" -eq 2 ]] || fail "wait-checks: exit ${rc} without a pull request number, not 2"
+unset POLL_SECONDS SETTLE_POLLS GH_TOKEN GITHUB_WORKFLOW NEW_COMMENTS
 
 echo "--- agent-status"
 STATUS="${AGENT}/agent-status"

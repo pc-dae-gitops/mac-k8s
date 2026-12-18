@@ -252,6 +252,24 @@ jobs:
           path: .claude-agent-scripts
           persist-credentials: false
 
+      # One deadline for waiting for the agent's runs and the approved commit's runs, so together they take at most
+      # merge-wait-minutes
+      - name: Set the merge's deadline
+        env:
+          WAIT_MINUTES: ${{ inputs.merge-wait-minutes }}
+        run: echo "CLAUDE_AGENT_MERGE_DEADLINE=$(($(date +%s) + WAIT_MINUTES * 60))" >> "${GITHUB_ENV}"
+
+      # The agent may still be answering a comment on the pull request, or on the issue it closes, or pushing to it.
+      # Merging now would close the issue under it, so wait for it to finish. When it is still going at the deadline,
+      # says so on the pull request, and the pull request isn't merged
+      - name: Wait for the agent's runs on the pull request and its issues
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR: ${{ github.event.pull_request.number }}
+          APPROVER: ${{ github.event.review.user.login }}
+          CLAUDE_AGENT_BOT: ${{ format('{0}[bot]', inputs.app-slug) }}
+        run: DEADLINE="${CLAUDE_AGENT_MERGE_DEADLINE}" .claude-agent-scripts/.github/actions/claude-agent/wait-agent-runs "${PR}"
+
       # Every workflow run on the approved commit, e.g. CI and CD, not only the ruleset's required checks. Reruns
       # failures that look transient, and when a run fails, or they are still going after merge-wait-minutes, says so
       # on the pull request and its issues, and the pull request isn't merged
@@ -263,7 +281,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           WAIT_MINUTES: ${{ inputs.merge-wait-minutes }}
           MAX_RERUNS: ${{ inputs.merge-max-reruns }}
-        run: .claude-agent-scripts/.github/actions/claude-agent/wait-pr-checks "${PR}" "${HEAD_SHA}"
+        run: DEADLINE="${CLAUDE_AGENT_MERGE_DEADLINE}" .claude-agent-scripts/.github/actions/claude-agent/wait-pr-checks "${PR}" "${HEAD_SHA}"
 
       - name: Merge the approved pull request
         id: merge

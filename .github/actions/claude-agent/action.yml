@@ -164,6 +164,7 @@ runs:
         install -m 755 "${GITHUB_ACTION_PATH}/repo-gh" "${HOME}/.local/bin/repo-gh"
         install -m 755 "${GITHUB_ACTION_PATH}/push-branch" "${HOME}/.local/bin/push-branch"
         install -m 755 "${GITHUB_ACTION_PATH}/new-comments" "${HOME}/.local/bin/new-comments"
+        install -m 755 "${GITHUB_ACTION_PATH}/wait-checks" "${HOME}/.local/bin/wait-checks"
         install -m 755 "${GITHUB_ACTION_PATH}/activity-log" "${HOME}/.local/bin/activity-log"
         mcp_config="$(bash "${GITHUB_ACTION_PATH}/mcp-config" "${RUNNER_TEMP}/claude-agent/mcp.json")"
         echo "mcp-config=${mcp_config}" >> "${GITHUB_OUTPUT}"

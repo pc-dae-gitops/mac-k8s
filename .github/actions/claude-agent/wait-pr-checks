@@ -14,9 +14,10 @@
 # the pull request's head isn't the approved commit, 2 a usage error.
 # Environment: GITHUB_REPOSITORY, GH_TOKEN, a token that can read and rerun actions and write issue and pull request
 # comments, GITHUB_WORKFLOW, the merge job's workflow, APPROVER, who approved, WAIT_MINUTES (60), POLL_SECONDS (30),
-# SETTLE_POLLS (4), the polls to wait for the first runs, MAX_RERUNS (2), and TRANSIENT_PATTERN, an extended regular
-# expression matched, case insensitive, against the failed jobs' logs and annotations.
-# Version: 1.0
+# SETTLE_POLLS (4), the polls to wait for the first runs, MAX_RERUNS (2), TRANSIENT_PATTERN, an extended regular
+# expression matched, case insensitive, against the failed jobs' logs and annotations, and DEADLINE, the time to give up
+# in seconds since the epoch, WAIT_MINUTES from now when it isn't set, the merge job shares it with wait-agent-runs.
+# Version: 1.1
 
 set -euo pipefail
 
@@ -35,7 +36,7 @@ poll_seconds="${POLL_SECONDS:-30}"
 settle_polls="${SETTLE_POLLS:-4}"
 max_reruns="${MAX_RERUNS:-2}"
 transient="${TRANSIENT_PATTERN:-runner has received a shutdown signal|lost communication with the server|runner .*(lost|went offline)|the operation was canceled|connection reset by peer|connection timed out|i/o timeout|tls handshake timeout|temporary failure in name resolution|could not resolve host|no such host|econnreset|etimedout|eai_again|socket hang up|502 bad gateway|503 service unavailable|504 gateway time-?out|toomanyrequests|too many requests|rate limit exceeded|net/http: request canceled}"
-deadline=$(($(date +%s) + wait_minutes * 60))
+deadline="${DEADLINE:-$(($(date +%s) + wait_minutes * 60))}"
 
 # comment <pull request number> < body
 function comment() {
