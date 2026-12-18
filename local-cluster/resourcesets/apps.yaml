@@ -15,7 +15,11 @@
 #   app-config-<app>:  local-cluster/apps/config/<app> in the configuration repository, i.e. <release>-values ConfigMaps
 #   app-<app>:         the manifests at sourcePath in the source repository, if sourcePath is set or the app has no
 #                      releases, sourcePath defaults to apps/<app>
-#   release-<release>: a HelmRelease for each of the app's releases, see local-cluster/templates/helm-release
+#   release-<release>: a HelmRelease for each of the app's releases, see local-cluster/templates/helm-release. A
+#                      release's disableWait, true or false, sets the HelmRelease's install and upgrade disableWait. It
+#                      defaults to true for the arc-runners wrapper chart, local-cluster/apps/arc-runners/chart, whose
+#                      release would otherwise hold a helm-controller worker until the HelmRelease it deploys is Ready,
+#                      issue #91, and false for every other chart
 # - if the app has infra, its infrastructure, e.g. Terraform objects applied by tofu-controller, in flux-system:
 #   <app>-infra-source -> <app>-infra
 #   <app>-infra-source: the GitRepository <app> in flux-system, the app's source repository and branch, which the
@@ -309,6 +313,10 @@ spec:
     <<- $chartSourceName := get $chartSource "name" | default (printf "%s-%s-chart" $app $r.name) >>
     <<- $chartSourceUrl := "" >>
     <<- $chartVersion := "" >>
+    <<- /* A wrapper chart's HelmRelease doesn't wait for the HelmReleases it deploys, see local-cluster/templates/helm-release */ ->>
+    <<- $disableWait := toString (hasSuffix "local-cluster/apps/arc-runners/chart" (trimSuffix "/" $r.chart)) >>
+    <<- if hasKey $r "disableWait" >><<- $disableWait = toString (get $r "disableWait") >><<- end >>
+    <<- if not (has $disableWait (list "true" "false")) >><<- fail (printf "release %s disableWait must be true or false" $r.name) >><<- end >>
     <<- if $chartSource >>
     <<- if not (has $chartSourceType (list "oci" "helm")) >><<- fail (printf "release %s chartSource.type must be oci or helm" $r.name) >><<- end >>
     <<- if not (get $chartSource "url") >><<- fail (printf "release %s chartSource.url is required" $r.name) >><<- end >>
@@ -362,6 +370,7 @@ spec:
           releaseName: << $r.name >>
           chart: << $r.chart | quote >>
           releaseTimeout: << get $r "timeout" | default "5m" >>
+          releaseDisableWait: << $disableWait | quote >>
           <<- if $chartSource >>
           chartSourceName: << $chartSourceName >>
           chartSourceUrl: << $chartSourceUrl | quote >>

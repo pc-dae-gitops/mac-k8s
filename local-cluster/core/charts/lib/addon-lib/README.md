@@ -88,6 +88,15 @@ the official OCI charts while baking in the runner, listener, proxy, RBAC, and
 container-hook defaults. Consequently, a cluster-config's `apps.yaml` supplies
 only the thin, per-cluster interface rather than the upstream chart boilerplate.
 
+A runner-set wrapper's HelmRelease has `install.disableWait` and
+`upgrade.disableWait` set, so Helm doesn't wait for the child HelmRelease it
+deploys. Otherwise, when as many wrappers upgrade at once as helm-controller has
+workers, e.g. 10 scale sets with the `medium` FluxInstance, every worker waits
+for a child release that can't reconcile until a worker is free (issue #91). The
+child HelmReleases report their own Ready condition. A release in `apps.yaml`
+can set `disableWait: true` or `false` to override the default, which is `true`
+for `local-cluster/apps/arc-runners/chart` and `false` for every other chart.
+
 Deploy the controller once as an `arc-controller` app entry in `arc-system`,
 then deploy each `arc-runners` runner set in its own namespace. Adding a
 repository also requires its own external-only GitHub App secret entry. A runner
