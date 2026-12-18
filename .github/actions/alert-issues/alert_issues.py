@@ -7,7 +7,9 @@ githubdispatch Provider, send the events. For each alert in an event:
 
 - firing, no open issue for it: opens an issue, labelled with the alert label and the agent's label. The issue is opened
   by the Claude agent's GitHub App, so it starts the agent.
-- firing, an open issue: comments that it is still firing. The agent ignores its own App's comments.
+- firing, an open issue: when the issue's most recent comment is the workflow's still firing comment, edits it with
+  the time it last fired, and how many times it has, rather than adding another, otherwise comments that it is still
+  firing. The agent ignores its own App's comments, and edits to comments don't start it.
 - resolved, an open issue: comments that it has resolved and closes the issue, unless an open pull request refers to
   the issue, the agent's label has been removed, so a human is looking at it, or closing is turned off.
 - resolved, no open issue: nothing.
@@ -62,10 +64,15 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.2"
+VERSION = "2.3"
 
 MARKER = "<!-- alert-fingerprint: {} -->"
 MARKER_RE = re.compile(r"<!-- alert-fingerprint: ([A-Za-z0-9_.:-]{1,128}) -->")
+# The still firing comment's record of when it first fired and how many notifications it has had, which edits keep
+FIRING_MARKER = "<!-- alert-still-firing: first={} count={} -->"
+FIRING_MARKER_RE = re.compile(r"<!-- alert-still-firing: first=(\S+) count=(\d+) -->")
+# Still firing comments the workflow added before it edited them, which have no marker
+FIRING_HEADING = "Still firing."
 FINGERPRINT_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 # Flux reasons that mean an object it reported an error for has recovered
 FLUX_RECOVERED = re.compile(r"(Succeeded|Ready)$")
@@ -294,6 +301,15 @@ class GitHub:
                 if "HTTP 422" not in str(e):  # created meanwhile
                     raise
 
+    def last_comment(self, number):
+        """The issue's most recent comment, None when it has none. Comments are listed oldest first, so it is the last
+        one on the last page."""
+        items, links = self.request("GET", f"/issues/{number}/comments?per_page=100")
+        m = re.search(r'<([^>]+)>;\s*rel="last"', links)
+        if m:
+            items, _ = self.request("GET", m.group(1))
+        return (items or [None])[-1]
+
     def open_prs_referring_to(self, number):
         ref = re.compile(rf"#{number}\b|/issues/{number}\b")
         return [p for p in self.paged("/pulls?state=open&per_page=100") if ref.search(p.get("body") or "")]
@@ -337,6 +353,47 @@ def comment_body(heading, alert):
     run = run_url()
     body = f"{heading}\n\n{alert.details}" + (f"\n\n---\nAlert workflow run: {run}" if run else "")
     return body[:MAX_BODY]
+
+
+def still_firing_record(comment):
+    """(first, count) from a still firing comment the workflow added, None for any other comment: one a human or
+    another App wrote, or one of the workflow's other comments."""
+    if not isinstance(comment, dict) or (comment.get("user") or {}).get("type") != "Bot":
+        return None
+    body = comment.get("body") or ""
+    m = FIRING_MARKER_RE.search(body)
+    if m:
+        return timestamp(m.group(1)), int(m.group(2))
+    if body.startswith(FIRING_HEADING):  # added before the comments were edited
+        return timestamp(comment.get("created_at")), 1
+    return None
+
+
+def still_firing_body(alert, first, count, last):
+    heading = (f"{FIRING_HEADING}\n\n**Last fired:** {last.isoformat()}\n"
+               f"**Still firing since:** {first.isoformat()}, {count} notification{'' if count == 1 else 's'}")
+    marker = FIRING_MARKER.format(first.isoformat(), count)
+    return comment_body(heading, alert)[: MAX_BODY - len(marker) - 1] + "\n" + marker
+
+
+def still_firing(gh, number, alert):
+    """Records that the alert is still firing on its issue: edits the issue's most recent comment when it is the
+    workflow's still firing comment, so a long running alert doesn't bury the issue in comments, otherwise adds one,
+    so a still firing comment always follows the comments of the agent and humans. Returns commented or updated."""
+    last = alert.at or datetime.datetime.now(datetime.timezone.utc)
+    comment = gh.last_comment(number)
+    record = still_firing_record(comment)
+    if record:
+        first, count = record
+        try:
+            gh.request("PATCH", f"/issues/comments/{comment['id']}",
+                       {"body": still_firing_body(alert, first, count + 1, last)})
+            return "updated"
+        except RuntimeError as e:
+            # e.g. a comment another App wrote, which this one can't edit
+            print(f"::warning::Couldn't update comment {comment['id']} on #{number}, adding one instead: {e}")
+    gh.request("POST", f"/issues/{number}/comments", {"body": still_firing_body(alert, last, 1, last)})
+    return "commented"
 
 
 def pending(alert, state, grace_minutes):
@@ -412,8 +469,7 @@ def handle(event, gh, alert_label, agent_label, close_on_resolve, max_open=10, g
         elif alert.status == "firing":
             if state is not None:
                 state.pop(alert.fingerprint, None)
-            gh.request("POST", f"/issues/{issue['number']}/comments", {"body": comment_body("Still firing.", alert)})
-            actions.append(("commented", alert.fingerprint, issue["number"]))
+            actions.append((still_firing(gh, issue["number"], alert), alert.fingerprint, issue["number"]))
         elif issue is None:
             actions.append(("ignored", alert.fingerprint, None))
         else:
