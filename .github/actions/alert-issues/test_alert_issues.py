@@ -34,6 +34,15 @@ class Stub:
         self.pulls = []
         self.calls = []
         self.created_labels = []  # each new issue's labels, as the create call gave them
+        self.events = {}  # each issue's events, oldest first
+
+    def remove_label(self, number, name, login):
+        """Removes the label from the issue, recording the unlabeled event, by a Bot when login ends [bot]."""
+        issue = next(i for i in self.issues if i["number"] == number)
+        issue["labels"] = [l for l in issue["labels"] if l["name"] != name]
+        self.events.setdefault(number, []).append(
+            {"event": "unlabeled", "label": {"name": name},
+             "actor": {"login": login, "type": "Bot" if login.endswith("[bot]") else "User"}})
 
     def add_comment(self, number, body, user_type="Bot", created_at="2026-12-16T12:10:00Z"):
         comment = {"id": 1000 + sum(len(c) for c in self.comment_objs.values()), "body": body,
@@ -104,6 +113,15 @@ def handler_for(stub):
                     if name not in [l["name"] for l in issue["labels"]]:
                         issue["labels"].append({"name": name})
                 return self.reply(200, issue["labels"])
+            m = re.match(r"^/issues/(\d+)/events$", path)
+            if method == "GET" and m:
+                # Pages of 1, to test following the Link header
+                objs = stub.events.get(int(m.group(1)), [])
+                page = int(params.get("page", "1"))
+                link = ""
+                if page < len(objs):
+                    link = f'<http://127.0.0.1:{self.server.server_port}/repos/{REPO}{path}?per_page=100&page={page + 1}>; rel="next"'
+                return self.reply(200, objs[page - 1: page], link)
             m = re.match(r"^/issues/comments/(\d+)$", path)
             if method == "PATCH" and m:
                 cid = int(m.group(1))
@@ -324,12 +342,48 @@ class AlertIssuesTest(unittest.TestCase):
         self.assertIn("#7", self.stub.comments[100][0])
         self.assertNotIn("#8", self.stub.comments[100][0])
 
-    def test_resolved_leaves_open_without_the_agent_label(self):
+    def test_resolved_leaves_open_when_a_human_removed_the_agent_label(self):
         self.handle(grafana(galert("aaaa000000000005")))
+        # The agent removed it, then a human added it back and removed it: the last removal counts
+        self.stub.remove_label(100, "claude", "pc-dae-claude-agent[bot]")
+        self.stub.remove_label(100, "claude", "someone")
+        self.assertEqual(self.handle(grafana(galert("aaaa000000000005", "resolved"))),
+                         [("resolved", "aaaa000000000005", 100)])
+        self.assertEqual(self.stub.issues[0]["state"], "open")
+        self.assertIn("a human removed the `claude` label, so a human is looking at it", self.stub.comments[100][0])
+
+    def test_resolved_leaves_open_without_the_agent_label_and_no_removal(self):
+        self.handle(grafana(galert("aaaa00000000000a")))
         self.stub.issues[0]["labels"] = [{"name": "alert"}]
-        self.handle(grafana(galert("aaaa000000000005", "resolved")))
+        self.handle(grafana(galert("aaaa00000000000a", "resolved")))
         self.assertEqual(self.stub.issues[0]["state"], "open")
         self.assertIn("a human is looking at it", self.stub.comments[100][0])
+
+    def test_resolved_closes_when_the_agent_removed_its_label(self):
+        # The agent hands the issue to a human for a fix outside the repositories, e.g. unsealing Vault, the alert
+        # resolving shows it has been done
+        self.handle(grafana(galert("aaaa00000000000b")))
+        self.stub.events[100] = [{"event": "labeled", "label": {"name": "claude"},
+                                  "actor": {"login": "pc-dae-claude-agent[bot]", "type": "Bot"}}]
+        self.stub.remove_label(100, "claude", "pc-dae-claude-agent[bot]")
+        self.assertEqual(self.handle(grafana(galert("aaaa00000000000b", "resolved"))),
+                         [("closed", "aaaa00000000000b", 100)])
+        self.assertEqual(self.stub.issues[0]["state"], "closed")
+        self.assertIn("The agent removed the `claude` label for a human to act", self.stub.comments[100][0])
+
+    def test_resolved_with_the_agent_label_checks_no_events(self):
+        self.handle(grafana(galert("aaaa00000000000c")))
+        self.handle(grafana(galert("aaaa00000000000c", "resolved")))
+        self.assertFalse([c for c in self.stub.calls if c[1].endswith("/events")])
+        self.assertEqual(self.stub.comments[100][0].split("\n")[0], "Resolved, closing.")
+
+    def test_resolved_leaves_open_when_the_agent_removed_its_label_and_a_pull_request_refers(self):
+        self.handle(grafana(galert("aaaa00000000000d")))
+        self.stub.remove_label(100, "claude", "pc-dae-claude-agent[bot]")
+        self.stub.pulls = [{"number": 7, "body": "Closes #100"}]
+        self.handle(grafana(galert("aaaa00000000000d", "resolved")))
+        self.assertEqual(self.stub.issues[0]["state"], "open")
+        self.assertNotIn("a human", self.stub.comments[100][0])
 
     def test_close_on_resolve_off(self):
         self.handle(grafana(galert("aaaa000000000006")))

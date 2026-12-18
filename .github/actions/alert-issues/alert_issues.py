@@ -11,7 +11,9 @@ githubdispatch Provider, send the events. For each alert in an event:
   the time it last fired, and how many times it has, rather than adding another, otherwise comments that it is still
   firing. The agent ignores its own App's comments, and edits to comments don't start it.
 - resolved, an open issue: comments that it has resolved and closes the issue, unless an open pull request refers to
-  the issue, the agent's label has been removed, so a human is looking at it, or closing is turned off.
+  the issue, a human removed the agent's label, so a human is looking at it, or closing is turned off. When the agent,
+  or another App, removed its own label, to hand the issue to a human for a fix outside the repositories, e.g.
+  unsealing Vault, the alert resolving shows that fix has been made, so it closes the issue.
 - resolved, no open issue: nothing.
 
 It opens no new issue while MAX_OPEN_ISSUES alert issues are open, so an alert storm can't flood the agent.
@@ -310,6 +312,18 @@ class GitHub:
             items, _ = self.request("GET", m.group(1))
         return (items or [None])[-1]
 
+    def label_removed_by_human(self, number, label):
+        """Whether the last removal of the label from the issue was by a human, not by an App such as the agent. True
+        when no removal is found, e.g. the issue was opened without it, so the issue is left to a human."""
+        removed = None
+        for e in self.paged(f"/issues/{number}/events?per_page=100"):
+            if e.get("event") == "unlabeled" and (e.get("label") or {}).get("name") == label:
+                removed = e
+        if removed is None:
+            return True
+        actor = removed.get("actor") or {}
+        return actor.get("type") != "Bot" and not (actor.get("login") or "").endswith("[bot]")
+
     def open_prs_referring_to(self, number):
         ref = re.compile(rf"#{number}\b|/issues/{number}\b")
         return [p for p in self.paged("/pulls?state=open&per_page=100") if ref.search(p.get("body") or "")]
@@ -338,7 +352,7 @@ def issue_body(alert, previous):
         "here. Alerts are a guide: if it is transient, already being fixed or not worth a change, say so. If it needs a",
         "human rather than you, say so and remove the agent's label. The comments the alert workflow adds below are",
         "status updates: it comments while the alert is still firing, and closes this issue when the alert resolves,",
-        "unless an open pull request refers to it or the agent's label has been removed.",
+        "unless an open pull request refers to it or a human has removed the agent's label.",
         "",
         alert.details,
     ]
@@ -478,8 +492,10 @@ def handle(event, gh, alert_label, agent_label, close_on_resolve, max_open=10, g
             reasons = []
             if not close_on_resolve:
                 reasons.append("closing on resolve is turned off")
-            if agent_label not in labels:
-                reasons.append(f"the `{agent_label}` label has been removed, so a human is looking at it")
+            handed_over = agent_label not in labels
+            if handed_over and gh.label_removed_by_human(n, agent_label):
+                reasons.append(f"a human removed the `{agent_label}` label, so a human is looking at it")
+                handed_over = False
             prs = gh.open_prs_referring_to(n)
             if prs:
                 reasons.append("open pull requests refer to it: " + ", ".join(f"#{p['number']}" for p in prs))
@@ -488,7 +504,11 @@ def handle(event, gh, alert_label, agent_label, close_on_resolve, max_open=10, g
                 gh.request("POST", f"/issues/{n}/comments", {"body": comment_body(heading, alert)})
                 actions.append(("resolved", alert.fingerprint, n))
             else:
-                gh.request("POST", f"/issues/{n}/comments", {"body": comment_body("Resolved, closing.", alert)})
+                heading = "Resolved, closing."
+                if handed_over:
+                    heading = (f"Resolved, closing. The agent removed the `{agent_label}` label for a human to act, the "
+                               "alert resolving shows that has been done.")
+                gh.request("POST", f"/issues/{n}/comments", {"body": comment_body(heading, alert)})
                 gh.request("PATCH", f"/issues/{n}", {"state": "closed", "state_reason": "completed"})
                 del open_issues[alert.fingerprint]
                 open_count -= 1

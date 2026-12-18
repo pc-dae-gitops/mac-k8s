@@ -248,7 +248,9 @@ them like this:
    - comment with your diagnosis, when it needs no change, e.g. it was transient and has cleared
    - when no repository change fixes it, e.g. it needs a human to change the cluster or a cloud resource, comment
      with your diagnosis and the commands for a human to run, remove the `claude` label with
-     `gh issue edit <number> --remove-label claude` and say why, so a human takes it
+     `gh issue edit <number> --remove-label claude` and say why, so a human takes it. The alert workflow still
+     closes the issue when the alert resolves, as that shows the human's fix worked, it leaves it open only when a
+     human removed the label
 5. Never silence an alert, or change or remove an alert rule or its threshold, to make an issue go away. When you think
    a rule is wrong, say why in a comment, and leave the change to a human.
 

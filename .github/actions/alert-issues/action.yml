@@ -22,7 +22,7 @@ inputs:
     required: false
     default: claude
   close-on-resolve:
-    description: Close an alert's issue when it resolves, unless an open pull request refers to it or the agent's label has been removed
+    description: Close an alert's issue when it resolves, unless an open pull request refers to it or a human removed the agent's label
     required: false
     default: "true"
   max-open-issues:
