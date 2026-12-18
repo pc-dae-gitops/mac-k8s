@@ -453,8 +453,9 @@ Grafana alerts and Flux reconcile failures become issues for the agent, which di
 [`alerts/README.md`](alerts/README.md). Grafana does the detection and the raise, repeat and resolve timing. Its webhook
 contact points, provisioned by pc-dae/observability's grafana chart, and Flux's `githubdispatch` provider send `repository_dispatch` events straight to the configuration
 repository of the cluster an alert is about, chosen by its `cluster` label, whose alerts workflow calls
-`.github/workflows/alert-issues.yaml`. That opens an issue there with the agent's App for a new alert, comments while it
-is still firing and closes the issue when it resolves. The agent there diagnoses it, and raises issues on other
+`.github/workflows/alert-issues.yaml`. That opens an issue there with the agent's App for a new alert, keeps a still
+firing comment up to date with when it last fired, adding a new one only when someone has commented since, and closes
+the issue when it resolves. The agent there diagnoses it, and raises issues on other
 repositories when the fix belongs there.
 
 ### Where the runners run

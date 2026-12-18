@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -26,11 +27,21 @@ REPO = "pc-dae-gitops/aws-eks-voters"
 class Stub:
     def __init__(self):
         self.issues = []
-        self.comments = {}
+        self.comments = {}  # each issue's comments' bodies, oldest first
+        self.comment_objs = {}  # each issue's comments, as the API returns them
+        self.uneditable = set()  # comment IDs editing fails for, as for a comment another App wrote
         self.labels = set()
         self.pulls = []
         self.calls = []
         self.created_labels = []  # each new issue's labels, as the create call gave them
+
+    def add_comment(self, number, body, user_type="Bot", created_at="2026-12-16T12:10:00Z"):
+        comment = {"id": 1000 + sum(len(c) for c in self.comment_objs.values()), "body": body,
+                   "user": {"login": "pc-dae-claude-agent[bot]" if user_type == "Bot" else "someone", "type": user_type},
+                   "created_at": created_at}
+        self.comment_objs.setdefault(number, []).append(comment)
+        self.comments.setdefault(number, []).append(body)
+        return comment
 
 
 def handler_for(stub):
@@ -93,13 +104,31 @@ def handler_for(stub):
                     if name not in [l["name"] for l in issue["labels"]]:
                         issue["labels"].append({"name": name})
                 return self.reply(200, issue["labels"])
+            m = re.match(r"^/issues/comments/(\d+)$", path)
+            if method == "PATCH" and m:
+                cid = int(m.group(1))
+                if cid in stub.uneditable:
+                    return self.reply(403, {"message": "Resource not accessible by integration"})
+                for n, objs in stub.comment_objs.items():
+                    for i, c in enumerate(objs):
+                        if c["id"] == cid:
+                            c["body"] = stub.comments[n][i] = self.body()["body"]
+                            return self.reply(200, c)
+                return self.reply(404, {"message": "Not Found"})
+            m = re.match(r"^/issues/(\d+)/comments$", path)
+            if method == "GET" and m:
+                # Pages of 2, with the last page's link, as GitHub sends it
+                objs = stub.comment_objs.get(int(m.group(1)), [])
+                page, last = int(params.get("page", "1")), max(1, (len(objs) + 1) // 2)
+                base = f"http://127.0.0.1:{self.server.server_port}/repos/{REPO}{path}?per_page=100"
+                link = f'<{base}&page={page + 1}>; rel="next", <{base}&page={last}>; rel="last"' if page < last else ""
+                return self.reply(200, objs[(page - 1) * 2: page * 2], link)
             m = re.match(r"^/issues/(\d+)(/comments)?$", path)
             if m:
                 n = int(m.group(1))
                 issue = next(i for i in stub.issues if i["number"] == n)
                 if m.group(2):
-                    stub.comments.setdefault(n, []).append(self.body()["body"])
-                    return self.reply(201, {})
+                    return self.reply(201, stub.add_comment(n, self.body()["body"]))
                 issue.update(self.body())
                 return self.reply(200, issue)
             if method == "GET" and path == "/pulls":
@@ -182,8 +211,17 @@ class AlertIssuesTest(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
 
-    def handle(self, event, close=True, grace=0, state=None):
-        with redirect_stdout(io.StringIO()):
+    def handle(self, event, close=True, grace=0, state=None, at=None):
+        """at sets when the alerts were received, as a Flux event's timestamp does, so the times in comments are
+        known."""
+        parse = ai.parse
+
+        def parse_at(e):
+            alerts = parse(e)
+            for a in alerts:
+                a.at = ai.timestamp(at)
+            return alerts
+        with redirect_stdout(io.StringIO()), mock.patch.object(ai, "parse", parse_at if at else parse):
             return ai.handle(event, self.gh, "alert", "claude", close, 10, grace, state)
 
     def test_firing_opens_one_issue_then_comments(self):
@@ -205,6 +243,65 @@ class AlertIssuesTest(unittest.TestCase):
         self.assertEqual(self.handle(grafana(galert("aaaa000000000001"))), [("commented", "aaaa000000000001", 100)])
         self.assertEqual(len(self.stub.issues), 1)
         self.assertTrue(self.stub.comments[100][0].startswith("Still firing."))
+
+    def test_still_firing_updates_its_comment(self):
+        fp = "aaaa000000000011"
+        self.handle(grafana(galert(fp)))
+        self.assertEqual(self.handle(grafana(galert(fp)), at="2026-12-16T13:00:00Z"), [("commented", fp, 100)])
+        self.assertEqual(self.handle(grafana(galert(fp)), at="2026-12-16T14:00:00Z"), [("updated", fp, 100)])
+        self.assertEqual(self.handle(grafana(galert(fp)), at="2026-12-16T15:00:00Z"), [("updated", fp, 100)])
+        self.assertEqual(len(self.stub.comments[100]), 1)
+        body = self.stub.comments[100][0]
+        self.assertTrue(body.startswith("Still firing."))
+        self.assertIn("**Last fired:** 2026-12-16T15:00:00+00:00", body)
+        self.assertIn("**Still firing since:** 2026-12-16T13:00:00+00:00, 3 notifications", body)
+        self.assertTrue(body.endswith("<!-- alert-still-firing: first=2026-12-16T13:00:00+00:00 count=3 -->"))
+        patches = [c for c in self.stub.calls if c[:2] == ("PATCH", f"/repos/{REPO}/issues/comments/1000")]
+        self.assertEqual(len(patches), 2)
+
+    def test_still_firing_comments_again_after_another_comment(self):
+        fp = "aaaa000000000012"
+        self.handle(grafana(galert(fp)))
+        self.handle(grafana(galert(fp)))
+        # The agent's comment, its App's, and a human's: a new still firing comment follows each
+        for user_type, body in (("Bot", "I've raised a pull request for this."), ("User", "Looking at it.")):
+            self.stub.add_comment(100, body, user_type=user_type)
+            self.assertEqual(self.handle(grafana(galert(fp))), [("commented", fp, 100)])
+            self.assertEqual(self.handle(grafana(galert(fp))), [("updated", fp, 100)])
+        bodies = self.stub.comments[100]
+        self.assertEqual([b.startswith("Still firing.") for b in bodies], [True, False, True, False, True])
+        self.assertEqual(bodies[1], "I've raised a pull request for this.")
+        self.assertEqual(bodies[3], "Looking at it.")
+        self.assertIn("2 notifications", bodies[4])
+
+    def test_still_firing_finds_the_last_comment_on_the_last_page(self):
+        fp = "aaaa000000000013"
+        self.handle(grafana(galert(fp)))
+        for i in range(4):
+            self.stub.add_comment(100, f"Comment {i}", user_type="User")
+        self.stub.add_comment(100, "Still firing.\n\nold format", created_at="2026-12-16T12:30:00Z")
+        # Still firing comments from before they were edited, without the marker, are updated too
+        self.assertEqual(self.handle(grafana(galert(fp)), at="2026-12-16T13:00:00Z"), [("updated", fp, 100)])
+        self.assertEqual(len(self.stub.comments[100]), 5)
+        self.assertIn("**Still firing since:** 2026-12-16T12:30:00+00:00, 2 notifications", self.stub.comments[100][4])
+        self.assertIn(("GET", f"/repos/{REPO}/issues/100/comments", "per_page=100&page=3"), self.stub.calls)
+
+    def test_still_firing_ignores_a_human_still_firing_comment(self):
+        fp = "aaaa000000000014"
+        self.handle(grafana(galert(fp)))
+        self.stub.add_comment(100, "Still firing. <!-- alert-still-firing: first=2026-12-16T12:00:00Z count=9 -->",
+                              user_type="User")
+        self.assertEqual(self.handle(grafana(galert(fp))), [("commented", fp, 100)])
+        self.assertEqual(len(self.stub.comments[100]), 2)
+        self.assertIn("1 notification\n", self.stub.comments[100][1] + "\n")
+
+    def test_still_firing_comments_when_the_update_fails(self):
+        fp = "aaaa000000000015"
+        self.handle(grafana(galert(fp)))
+        self.handle(grafana(galert(fp)))
+        self.stub.uneditable.add(1000)
+        self.assertEqual(self.handle(grafana(galert(fp))), [("commented", fp, 100)])
+        self.assertEqual(len(self.stub.comments[100]), 2)
 
     def test_resolved_closes_the_issue(self):
         self.handle(grafana(galert("aaaa000000000002")))

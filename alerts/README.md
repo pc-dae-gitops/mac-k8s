@@ -28,10 +28,11 @@ Flux notification-controller ──githubdispatch, to its own cluster's reposito
 - **Flux** reports failed reconciliations directly, with no metrics needed. It has no pending period, so the workflow
   gives a Flux object a grace period before raising its issue, see below.
 - **The workflow** turns each alert into an issue on the repository the event was sent to: it opens one for a new
-  alert, comments while the alert is still firing, and closes the issue when it resolves.
+  alert, keeps one comment up to date with when it last fired while the alert is still firing, and closes the issue
+  when it resolves.
 - **The agent** does the diagnosis, and decides what to do: fix the configuration, or raise an issue on the repository
   the fix belongs in, e.g. an application's. Its workflow starts on issues its own App opens, and ignores its App's
-  later comments and closing, so the status updates don't restart it.
+  later comments, edits to comments and closing, so the status updates don't restart it.
 
 ## Which repository an alert goes to
 
@@ -87,7 +88,7 @@ the search API, which lags.
 | --- | --- | --- |
 | firing, a Flux object in its grace period | none | Records when it was first seen, nothing else |
 | firing | none | Opens an issue labelled `alert`, with the alert's labels, annotations, values and links, and a link to the last closed issue for the same alert, then adds the `claude` label. Adding it after, as `raise-issue` does, starts the agent on the issue being opened: the agent's workflow ignores its own App adding a label |
-| firing | yes | Comments "Still firing." |
+| firing | yes | When the issue's most recent comment is the workflow's "Still firing." comment, edits it with the time the alert last fired, when it started firing again and how many notifications it has had, and the latest details, rather than adding another. Otherwise, e.g. the agent or a human has commented since, comments "Still firing.", so the latest status always follows the discussion. A still firing comment is the workflow App's comment that starts "Still firing.", or holds its `alert-still-firing` marker. When the edit fails it comments instead |
 | resolved | yes | Comments and closes it, unless an open pull request refers to the issue, the `claude` label has been removed, so a human is looking at it, or `close-on-resolve` is false. Then it comments and leaves the issue open |
 | resolved | none | Nothing |
 
