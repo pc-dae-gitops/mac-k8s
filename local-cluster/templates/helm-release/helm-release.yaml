@@ -7,6 +7,10 @@
 # passed as global.corp values, see the observability repository's lib/obs-lib. Charts that don't use them ignore them.
 # Values precedence, lowest first: the chart's values.yaml, the valuesFiles in order, the clusterType and global.corp
 # values, the <release>-values ConfigMap, e.g. from local-cluster/apps/config/<app> in the cluster repository, and the values in apps.yaml
+# releaseDisableWait, the release's disableWait, true for a wrapper chart such as local-cluster/apps/arc-runners/chart:
+# Helm doesn't wait for what the release deploys, so a wrapper's install or upgrade doesn't hold a helm-controller worker
+# until the HelmReleases it deploys are Ready, which they can't be when the wrappers hold every worker, issue #91. Those
+# HelmReleases report their own Ready condition
 apiVersion: helm.toolkit.fluxcd.io/v2
 kind: HelmRelease
 metadata:
@@ -19,10 +23,12 @@ spec:
   releaseName: ${releaseName}
   install:
     crds: CreateReplace
+    disableWait: ${releaseDisableWait:=false}
     remediation:
       retries: -1
   upgrade:
     crds: CreateReplace
+    disableWait: ${releaseDisableWait:=false}
     remediation:
       retries: -1
       remediateLastFailure: true

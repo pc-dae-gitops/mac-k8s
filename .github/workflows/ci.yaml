@@ -35,6 +35,7 @@ jobs:
       alert_issues: ${{ steps.changes.outputs.alert_issues }}
       terraform: ${{ steps.changes.outputs.terraform }}
       commit_status: ${{ steps.changes.outputs.commit_status }}
+      helm_release_wait: ${{ steps.changes.outputs.helm_release_wait }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -142,6 +143,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: bin/ci-commit-status.sh
+
+  # The app HelmReleases' disableWait and the FluxInstance's size, see bin/ci-helm-release-wait.sh
+  helm-release-wait:
+    needs: changes
+    if: needs.changes.outputs.helm_release_wait == 'true'
+    runs-on: ${{ format('{0}pc-dae-gitops-mac-k8s-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '') }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: bin/ci-helm-release-wait.sh
 
   # The Terraform modules tofu-controller applies, e.g. the EKS target cluster's, see bin/ci-terraform.sh
   terraform:

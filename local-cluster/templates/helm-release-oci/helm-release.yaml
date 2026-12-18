@@ -11,10 +11,12 @@ spec:
   releaseName: ${releaseName}
   install:
     crds: CreateReplace
+    disableWait: ${releaseDisableWait:=false}
     remediation:
       retries: -1
   upgrade:
     crds: CreateReplace
+    disableWait: ${releaseDisableWait:=false}
     remediation:
       retries: -1
       remediateLastFailure: true

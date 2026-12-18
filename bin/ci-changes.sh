@@ -17,10 +17,13 @@
 # commit_status is Flux's github commit status Providers and their credentials, bin/ci-commit-status.sh: their manifests,
 # local-cluster/bases/flux/alerts.yaml, local-cluster/templates/namespace and local-cluster/resourcesets/apps.yaml, the
 # script that writes their Vault key, bin/secrets.sh, its Vault policies, bin/lib.sh, and bin/test/eso-template.
+# helm_release_wait is the app HelmReleases' disableWait and the FluxInstance's size, bin/ci-helm-release-wait.sh: the
+# apps ResourceSet, local-cluster/resourcesets/apps.yaml, its HelmRelease templates, local-cluster/templates/helm-release*,
+# and resources/flux-instance.yaml.
 # arc_runner_build is for the CD workflow, .github/workflows/cd.yaml, which builds and pushes the arc-runner image when
 # images/arc-runner or cd.yaml changes, but not for a change to the CI scripts, which doesn't change the image.
 # Usage: bin/ci-changes.sh <base commit> [<head commit>]
-# Version: 1.14
+# Version: 1.15
 
 set -euo pipefail
 
@@ -53,3 +56,4 @@ echo "alert_issues=$(check '^(\.github/actions/alert-issues/|\.github/workflows/
 echo "terraform=$(check '^(terraform/|local-cluster/targets/eks/infra/|resources/eks-config\.yaml$)')"
 echo "arc_runner_build=$(changed '^(images/arc-runner/|\.github/workflows/cd\.yaml$)')"
 echo "commit_status=$(check '^(local-cluster/bases/flux/alerts\.yaml$|local-cluster/templates/namespace/|local-cluster/resourcesets/apps\.yaml$|bin/secrets\.sh$|bin/lib\.sh$|bin/test/eso-template/)')"
+echo "helm_release_wait=$(check '^(local-cluster/resourcesets/apps\.yaml$|local-cluster/templates/helm-release[^/]*/|resources/flux-instance\.yaml$)')"

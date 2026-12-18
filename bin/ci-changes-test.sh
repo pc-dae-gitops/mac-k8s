@@ -2,7 +2,7 @@
 
 # Tests bin/ci-changes.sh on commits in a scratch git repository, checking its output for each kind of change.
 # Usage: bin/ci-changes-test.sh
-# Version: 1.12
+# Version: 1.13
 
 set -euo pipefail
 
@@ -39,11 +39,12 @@ function expect() {
 }
 
 function outputs() {
-    # terraform, the ninth argument, is printed before arc_runner_build, commit_status, the tenth, after it. They
-    # default to false, so the cases written before they were added are unchanged
-    local build="${8}" terraform="${9:-false}" commit_status="${10:-false}"
-    printf 'arc_runners_chart=%s\narc_runner_image=%s\nkind=%s\nworkflows=%s\nclaude_actions=%s\nci_scripts=%s\nalert_issues=%s\nterraform=%s\narc_runner_build=%s\ncommit_status=%s' \
-        "$1" "$2" "$3" "$4" "$5" "$6" "$7" "${terraform}" "${build}" "${commit_status}"
+    # terraform, the ninth argument, is printed before arc_runner_build, commit_status, the tenth, and
+    # helm_release_wait, the eleventh, after it. They default to false, so the cases written before they were added are
+    # unchanged
+    local build="${8}" terraform="${9:-false}" commit_status="${10:-false}" helm_release_wait="${11:-false}"
+    printf 'arc_runners_chart=%s\narc_runner_image=%s\nkind=%s\nworkflows=%s\nclaude_actions=%s\nci_scripts=%s\nalert_issues=%s\nterraform=%s\narc_runner_build=%s\ncommit_status=%s\nhelm_release_wait=%s' \
+        "$1" "$2" "$3" "$4" "$5" "$6" "$7" "${terraform}" "${build}" "${commit_status}" "${helm_release_wait}"
 }
 
 base="$(commit README.md)"
@@ -102,7 +103,7 @@ expect "${base}" "${head}" "$(outputs false false false true false false false f
 
 base="${head}"
 head="$(commit bin/ci-changes.sh)"
-expect "${base}" "${head}" "$(outputs true true true true true true true false true true)"
+expect "${base}" "${head}" "$(outputs true true true true true true true false true true true)"
 
 # The alert issues action, its workflow and alerts/, the action is also a Claude action and a workflow change
 base="${head}"
@@ -133,7 +134,15 @@ expect "${base}" "${head}" "$(outputs false false false false false false true f
 
 base="${head}"
 head="$(commit local-cluster/resourcesets/apps.yaml local-cluster/core/charts/crc/release.yaml)"
-expect "${base}" "${head}" "$(outputs false false false false false false true false false true)"
+expect "${base}" "${head}" "$(outputs false false false false false false true false false true true)"
+
+# The app HelmRelease templates and the FluxInstance's size, issue #91
+for file in local-cluster/templates/helm-release/helm-release.yaml local-cluster/templates/helm-release-oci/helm-release.yaml \
+        local-cluster/templates/helm-release-helm/helm-release.yaml resources/flux-instance.yaml; do
+    base="${head}"
+    head="$(commit "${file}")"
+    expect "${base}" "${head}" "$(outputs false false false false false false false false false false true)"
+done
 
 # Flux's github commit status Providers and their ExternalSecrets, issue #86
 for file in local-cluster/bases/flux/alerts.yaml local-cluster/templates/namespace/alerts.yaml; do
@@ -174,8 +183,8 @@ head="$(commit bin/ns-list.sh)"
 expect "${base}" "${head}" "$(outputs false false false false false false false false)"
 
 # A new branch's push, with no base, checks everything in the repository
-expect 0000000000000000000000000000000000000000 "${head}" "$(outputs true true true true true true true true true true)"
-expect 1111111111111111111111111111111111111111 "${head}" "$(outputs true true true true true true true true true true)"
+expect 0000000000000000000000000000000000000000 "${head}" "$(outputs true true true true true true true true true true true)"
+expect 1111111111111111111111111111111111111111 "${head}" "$(outputs true true true true true true true true true true true)"
 
 if [[ "${failures}" -gt 0 ]]; then
     echo "${failures} test(s) failed" >&2

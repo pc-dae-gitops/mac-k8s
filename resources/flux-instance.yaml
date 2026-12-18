@@ -20,9 +20,12 @@ spec:
     - image-automation-controller
   cluster:
     type: ${FLUX_CLUSTER_TYPE}
-    # medium runs 10 concurrent reconciles per controller. The core addon HelmReleases wait for the HelmReleases their
-    # charts deploy, so with small's 5 they can occupy every helm-controller worker and the inner releases never run
-    size: medium
+    # large runs 20 concurrent reconciles per controller. The core addon HelmReleases wait for the HelmReleases their
+    # charts deploy, so with small's 5 they could occupy every helm-controller worker and the inner releases never run.
+    # medium's 10 were reached too, by an EKS cluster's 10 arc-runners wrapper releases upgrading at once, issue #91.
+    # The arc-runners wrappers no longer wait, see disableWait in local-cluster/resourcesets/apps.yaml, and the headroom
+    # covers the core addons and clusters that add more scale sets
+    size: large
     multitenant: false
     networkPolicy: true
     domain: "cluster.local"
