@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+
+# Waits for the Claude agent's runs still going on an approved pull request, or on the issues it closes, to finish, for
+# the merge job in .github/workflows/claude-agent.yaml, so a merge doesn't close an issue while the agent is still
+# answering a comment on it, or still pushing to the pull request. A run that is going is one whose status comment, see
+# agent-status, has no handled-through time yet and whose workflow run isn't complete. Ignores the merge job's own run,
+# GITHUB_RUN_ID. A run still queued behind the agent's concurrency group has no status comment yet, it runs after the
+# merge, on the closed issue, and answers there.
+# When a run is still going at the deadline, it comments on the pull request and the pull request isn't merged.
+# usage: wait-agent-runs <pull request number>
+# Exit status: 0 no agent run is going, 1 one still was at the deadline, 2 a usage error.
+# Environment: GITHUB_REPOSITORY, GH_TOKEN, a token that can read actions and issues and write pull request comments,
+# CLAUDE_AGENT_BOT, the agent's login, GITHUB_RUN_ID, the merge job's run, APPROVER, who approved, DEADLINE, the time
+# to give up, in seconds since the epoch, or WAIT_MINUTES (60) from now, and POLL_SECONDS (30).
+# Version: 1.0
+
+set -euo pipefail
+
+if [[ $# -ne 1 || ! "$1" =~ ^[0-9]+$ ]]; then
+    echo "usage: wait-agent-runs <pull request number>" >&2
+    exit 2
+fi
+pr="$1"
+repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is not set}"
+bot="${CLAUDE_AGENT_BOT:?CLAUDE_AGENT_BOT is not set}"
+own_run="${GITHUB_RUN_ID:-}"
+approver="${APPROVER:+@${APPROVER}}"
+approver="${approver:-A human}"
+poll_seconds="${POLL_SECONDS:-30}"
+deadline="${DEADLINE:-$(($(date +%s) + ${WAIT_MINUTES:-60} * 60))}"
+marker="<!-- claude-agent-status"
+
+numbers="${pr}"
+for issue in $(gh pr view "${pr}" --repo "${repo}" --json closingIssuesReferences \
+    --jq '.closingIssuesReferences[].number'); do
+    numbers="${numbers} ${issue}"
+done
+
+# Prints "<number> <run id>" for each agent run going on the pull request or its issues
+function going() {
+    local number id status
+    for number in ${numbers}; do
+        # The agent's own status comments that haven't been edited to say the run finished
+        for id in $(gh api --paginate "repos/${repo}/issues/${number}/comments?per_page=100" --jq \
+            ".[] | select(.user.login == \"${bot}\") | .body | select(startswith(\"${marker}\")) |
+              select(contains(\"handled-through=\") | not) | capture(\"run=(?<id>[0-9]+)\").id" | sort -u); do
+            [[ "${id}" == "${own_run}" ]] && continue
+            status="$(gh api "repos/${repo}/actions/runs/${id}" --jq .status 2> /dev/null || echo unknown)"
+            # A run that can't be read, e.g. deleted, isn't waited for
+            if [[ "${status}" != completed && "${status}" != unknown ]]; then
+                echo "${number} ${id}"
+            fi
+        done
+    done
+}
+
+while true; do
+    runs="$(going)"
+    if [[ -z "${runs}" ]]; then
+        echo "No agent run is going on #${numbers// /, #}"
+        exit 0
+    fi
+    if [[ "$(date +%s)" -ge "${deadline}" ]]; then
+        break
+    fi
+    while read -r number id; do
+        echo "Waiting for the agent's run ${id} on #${number}"
+    done <<< "${runs}"
+    sleep "${poll_seconds}"
+done
+
+list="$(while read -r number id; do
+    echo "- #${number}: ${GITHUB_SERVER_URL:-https://github.com}/${repo}/actions/runs/${id}"
+done <<< "${runs}")"
+printf '%s approved #%s, but it wasn'"'"'t merged, as the Claude agent was still working on it, or on the issue it closes:\n\n%s\n\nApprove again once the agent has finished, or merge it yourself.\n' \
+    "${approver}" "${pr}" "${list}" |
+    gh pr comment "${pr}" --repo "${repo}" --body-file - > /dev/null || echo "wait-agent-runs: couldn't comment on #${pr}" >&2
+echo "::warning::The agent was still working on #${pr} or its issues at the deadline, #${pr} wasn't merged"
+exit 1

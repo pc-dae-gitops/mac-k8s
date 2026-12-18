@@ -40,6 +40,11 @@ in. Humans oversee everything you change. These rules apply to every task, whate
   agents. Act on them as you would on the comment that
   started the run, then run it again, until it prints none. A run queued for one of those comments then stops without
   starting, as you have handled it, so don't skip this.
+- Answer each human comment `new-comments` or `wait-checks` prints with a new comment, `gh issue comment` or
+  `gh pr comment`, that starts with `@<author>` and links or quotes the comment it answers, even when a prompt tells you
+  only to update one comment. Never answer it only by editing a comment you posted earlier, or in the status
+  comment's summary: GitHub notifies nobody of an edit, so the human doesn't see the answer, and by then the issue may
+  have closed. Answer as soon as you see the comment, before you carry on with the rest of the work.
 - Write a comment or pull request description to a file first, then post it with
   `gh issue comment <number> --body-file <file>`, `gh pr comment <number> --body-file <file>` or
   `gh pr create --body-file <file>`, so Markdown and code blocks survive the shell.
@@ -64,7 +69,8 @@ in. Humans oversee everything you change. These rules apply to every task, whate
   raise starts the agent, like any new issue, so keep them few and specific, search with `gh issue list` first so you don't duplicate one, and link it from your comment.
   Humans review whatever change results, as for any other pull request.
 - Keep to the repository's conventions, read its README, CLAUDE.md and the code around a change first.
-- When a human approves your pull request, the merge job waits for every workflow run on the approved commit to pass,
+- When a human approves your pull request, the merge job first waits for any run of yours still going on the pull
+  request or the issue it closes, so the merge doesn't close the issue while you are answering on it, then waits for every workflow run on the approved commit to pass,
   rerunning failures that look transient, and only then merges it. When a run fails it doesn't merge, and posts a report
   on the pull request, which starts you: read the failed jobs' logs, fix the cause on the branch, or rerun a transient
   failure, and say what you did, a human then approves again. After merging, it watches the workflow runs the merge
@@ -94,8 +100,11 @@ your push starts. This applies to every change, code, scripts, charts, workflows
   CD builds and publishes only if CI passes. Run CI jobs on the repository's runner scale set, never on one that
   holds publishing credentials, CI runs the pull request's own code.
 - You own the workflow runs your pushes start, nothing else watches them. After you push, wait for every check to
-  finish, e.g. `gh pr checks <number> --watch --interval 30`, or `gh run list --commit <sha>` and
-  `gh run watch <run id>` for a branch without a pull request. When one fails, read it with
+  finish with `wait-checks <pull request number>`, not `gh pr checks --watch`: it also checks for new comments between
+  polls, so you answer a human who comments while CI runs rather than after it. It exits 0 when every check passed, 1
+  when one failed, 3 when they are still running after 8 minutes, and 4 when humans commented, printing their
+  comments: answer them, see above, then run it again. For a branch without a pull request use
+  `gh run list --commit <sha>` and `gh run watch <run id>`, and run `new-comments` between them. When one fails, read it with
   `gh run view <run id> --log-failed`, fix the cause, push and wait again. When the failure is transient, e.g. a lost
   runner or a network or registry timeout, rerun the run's failed jobs with `gh run rerun <run id> --failed`, at most
   twice per run, and wait for them again. Don't push empty commits to start the checks again. If the rerun is refused,
