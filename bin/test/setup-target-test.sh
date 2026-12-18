@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 
 # Tests remove_target_deploy in lib.sh, which setup.sh runs without --target, so Flux doesn't deploy a target cluster
-# an earlier setup.sh --target set up. A stub kubectl returns the CRDs and Terraform objects each case needs.
+# an earlier setup.sh --target set up, and resume_target_infra, which eks-target.sh --finish runs, so a target cluster
+# eks-teardown.sh destroyed is created again. A stub kubectl returns the objects each case needs.
 # usage: bin/test/setup-target-test.sh
 
 set -euo pipefail
@@ -112,8 +113,82 @@ sed -n '/^if \[ -n "\$target" \]; then$/,/^fi$/p' "${SETUP}" | grep -A3 '^else$'
   grep -q '^  remove_target_deploy "${target_path}/flux"$' ||
   fail "setup.sh: expected remove_target_deploy in the else branch of an if [ -n \"\$target\" ] block"
 
+# resume_target_infra: a second stub kubectl. STUB_KS: absent, or the eks-infra Kustomization's spec.suspend, STUB_DELETING:
+# the eks Terraform object's deletionTimestamp, empty if it isn't being deleted
+mkdir -p "${test_dir}/resume-stubs"
+cat > "${test_dir}/resume-stubs/kubectl" <<'EOT'
+#!/usr/bin/env bash
+echo "$*" >> "${STUB_LOG}"
+case "$*" in
+  "get kustomizations.kustomize.toolkit.fluxcd.io eks-infra -n flux-system")
+    [ "${STUB_KS}" != "absent" ] || { echo "not found" >&2; exit 1; } ;;
+  "get kustomizations.kustomize.toolkit.fluxcd.io eks-infra -n flux-system -o jsonpath={.spec.suspend}")
+    echo -n "${STUB_KS}" ;;
+  "get terraforms.infra.contrib.fluxcd.io eks -n flux-system --ignore-not-found -o jsonpath={.metadata.deletionTimestamp}")
+    echo -n "${STUB_DELETING:-}" ;;
+  "patch kustomizations.kustomize.toolkit.fluxcd.io eks-infra -n flux-system --type merge -p "*) ;;
+  *) echo "unexpected kubectl $*" >&2; exit 1 ;;
+esac
+EOT
+chmod +x "${test_dir}/resume-stubs/kubectl"
+
+# run_resume <eks-infra spec.suspend, or absent> [<eks Terraform object's deletionTimestamp>]
+function run_resume() {
+  local status=0
+  rm -f "${test_dir}/kubectl.log"
+  touch "${test_dir}/kubectl.log"
+  PATH="${test_dir}/resume-stubs:${PATH}" STUB_LOG="${test_dir}/kubectl.log" STUB_KS="${1}" STUB_DELETING="${2:-}" \
+    bash -c 'set -euo pipefail; source "$1"; resume_target_infra eks' _ "${LIB}" > "${test_dir}/output" 2>&1 || status=$?
+  return ${status}
+}
+
+function resumed() {
+  grep -q '^patch kustomizations.kustomize.toolkit.fluxcd.io eks-infra -n flux-system --type merge -p {"spec":{"suspend":false}}$' \
+    "${test_dir}/kubectl.log"
+}
+
+echo "Test: resume_target_infra resumes eks-infra when eks-teardown.sh left it suspended"
+if run_resume true; then
+  resumed || fail "suspended: eks-infra should be resumed"
+  grep -q "Resuming the eks-infra Kustomization" "${test_dir}/output" || fail "suspended: expected a message"
+else
+  fail "suspended: resume_target_infra failed"; cat "${test_dir}/output" >&2
+fi
+
+echo "Test: resume_target_infra leaves eks-infra alone when it isn't suspended"
+for suspend in false ""; do
+  if run_resume "${suspend}"; then
+    resumed && fail "suspend '${suspend}': eks-infra should not be patched"
+  else
+    fail "suspend '${suspend}': resume_target_infra failed"; cat "${test_dir}/output" >&2
+  fi
+done
+
+echo "Test: resume_target_infra does nothing before Flux has created eks-infra"
+if run_resume absent; then
+  resumed && fail "no eks-infra: nothing should be patched"
+else
+  fail "no eks-infra: resume_target_infra failed"; cat "${test_dir}/output" >&2
+fi
+
+echo "Test: resume_target_infra fails, without resuming, while a teardown is still deleting the eks Terraform object"
+if run_resume true "2026-12-18T14:56:06Z"; then
+  fail "being deleted: resume_target_infra should fail"
+else
+  resumed && fail "being deleted: eks-infra should not be resumed"
+  grep -q "still being deleted" "${test_dir}/output" || fail "being deleted: expected a message"
+fi
+
+echo "Test: eks-target.sh --finish resumes eks-infra before it waits for the eks Terraform object"
+EKS_TARGET="$(cd "${SCRIPT_DIR}/.." && pwd)/eks-target.sh"
+resume_line="$(grep -n '^  resume_target_infra eks$' "${EKS_TARGET}" | cut -d: -f1 || true)"
+wait_line="$(grep -n 'wait_for 2700 Ready terraforms.infra.contrib.fluxcd.io eks flux-system' "${EKS_TARGET}" | cut -d: -f1 || true)"
+if [ -z "${resume_line}" ] || [ -z "${wait_line}" ] || [ "${resume_line}" -ge "${wait_line}" ]; then
+  fail "eks-target.sh: expected resume_target_infra eks before the wait for the eks Terraform object"
+fi
+
 if [ "${failures}" -gt 0 ]; then
   echo "${failures} check(s) failed" >&2
   exit 1
 fi
-echo "All remove_target_deploy tests passed"
+echo "All remove_target_deploy and resume_target_infra tests passed"

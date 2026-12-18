@@ -833,6 +833,36 @@ function remove_target_deploy() {
   rm -f "${deploy}"
 }
 
+# setup.sh --target <type>: resume the <type>-infra Kustomization if it is suspended. eks-teardown.sh suspends it, so
+# Flux doesn't recreate the Terraform object it deletes, and while it is suspended Flux never creates the object, so
+# setup.sh would wait for it until it timed out. Fails if the Terraform object is still being deleted, i.e. a teardown
+# is still destroying the target cluster
+# Usage: resume_target_infra <type>
+function resume_target_infra() {
+  local type="${1:?usage: resume_target_infra <type>}" suspended deleting
+  local ks="${type}-infra"
+  # Flux hasn't created the Kustomization yet, e.g. target-deploy.yaml was only just pushed, it isn't suspended
+  if ! kubectl get kustomizations.kustomize.toolkit.fluxcd.io "${ks}" -n flux-system >/dev/null 2>&1; then
+    return
+  fi
+  suspended="$(kubectl get kustomizations.kustomize.toolkit.fluxcd.io "${ks}" -n flux-system \
+    -o jsonpath='{.spec.suspend}')"
+  if [ "${suspended}" != "true" ]; then
+    return
+  fi
+  deleting="$(kubectl get terraforms.infra.contrib.fluxcd.io "${type}" -n flux-system --ignore-not-found \
+    -o jsonpath='{.metadata.deletionTimestamp}')"
+  if [ -n "${deleting}" ]; then
+    echo "The ${type} Terraform object is still being deleted, since ${deleting}, a teardown is destroying the target" >&2
+    echo "cluster. Wait for it to finish, kubectl wait --for=delete terraforms.infra.contrib.fluxcd.io/${type} -n" >&2
+    echo "flux-system --timeout=45m, then run setup.sh --target ${type} again" >&2
+    return 1
+  fi
+  echo "Resuming the ${ks} Kustomization, suspended by eks-teardown.sh, so Flux creates the ${type} Terraform object"
+  kubectl patch kustomizations.kustomize.toolkit.fluxcd.io "${ks}" -n flux-system --type merge \
+    -p '{"spec":{"suspend":false}}' >/dev/null
+}
+
 function commit_and_push() {
   local message="${1:?usage: commit_and_push <message> <path>...}"
   shift

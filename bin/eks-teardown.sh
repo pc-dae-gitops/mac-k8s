@@ -13,7 +13,7 @@ function usage()
     echo "It first removes the RUNNER_PREFIX organisation variables, see runner-prefix.sh --remove, so jobs go back to the" >&2
     echo "kind cluster's runner scale sets" >&2
     echo "It suspends the eks-infra Kustomization, so Flux doesn't recreate the eks Terraform object, then deletes the" >&2
-    echo "object, tofu-controller destroys the AWS resources. Use flux resume kustomization eks-infra to recreate it" >&2
+    echo "object, tofu-controller destroys the AWS resources. setup.sh --target eks resumes it, recreating the cluster" >&2
     echo "  --debug: emmit debugging information" >&2
     echo "  --backend: also delete the Terraform state bucket and lock table, see aws-tf-backend.sh --delete" >&2
     echo "  --tls-skip: skip vault TLS verification, see aws-creds.sh" >&2

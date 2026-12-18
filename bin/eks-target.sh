@@ -123,6 +123,8 @@ target_kubeconfig="${HOME}/.kube/eks-${EKS_CLUSTER_NAME}.yaml"
 
 if [ "$finish" == "1" ]; then
   $SCRIPT_DIR/aws-creds.sh $debug_str $tls_str
+  # eks-teardown.sh leaves eks-infra suspended, Flux doesn't create the eks Terraform object until it is resumed
+  resume_target_infra eks
   if [ "$wait" == "0" ]; then
     exit
   fi

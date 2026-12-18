@@ -89,7 +89,7 @@ jobs:
           shellcheck bin/ci-changes.sh bin/test/*.sh bin/registry-gc.sh bin/mac-cleanup.sh bin/runner-prefix.sh
           shellcheck -s bash resources/kind-extras/host-data.sh resources/kind-extras/image-gc.sh
           # The older scripts have warnings, so only errors fail them
-          shellcheck -S error -s bash bin/kind-cluster.sh bin/deploy-apps.sh bin/aws-creds.sh bin/eks-teardown.sh resources/kind-extras/*.sh
+          shellcheck -S error -s bash bin/kind-cluster.sh bin/deploy-apps.sh bin/aws-creds.sh bin/eks-teardown.sh bin/eks-target.sh resources/kind-extras/*.sh
       - name: Render the kind configuration
         run: bin/test/kind-cluster-test.sh
       - name: Test setup.sh without --target
