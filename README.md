@@ -603,7 +603,12 @@ EKS cluster and its AWS account, read only, so it can diagnose alerts and failur
   `VAULT_POLICY`, that policy must grant them.
 - On the EKS cluster, the `aws-claude-*` scale sets need no keys: `EKS_CLAUDE_AGENT_NAMESPACES`, comma separated, the
   `eks` Terraform object's `claude_agent_namespaces`, gets a Pod Identity association for `claude-runner-sa` in each,
-  e.g. `claude-pc-dae-gitops-aws-eks-voters`. In-cluster is the target there, so leave `targetReader` off. Pod
+  e.g. `claude-pc-dae-gitops-aws-eks-voters`. By default it is the namespaces of the apps in the cluster repository's
+  `target-cluster/apps/inputs/apps.yaml` whose runners run as `claude-runner-sa`, `eks_claude_agent_namespaces` in
+  `bin/lib.sh`, so each agent's scale set gets the role, set it in `.envrc` to choose others, or empty for none.
+  `setup.sh --target eks` renders it into `local-cluster/flux/eks-config.yaml`, rerun it, or edit that file and push
+  it, after adding an agent's app. A pod only gets the role when it starts after its association exists, so the
+  "This run" of an agent that started before says it has no AWS credentials. In-cluster is the target there, so leave `targetReader` off. Pod
   Identity doesn't set the region, set `AWS_REGION` with `runner.extraEnv`.
 - The action's `target-access` adds the target cluster and the AWS account, region and role to the agent's "This
   run", and its policy says to use them read only, never to read Terraform state or secret values, and to make AWS
@@ -792,7 +797,7 @@ The EKS settings are set in the cluster repository's `.envrc`. The Terraform var
 | `EKS_NODE_MIN`, `EKS_NODE_MAX`, `EKS_NODE_DESIRED` | Node group size, the desired size is only used when the node group is created | `2`, `4` and `3` |
 | `EKS_NODE_AMI_RELEASE` | Node AMI release version, see [Node AMI](#node-ami) | The latest when the cluster is created |
 | `EKS_PUBLIC_ACCESS_CIDRS` | Comma separated CIDR blocks that can reach the Kubernetes API | This machine's public IP address, looked up each time `setup.sh --target eks` is run |
-| `EKS_CLAUDE_AGENT_NAMESPACES` | Comma separated namespaces on the EKS cluster whose `claude-runner-sa` gets the Claude agent's read-only role through EKS Pod Identity, see The EKS target cluster and AWS | None |
+| `EKS_CLAUDE_AGENT_NAMESPACES` | Comma separated namespaces on the EKS cluster whose `claude-runner-sa` gets the Claude agent's read-only role through EKS Pod Identity, see The EKS target cluster and AWS. Empty for none | The namespaces of `target-cluster/apps/inputs/apps.yaml`'s apps that run as `claude-runner-sa` |
 | `TF_STATE_BUCKET` | Terraform state bucket | `tfstate-<account>-<region>-<EKS_CLUSTER_NAME>` |
 | `TF_LOCK_TABLE` | Terraform state lock table | `tfstate-lock-<EKS_CLUSTER_NAME>` |
 | `AWS_CREDS_FILE` | AWS credentials file | `creds/aws.sh` in the cluster repository |

@@ -677,6 +677,17 @@ function ensure_namespace() {
   fi
 }
 
+# Prints the namespaces of the target cluster's Claude agent runner scale sets, comma separated: the apps in the cluster
+# repository's target-cluster/apps/inputs/apps.yaml, or the file given, with a release whose runner runs as
+# claude-runner-sa, e.g. the aws-claude-<owner>-<repository> arc-runners apps. Nothing when the file doesn't exist or
+# has none. eks_target_env uses it as EKS_CLAUDE_AGENT_NAMESPACES' default, so each of them gets the Claude agent's
+# read-only AWS role through EKS Pod Identity, see terraform/aws/eks/claude-agent.tf
+function eks_claude_agent_namespaces() {
+  local apps="${1:-${top_level:-.}/target-cluster/apps/inputs/apps.yaml}"
+  [ -f "${apps}" ] || return 0
+  yq '[.spec.defaultValues.apps[]? | select([.releases[]?.values.runner.serviceAccountName] | any_c(. == "claude-runner-sa")) | .namespace // .name] | unique | join(",")' "${apps}"
+}
+
 # Settings for an EKS target cluster, see setup.sh --target eks and resources/target-eks-config.yaml.
 # Set any of them in the cluster repository's .envrc to override the defaults
 function eks_target_env() {
@@ -690,8 +701,9 @@ function eks_target_env() {
   export EKS_NODE_MAX="${EKS_NODE_MAX:-4}"
   export EKS_NODE_DESIRED="${EKS_NODE_DESIRED:-3}"
   # Comma separated namespaces on the EKS cluster whose claude-runner-sa gets the Claude agent's read-only AWS role
-  # through EKS Pod Identity, e.g. claude-<org>-<repo> for the aws-claude-* runner scale sets, none by default
-  export EKS_CLAUDE_AGENT_NAMESPACES="${EKS_CLAUDE_AGENT_NAMESPACES:-}"
+  # through EKS Pod Identity, e.g. claude-<org>-<repo> for the aws-claude-* runner scale sets. By default the namespaces
+  # of the target cluster's apps that run as claude-runner-sa, see eks_claude_agent_namespaces, set it empty for none
+  export EKS_CLAUDE_AGENT_NAMESPACES="${EKS_CLAUDE_AGENT_NAMESPACES-$(eks_claude_agent_namespaces)}"
   # The Claude agent's read-only role, named by terraform/aws/eks/claude-agent.tf, see aws-creds.sh
   export EKS_CLAUDE_AGENT_ROLE="${EKS_CLUSTER_NAME}-claude-agent-read"
   # The EKS API endpoint is only reachable from this machine by default
