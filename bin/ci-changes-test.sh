@@ -170,6 +170,13 @@ base="${head}"
 head="$(commit bin/aws-creds.sh)"
 expect "${base}" "${head}" "$(outputs false false true false false false false false)"
 
+# runner-prefix.sh and eks-teardown.sh, which runs it, tested by bin/test/runner-prefix-test.sh in the kind job, issue #99
+for file in bin/runner-prefix.sh bin/eks-teardown.sh; do
+    base="${head}"
+    head="$(commit "${file}")"
+    expect "${base}" "${head}" "$(outputs false false true false false false false false)"
+done
+
 # The Terraform modules, the eks Terraform object and its variables, issue #81
 for file in terraform/aws/eks/claude-agent.tf local-cluster/targets/eks/infra/eks.yaml resources/eks-config.yaml; do
     base="${head}"

@@ -19,7 +19,8 @@ function usage()
     echo "          without --target no target cluster is deployed, local-cluster/flux/target-deploy.yaml written by" >&2
     echo "          an earlier --target is removed, unless the cluster has the target's Terraform objects" >&2
     echo "          eks: tofu-controller creates an EKS cluster, see eks-target.sh. The target cluster's" >&2
-    echo "          configuration is in the cluster config repo target-cluster folder" >&2
+    echo "          configuration is in the cluster config repo target-cluster folder. Once its Claude agent runner" >&2
+    echo "          scale sets are ready, the RUNNER_PREFIX organisation variables are set to aws, see runner-prefix.sh" >&2
     echo "  --no-wait: do not wait for flux to be ready" >&2
 }
 
@@ -432,4 +433,18 @@ deploy-apps.sh $debug_str
 if [ -n "$target" ]; then
   # Loads the target's credentials into Vault, then waits for the target cluster and writes target-cluster/.envrc
   $SCRIPT_DIR/${target}-target.sh $debug_str --tls-skip --finish $( [ "$wait" == "1" ] || echo "--no-wait" )
+fi
+
+if [ "$target" == "eks" ]; then
+  # Once the EKS cluster's Claude agent runner scale sets, aws-claude-<owner>-<repository>, are ready, jobs run on the
+  # EKS cluster's scale sets, see Where the runners run in the README. eks-teardown.sh removes the variable
+  target_kubeconfig="${HOME}/.kube/eks-${EKS_CLUSTER_NAME:-${GITHUB_MGMT_REPO}}.yaml"
+  if [ "$wait" == "1" ] && [ -f "${target_kubeconfig}" ]; then
+    if ! $SCRIPT_DIR/runner-prefix.sh $debug_str --prefix aws --wait "${target_kubeconfig}"; then
+      echo "RUNNER_PREFIX has not been set on every organisation, once the EKS cluster's Claude agent runners are ready" >&2
+      echo "run runner-prefix.sh --prefix aws" >&2
+    fi
+  else
+    echo "RUNNER_PREFIX is not set, once the EKS cluster's Claude agent runners are ready run runner-prefix.sh --prefix aws"
+  fi
 fi
