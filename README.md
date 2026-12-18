@@ -281,7 +281,7 @@ what a change touches and CI runs the checks for it:
 | --- | --- |
 | `local-cluster/apps/arc-runners` | `bin/ci-arc-runners-chart.sh`: `helm lint`, `helm template` with BuildKit off and on, with the runner cache, and with `targetReader`, through the upstream chart, `kubeconform`, checks the sidecar and the cache are only there when they're on, the runner's resources, and that `targetReader` mounts the target's credentials and kubeconfig as files, with no secret in the environment. `bin/ci-arc-runner-version.sh` checks `runnerImageTag` is `images/arc-runner/VERSION` |
 | `images/arc-runner` | `bin/ci-arc-runner-image.sh`: `hadolint`, the pinned docker CLI and buildx downloads for amd64 and arm64, and a `docker login` without a daemon, the pinned AWS CLI's downloads for both are signed with `awscli-public-key.asc` and it runs, and that the `Makefile`'s builder caps its build cache. `bin/ci-arc-runner-apt-test.sh`: `apt-get-update.sh`, which the Dockerfile runs to retry `apt-get update`, e.g. while Ubuntu's mirrors sync, retries and gives up as it should, and every `apt-get install` uses it. `bin/ci-arc-runner-version.sh`: `VERSION` is `x.y.z`, the chart's `runnerImageTag`, and raised by one patch, minor or major step when anything in the image but the `Makefile`, `VERSION` and Markdown changes |
-| `bin/kind-cluster.sh`, `bin/envs.sh`, `bin/lib.sh`, `bin/registry-gc.sh`, `bin/mac-cleanup.sh`, `bin/test`, `resources/kind*` | `shellcheck`, `bin/test/kind-cluster-test.sh` renders the kind configuration with stub `kind`, `docker` and `kubectl`, `bin/test/registry-gc-test.sh` runs `registry-gc.sh` against a real registry, `bin/test/mac-cleanup-test.sh` runs `mac-cleanup.sh` with stub `docker` and `launchctl` and checks the launchd agent it writes, and `bin/test/deploy-apps-test.sh` runs `deploy-apps.sh` with a stub `vault`, e.g. checks `targetReader`'s Vault policy |
+| `bin/kind-cluster.sh`, `bin/envs.sh`, `bin/lib.sh`, `bin/registry-gc.sh`, `bin/mac-cleanup.sh`, `bin/runner-prefix.sh`, `bin/eks-teardown.sh`, `bin/test`, `resources/kind*` | `shellcheck`, `bin/test/kind-cluster-test.sh` renders the kind configuration with stub `kind`, `docker` and `kubectl`, `bin/test/registry-gc-test.sh` runs `registry-gc.sh` against a real registry, `bin/test/mac-cleanup-test.sh` runs `mac-cleanup.sh` with stub `docker` and `launchctl` and checks the launchd agent it writes, `bin/test/deploy-apps-test.sh` runs `deploy-apps.sh` with a stub `vault`, e.g. checks `targetReader`'s Vault policy, and `bin/test/runner-prefix-test.sh` runs `runner-prefix.sh` with stub `gh` and `kubectl`, checking which organisations it sets or removes `RUNNER_PREFIX` on and that `--wait` only sets it once the Claude agent runner scale sets are ready |
 | `.github/workflows`, `.github/actions`, `bin/ci-runs-on` | `actionlint`, with the runner labels in `.github/actionlint.yaml`. `bin/ci-runs-on-test.sh` evaluates every job's `runs-on` with GitHub's expression evaluator, `@actions/expressions`, and checks it names the kind cluster's scale set, one of those labels, with `RUNNER_PREFIX` unset, empty or `local`, `aws-<that scale set>` with `aws`, and the `runner` input or `CLAUDE_AGENT_RUNNER` when they're set |
 | `.github/actions`, `.github/workflows/claude-agent.yaml` | `bin/ci-claude-actions.sh`: `shellcheck` on the actions' scripts, and tests of the Claude agent's `raise-issue`, `report-origin`, `wait-pr-checks`, `wait-agent-runs`, `wait-checks`, `watch-merge-runs`, `agent-status`, `new-comments` and `activity-log` with a stub `gh`, of its prompts and of `claude-agent.yaml`'s `authorise` step, `target-access` with stub `kubectl` and `aws`, and a check that a covered run skips the action's later steps |
 | `terraform`, `local-cluster/targets/eks/infra`, `resources/eks-config.yaml` | `bin/ci-terraform.sh`: `tofu fmt -check`, `tofu init -backend=false` and `tofu validate` on each module, and checks the Claude agent's role in `terraform/aws/eks/claude-agent.tf` only describes, lists and gets, denies the Terraform state and secret values, and has EKS's view policy, and that `terraform/aws/eks/main.tf` installs the `snapshot-controller` add-on, not `before_compute`, with the EBS CSI driver |
@@ -493,6 +493,21 @@ gh variable set RUNNER_PREFIX --org <organisation> --visibility all --body aws
 gh variable set RUNNER_PREFIX --repo <owner>/<repository> --body local
 # Back to the organisation's
 gh variable delete RUNNER_PREFIX --repo <owner>/<repository>
+```
+
+`setup.sh --target eks` sets it for you: once the EKS cluster is set up it waits for the EKS cluster's Claude agent
+runner scale sets, the `claude-runnerset` HelmReleases in its `claude-*` namespaces, and their Kustomizations to be
+ready, then sets `RUNNER_PREFIX` to `aws` on each organisation. `eks-teardown.sh` removes it before it destroys the EKS
+cluster. Both use `bin/runner-prefix.sh`, which you can run yourself, it needs `gh` logged in as an organisation owner
+with the `admin:org` scope, `gh auth refresh -s admin:org`:
+
+```sh
+# Set RUNNER_PREFIX=aws on pc-dae, pc-dae-voters and pc-dae-gitops, or the organisations named, or in RUNNER_PREFIX_ORGS
+runner-prefix.sh [--prefix aws] [<organisation> ...]
+# The same, once the Claude agent runner scale sets in the kubeconfig's cluster are ready, waiting at most 30 minutes
+runner-prefix.sh --wait ~/.kube/eks-<EKS_CLUSTER_NAME>.yaml --timeout 1800
+# Remove it, jobs go back to the kind cluster's scale sets
+runner-prefix.sh --remove [<organisation> ...]
 ```
 
 The prefixed scale sets must exist before the variable names them, e.g. the `aws-<owner>-<repository>-runners` apps in
@@ -825,7 +840,7 @@ Temporary credentials, e.g. from AWS SSO, expire, after which the `eks` Terrafor
 
 ### Destroy
 
-`eks-teardown.sh` destroys the EKS cluster and VPC. First it deletes the EKS cluster's Terraform objects, so its tofu-controller destroys their resources, e.g. an application's infrastructure. Then it removes the AWS resources the EKS cluster created, which aren't in the Terraform state: it stops Flux on the EKS cluster, deletes the LoadBalancer services, whose load balancers stop the VPC being destroyed, and the persistent volume claims, so their EBS volumes are deleted. Then it suspends the `eks-infra` Kustomization, so Flux doesn't recreate the `eks` Terraform object, deletes the object and waits for tofu-controller to destroy the AWS resources. Use `flux resume kustomization eks-infra` to create the cluster again. `eks-teardown.sh --backend` also deletes the state bucket and lock table, `aws-tf-backend.sh --delete` refuses to delete them while the state has resources.
+`eks-teardown.sh` destroys the EKS cluster and VPC. First it removes the `RUNNER_PREFIX` organisation variables, `runner-prefix.sh --remove`, so jobs go back to the kind cluster's runner scale sets, see Where the runners run. Then it deletes the EKS cluster's Terraform objects, so its tofu-controller destroys their resources, e.g. an application's infrastructure. Then it removes the AWS resources the EKS cluster created, which aren't in the Terraform state: it stops Flux on the EKS cluster, deletes the LoadBalancer services, whose load balancers stop the VPC being destroyed, and the persistent volume claims, so their EBS volumes are deleted. Then it suspends the `eks-infra` Kustomization, so Flux doesn't recreate the `eks` Terraform object, deletes the object and waits for tofu-controller to destroy the AWS resources. Use `flux resume kustomization eks-infra` to create the cluster again. `eks-teardown.sh --backend` also deletes the state bucket and lock table, `aws-tf-backend.sh --delete` refuses to delete them while the state has resources.
 
 Deleting the kind cluster doesn't destroy the AWS resources, their state is kept in the S3 bucket. Run `setup.sh --kind --target eks` to recreate the kind cluster, it uses the existing state, then `eks-teardown.sh`.
 

@@ -10,6 +10,8 @@ function usage()
 {
     echo "usage ${0} [--debug] [--tls-skip] [--backend] [--yes]" >&2
     echo "This script destroys the EKS cluster and its VPC, the current context is the local cluster running tofu-controller" >&2
+    echo "It first removes the RUNNER_PREFIX organisation variables, see runner-prefix.sh --remove, so jobs go back to the" >&2
+    echo "kind cluster's runner scale sets" >&2
     echo "It suspends the eks-infra Kustomization, so Flux doesn't recreate the eks Terraform object, then deletes the" >&2
     echo "object, tofu-controller destroys the AWS resources. Use flux resume kustomization eks-infra to recreate it" >&2
     echo "  --debug: emmit debugging information" >&2
@@ -103,6 +105,10 @@ if kubectl get terraforms.infra.contrib.fluxcd.io eks -n flux-system >/dev/null 
       exit 1
     fi
   fi
+  # Jobs go back to the kind cluster's runner scale sets first, so none wait for the EKS cluster's, see runner-prefix.sh
+  if ! $SCRIPT_DIR/runner-prefix.sh $debug_str --remove; then
+    echo "RUNNER_PREFIX has not been removed from every organisation, run runner-prefix.sh --remove" >&2
+  fi
   # The runner needs valid credentials to destroy the resources
   $SCRIPT_DIR/aws-creds.sh $debug_str $tls_str
   remove_cluster_resources
@@ -120,6 +126,8 @@ if kubectl get terraforms.infra.contrib.fluxcd.io eks -n flux-system >/dev/null 
   rm -f "${target_kubeconfig}" "${top_level}/target-cluster/resources/.vault-init.json"
   echo "EKS cluster ${EKS_CLUSTER_NAME} destroyed"
 else
+  # No EKS cluster, so no job should wait for its runner scale sets
+  $SCRIPT_DIR/runner-prefix.sh $debug_str --remove || echo "RUNNER_PREFIX has not been removed from every organisation" >&2
   echo "The eks Terraform object does not exist in the current context's cluster, $(kubectl config current-context)"
   echo "If the local cluster has been deleted, recreate it with setup.sh --kind --target eks, it uses the existing"
   echo "Terraform state, then run ${0} again"

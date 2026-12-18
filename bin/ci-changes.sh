@@ -4,7 +4,7 @@
 # false, for $GITHUB_OUTPUT: arc_runners_chart (local-cluster/apps/arc-runners and
 # resources/cluster-config.yaml), arc_runner_image (images/arc-runner),
 # kind (kind-cluster.sh, the scripts it sources, its configuration and extras, the clean-up scripts registry-gc.sh and
-# mac-cleanup.sh, deploy-apps.sh, aws-creds.sh, and bin/test), workflows
+# mac-cleanup.sh, deploy-apps.sh, aws-creds.sh, runner-prefix.sh and eks-teardown.sh, which runs it, and bin/test), workflows
 # (.github/workflows, .github/actions, .github/actionlint.yaml and bin/ci-runs-on, the runs-on test), claude_actions (.github/actions and
 # .github/workflows/claude-agent.yaml, whose authorise step it tests) and
 # ci_scripts (bin/ci-*.sh) and alert_issues (the alert issues action and workflow, alerts/, and
@@ -48,7 +48,7 @@ function check() {
 
 echo "arc_runners_chart=$(check '^(local-cluster/apps/arc-runners/|resources/cluster-config\.yaml$)')"
 echo "arc_runner_image=$(check '^images/arc-runner/')"
-echo "kind=$(check '^(bin/kind-cluster\.sh|bin/setup\.sh|bin/envs\.sh|bin/lib\.sh|bin/registry-gc\.sh|bin/mac-cleanup\.sh|bin/deploy-apps\.sh|bin/aws-creds\.sh|bin/test/|resources/kind)')"
+echo "kind=$(check '^(bin/kind-cluster\.sh|bin/setup\.sh|bin/envs\.sh|bin/lib\.sh|bin/registry-gc\.sh|bin/mac-cleanup\.sh|bin/deploy-apps\.sh|bin/aws-creds\.sh|bin/runner-prefix\.sh|bin/eks-teardown\.sh|bin/test/|resources/kind)')"
 echo "workflows=$(check '^(\.github/(workflows/|actions/|actionlint\.yaml$)|bin/ci-runs-on/)')"
 echo "claude_actions=$(check '^(\.github/actions/|\.github/workflows/claude-agent\.yaml$)')"
 echo "ci_scripts=${ci}"
