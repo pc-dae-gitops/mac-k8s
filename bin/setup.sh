@@ -85,6 +85,13 @@ if [ -n "$target" ]; then
   fi
 fi
 
+if [ "$target" == "eks" ] && [ "$wait" == "1" ]; then
+  # runner-prefix.sh sets RUNNER_PREFIX once the EKS cluster is ready, its gh login is checked now, logging in if needed,
+  # so the prompt comes before the cluster is built rather than at the end
+  $SCRIPT_DIR/runner-prefix.sh $debug_str --check || \
+    echo "gh can't set RUNNER_PREFIX on every organisation, setting it may fail once the EKS cluster is ready" >&2
+fi
+
 # The environment is not dumped with --debug, it has the Vault token and GitHub credentials
 
 # Create a CA Certificate, used by cert-manager to issue ingress certificates and as the kind cluster CA. EKS target

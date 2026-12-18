@@ -281,7 +281,7 @@ what a change touches and CI runs the checks for it:
 | --- | --- |
 | `local-cluster/apps/arc-runners` | `bin/ci-arc-runners-chart.sh`: `helm lint`, `helm template` with BuildKit off and on, with the runner cache, and with `targetReader`, through the upstream chart, `kubeconform`, checks the sidecar and the cache are only there when they're on, the runner's resources, and that `targetReader` mounts the target's credentials and kubeconfig as files, with no secret in the environment. `bin/ci-arc-runner-version.sh` checks `runnerImageTag` is `images/arc-runner/VERSION` |
 | `images/arc-runner` | `bin/ci-arc-runner-image.sh`: `hadolint`, the pinned docker CLI and buildx downloads for amd64 and arm64, and a `docker login` without a daemon, the pinned AWS CLI's downloads for both are signed with `awscli-public-key.asc` and it runs, and that the `Makefile`'s builder caps its build cache. `bin/ci-arc-runner-apt-test.sh`: `apt-get-update.sh`, which the Dockerfile runs to retry `apt-get update`, e.g. while Ubuntu's mirrors sync, retries and gives up as it should, and every `apt-get install` uses it. `bin/ci-arc-runner-version.sh`: `VERSION` is `x.y.z`, the chart's `runnerImageTag`, and raised by one patch, minor or major step when anything in the image but the `Makefile`, `VERSION` and Markdown changes |
-| `bin/kind-cluster.sh`, `bin/envs.sh`, `bin/lib.sh`, `bin/registry-gc.sh`, `bin/mac-cleanup.sh`, `bin/runner-prefix.sh`, `bin/eks-teardown.sh`, `bin/test`, `resources/kind*` | `shellcheck`, `bin/test/kind-cluster-test.sh` renders the kind configuration with stub `kind`, `docker` and `kubectl`, `bin/test/registry-gc-test.sh` runs `registry-gc.sh` against a real registry, `bin/test/mac-cleanup-test.sh` runs `mac-cleanup.sh` with stub `docker` and `launchctl` and checks the launchd agent it writes, `bin/test/deploy-apps-test.sh` runs `deploy-apps.sh` with a stub `vault`, e.g. checks `targetReader`'s Vault policy, and `bin/test/runner-prefix-test.sh` runs `runner-prefix.sh` with stub `gh` and `kubectl`, checking which organisations it sets or removes `RUNNER_PREFIX` on and that `--wait` only sets it once the Claude agent runner scale sets are ready |
+| `bin/kind-cluster.sh`, `bin/envs.sh`, `bin/lib.sh`, `bin/registry-gc.sh`, `bin/mac-cleanup.sh`, `bin/runner-prefix.sh`, `bin/eks-teardown.sh`, `bin/test`, `resources/kind*` | `shellcheck`, `bin/test/kind-cluster-test.sh` renders the kind configuration with stub `kind`, `docker` and `kubectl`, `bin/test/registry-gc-test.sh` runs `registry-gc.sh` against a real registry, `bin/test/mac-cleanup-test.sh` runs `mac-cleanup.sh` with stub `docker` and `launchctl` and checks the launchd agent it writes, `bin/test/deploy-apps-test.sh` runs `deploy-apps.sh` with a stub `vault`, e.g. checks `targetReader`'s Vault policy, and `bin/test/runner-prefix-test.sh` runs `runner-prefix.sh` with stub `gh` and `kubectl`, checking which organisations it sets or removes `RUNNER_PREFIX` on, that `--wait` only sets it once the Claude agent runner scale sets are ready, and that it checks `gh`'s access first, ignoring a `GITHUB_TOKEN` without access and running `gh auth refresh` or `gh auth login` in a terminal |
 | `.github/workflows`, `.github/actions`, `bin/ci-runs-on` | `actionlint`, with the runner labels in `.github/actionlint.yaml`. `bin/ci-runs-on-test.sh` evaluates every job's `runs-on` with GitHub's expression evaluator, `@actions/expressions`, and checks it names the kind cluster's scale set, one of those labels, with `RUNNER_PREFIX` unset, empty or `local`, `aws-<that scale set>` with `aws`, and the `runner` input or `CLAUDE_AGENT_RUNNER` when they're set |
 | `.github/actions`, `.github/workflows/claude-agent.yaml` | `bin/ci-claude-actions.sh`: `shellcheck` on the actions' scripts, and tests of the Claude agent's `raise-issue`, `report-origin`, `wait-pr-checks`, `wait-agent-runs`, `wait-checks`, `watch-merge-runs`, `agent-status`, `new-comments` and `activity-log` with a stub `gh`, of its prompts and of `claude-agent.yaml`'s `authorise` step, `target-access` with stub `kubectl` and `aws`, and a check that a covered run skips the action's later steps |
 | `terraform`, `local-cluster/targets/eks/infra`, `resources/eks-config.yaml` | `bin/ci-terraform.sh`: `tofu fmt -check`, `tofu init -backend=false` and `tofu validate` on each module, and checks the Claude agent's role in `terraform/aws/eks/claude-agent.tf` only describes, lists and gets, denies the Terraform state and secret values, and has EKS's view policy, and that `terraform/aws/eks/main.tf` installs the `snapshot-controller` add-on, not `before_compute`, with the EBS CSI driver |
@@ -499,7 +499,13 @@ gh variable delete RUNNER_PREFIX --repo <owner>/<repository>
 runner scale sets, the `claude-runnerset` HelmReleases in its `claude-*` namespaces, and their Kustomizations to be
 ready, then sets `RUNNER_PREFIX` to `aws` on each organisation. `eks-teardown.sh` removes it before it destroys the EKS
 cluster. Both use `bin/runner-prefix.sh`, which you can run yourself, it needs `gh` logged in as an organisation owner
-with the `admin:org` scope, `gh auth refresh -s admin:org`:
+with the `admin:org` scope. Before it changes anything it checks `gh` can manage each organisation's Actions variables,
+and `setup.sh --target eks` runs that check, `runner-prefix.sh --check`, before it builds the cluster. When `gh` can't,
+and `GH_TOKEN` or `GITHUB_TOKEN` is set, e.g. to a token without the `admin:org` scope, which `gh` uses rather than its
+stored login, it ignores them and tries the stored login. When that can't either, and it runs in a terminal, it runs
+`gh auth refresh -h github.com -s admin:org`, or `gh auth login -h github.com -s admin:org` when `gh` has no stored
+login, and checks again, `--no-login` stops it. It still changes the organisations it can manage, and fails naming the
+others:
 
 ```sh
 # Set RUNNER_PREFIX=aws on pc-dae, pc-dae-voters and pc-dae-gitops, or the organisations named, or in RUNNER_PREFIX_ORGS
@@ -508,6 +514,8 @@ runner-prefix.sh [--prefix aws] [<organisation> ...]
 runner-prefix.sh --wait ~/.kube/eks-<EKS_CLUSTER_NAME>.yaml --timeout 1800
 # Remove it, jobs go back to the kind cluster's scale sets
 runner-prefix.sh --remove [<organisation> ...]
+# Only check gh can manage the organisations' variables, logging in if needed
+runner-prefix.sh --check [<organisation> ...]
 ```
 
 The prefixed scale sets must exist before the variable names them, e.g. the `aws-<owner>-<repository>-runners` apps in

@@ -20,10 +20,35 @@ function fail() {
 }
 
 mkdir -p "${test_dir}/stubs"
-# STUB_GH_FAIL: organisations whose gh calls fail, STUB_GH_MISSING: organisations without the variable
+# STUB_GH_FAIL: organisations whose gh variable calls fail, STUB_GH_MISSING: organisations without the variable,
+# STUB_GH_DENY: organisations whose variables gh can't list, so can't manage, until gh auth refresh or login has run,
+# STUB_GH_DENY_TOKEN: when set, gh can't list any organisation's variables while GH_TOKEN or GITHUB_TOKEN is set,
+# STUB_GH_NO_LOGIN: when set, gh has no stored login, STUB_GH_LOGIN_FIXES: when empty, logging in doesn't help
 cat > "${test_dir}/stubs/gh" <<'EOT'
 #!/usr/bin/env bash
 echo "gh $*" >> "${STUB_LOG}"
+token=""; [[ -n "${GH_TOKEN:-}" || -n "${GITHUB_TOKEN:-}" ]] && token=" token"
+if [ "$1" == "auth" ]; then
+  echo "gh auth $2${token}" >> "${STUB_LOG}.auth"
+  case "$2" in
+    status) [ -z "${STUB_GH_NO_LOGIN:-}" ] || exit 1 ;;
+    refresh|login) [ -z "${STUB_GH_LOGIN_FIXES-x}" ] || touch "${STUB_DIR}/logged-in" ;;
+  esac
+  exit 0
+fi
+if [ "$1" == "api" ]; then
+  [ "$2" == "user" ] && { echo "a-user"; exit 0; }
+  org="${2#orgs/}"; org="${org%%/*}"
+  if [[ -n "${STUB_GH_DENY_TOKEN:-}" && -n "${token}" ]]; then
+    echo "HTTP 403: You must be an org admin or have the actions variables fine-grained permission." >&2; exit 1
+  fi
+  for o in ${STUB_GH_DENY:-}; do
+    if [[ "${o}" == "${org}" && ! -f "${STUB_DIR}/logged-in" ]]; then
+      echo "HTTP 403: You must be an org admin or have the actions variables fine-grained permission." >&2; exit 1
+    fi
+  done
+  exit 0
+fi
 org=""
 for (( i=1; i<=$#; i++ )); do
   if [ "${!i}" == "--org" ]; then j=$((i+1)); org="${!j}"; fi
@@ -80,7 +105,7 @@ function cluster() {
 # run_case <args ...>, the output is in ${test_dir}/output, the stubs' calls in ${test_dir}/calls
 function run_case() {
   local status=0
-  : > "${test_dir}/calls"
+  : > "${test_dir}/calls"; : > "${test_dir}/calls.auth"; rm -f "${test_dir}/logged-in"
   PATH="${test_dir}/stubs:${PATH}" STUB_LOG="${test_dir}/calls" STUB_DIR="${test_dir}" RUNNER_PREFIX_POLL_SECS=1 \
     "${SCRIPT}" "$@" > "${test_dir}/output" 2>&1 || status=$?
   return ${status}
@@ -156,6 +181,55 @@ not_ready_case "a scale set's HelmRelease doesn't exist" "claude-b/claude-runner
   claude-a/release-claude=True claude-b/release-claude=True -- claude-a/claude-runnerset=True claude-b/claude=True
 not_ready_case "a scale set's HelmRelease isn't ready" "claude-a/claude-runnerset isn't ready" True \
   claude-a/release-claude=True -- claude-a/claude-runnerset=False
+
+# gh's access is checked before anything changes, issue #99
+unset GH_TOKEN GITHUB_TOKEN
+
+# --check only checks, it changes nothing
+if ! run_case --check; then fail "--check failed with access: $(cat "${test_dir}/output")"; fi
+[ "$(grep -c "^gh api orgs/.*/actions/variables" "${test_dir}/calls")" == "3" ] || fail "--check didn't check 3 organisations"
+[ "$(calls set)$(calls delete)" == "00" ] || fail "--check changed a variable"
+
+# Without a terminal it doesn't log in, fails --check, and only changes the organisations it can manage
+if RUNNER_PREFIX_LOGIN=0 STUB_GH_DENY=pc-dae run_case --check; then fail "--check succeeded without access to pc-dae"; fi
+[ ! -s "${test_dir}/calls.auth" ] || fail "--check logged in without a terminal: $(cat "${test_dir}/calls.auth")"
+grep -q "can't manage the Actions variables of: pc-dae$" "${test_dir}/output" || fail "no access not reported: $(cat "${test_dir}/output")"
+if RUNNER_PREFIX_LOGIN=0 STUB_GH_DENY=pc-dae run_case --remove; then fail "--remove succeeded without access to pc-dae"; fi
+[ "$(calls delete)" == "2" ] || fail "expected 2 deletes without access to pc-dae, got $(calls delete)"
+grep -q "variable delete RUNNER_PREFIX --org pc-dae$" "${test_dir}/calls" && fail "tried to remove RUNNER_PREFIX from pc-dae without access"
+grep -q "Failed to remove RUNNER_PREFIX on: pc-dae$" "${test_dir}/output" || fail "pc-dae failure not reported: $(cat "${test_dir}/output")"
+if RUNNER_PREFIX_LOGIN=0 STUB_GH_DENY="pc-dae pc-dae-voters pc-dae-gitops" run_case; then fail "succeeded without any access"; fi
+[ "$(calls set)" == "0" ] || fail "set a variable without any access"
+
+# With a terminal it runs gh auth refresh, or gh auth login without a stored login, then carries on
+if ! RUNNER_PREFIX_LOGIN=1 STUB_GH_DENY=pc-dae run_case --remove; then fail "--remove failed after gh auth refresh: $(cat "${test_dir}/output")"; fi
+grep -qx "gh auth refresh" "${test_dir}/calls.auth" || fail "gh auth refresh not run: $(cat "${test_dir}/calls.auth")"
+grep -qx "gh auth refresh --hostname github.com --scopes admin:org" "${test_dir}/calls" || fail "gh auth refresh without admin:org"
+[ "$(calls delete)" == "3" ] || fail "expected 3 deletes after gh auth refresh, got $(calls delete)"
+if ! RUNNER_PREFIX_LOGIN=1 STUB_GH_DENY=pc-dae STUB_GH_NO_LOGIN=1 run_case --check; then fail "--check failed after gh auth login"; fi
+grep -qx "gh auth login" "${test_dir}/calls.auth" || fail "gh auth login not run: $(cat "${test_dir}/calls.auth")"
+grep -qx "gh auth login --hostname github.com --scopes admin:org" "${test_dir}/calls" || fail "gh auth login without admin:org"
+# --no-login stops it logging in, even in a terminal
+if RUNNER_PREFIX_LOGIN=1 STUB_GH_DENY=pc-dae run_case --check --no-login; then fail "--no-login --check succeeded without access"; fi
+[ ! -s "${test_dir}/calls.auth" ] || fail "--no-login logged in"
+# Logging in as someone who isn't an owner still fails, naming the login
+if RUNNER_PREFIX_LOGIN=1 STUB_GH_DENY=pc-dae STUB_GH_LOGIN_FIXES="" run_case --check; then fail "--check succeeded when logging in didn't help"; fi
+grep -q "logged in as a-user, can't manage the Actions variables of: pc-dae$" "${test_dir}/output" || \
+  fail "the login without access isn't reported: $(cat "${test_dir}/output")"
+
+# A GITHUB_TOKEN or GH_TOKEN without access is ignored for gh's stored login, which is checked before logging in
+for var in GITHUB_TOKEN GH_TOKEN; do
+  if ! (export "${var}=x"; RUNNER_PREFIX_LOGIN=1 STUB_GH_DENY_TOKEN=1 run_case); then fail "${var} without access wasn't ignored: $(cat "${test_dir}/output")"; fi
+  [ "$(calls set)" == "3" ] || fail "expected 3 sets with ${var} ignored, got $(calls set)"
+  [ ! -s "${test_dir}/calls.auth" ] || fail "logged in although gh's stored login has access: $(cat "${test_dir}/calls.auth")"
+  grep -q "ignoring it and using gh's stored login" "${test_dir}/output" || fail "ignoring ${var} not reported"
+done
+# The token is unset before gh auth refresh, as gh refuses to refresh while one is set
+if ! GITHUB_TOKEN=x RUNNER_PREFIX_LOGIN=1 STUB_GH_DENY_TOKEN=1 STUB_GH_DENY=pc-dae run_case --check; then fail "--check with GITHUB_TOKEN and refresh failed"; fi
+grep -qx "gh auth refresh" "${test_dir}/calls.auth" || fail "gh auth refresh ran with the token set: $(cat "${test_dir}/calls.auth")"
+# A token with access is used as it is
+if ! GITHUB_TOKEN=x run_case; then fail "GITHUB_TOKEN with access failed"; fi
+grep -q "ignoring it" "${test_dir}/output" && fail "a GITHUB_TOKEN with access was ignored"
 
 # --remove doesn't wait
 cluster none
