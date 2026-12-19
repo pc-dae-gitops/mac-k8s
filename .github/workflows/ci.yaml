@@ -104,6 +104,8 @@ jobs:
         run: bin/test/aws-creds-test.sh
       - name: Test runner-prefix.sh, the RUNNER_PREFIX organisation variables
         run: bin/test/runner-prefix-test.sh
+      - name: Test EKS_CLAUDE_AGENT_NAMESPACES' default, the Claude agent namespaces that get the AWS role
+        run: bin/test/eks-claude-namespaces-test.sh
 
   workflows:
     needs: changes
