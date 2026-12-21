@@ -29,6 +29,9 @@ spec:
       image:
         repository: {{ $registry }}/autoscaling/addon-resizer
     imagePullSecrets: {{- include "addon.imagePullSecrets" . | nindent 6 }}
+    {{- with .Values.resources }}
+    resources: {{- toYaml . | nindent 6 }}
+    {{- end }}
     {{- if eq (toString .Values.kubeletInsecureTLS) "true" }}
     # Kubelet serving certificates are self signed rather than signed by the cluster CA, i.e. Docker Kubernetes or
     # kind clusters without the metrics extra

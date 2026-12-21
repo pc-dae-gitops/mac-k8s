@@ -4,3 +4,13 @@ mirrorRegistry: ""
 imagePullSecretName: ""
 proxy: false
 certs: false
+# The Linux driver container's requests and limits. The upstream chart requests 100Mi, the driver, registrar and liveness
+# probe together use about 50Mi on the kind cluster, so the request leaves the node's memory for the runners. Empty keeps
+# the upstream chart's
+driverResources:
+  requests:
+    cpu: 50m
+    memory: 48Mi
+  limits:
+    cpu: 200m
+    memory: 200Mi

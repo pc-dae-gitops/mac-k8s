@@ -34,4 +34,8 @@ spec:
         repository: {{ $registry }}/sig-storage/csi-node-driver-registrar
       livenessProbeImage:
         repository: {{ $registry }}/sig-storage/livenessprobe
+      {{- with .Values.driverResources }}
+      driver:
+        resources: {{- toYaml . | nindent 10 }}
+      {{- end }}
     imagePullSecrets: {{- include "addon.imagePullSecrets" . | nindent 6 }}

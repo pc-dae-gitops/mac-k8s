@@ -36,6 +36,10 @@ on:
         description: The runner scale set, the calling repository's CLAUDE_AGENT_RUNNER variable when empty, or [<RUNNER_PREFIX>-]claude-<owner>-<repository> when that isn't set, with no prefix when the RUNNER_PREFIX variable is unset or local
         type: string
         default: ""
+      merge-runner:
+        description: The merge job's runner scale set, the runner input when empty, or the repository's general runners, [<RUNNER_PREFIX>-]<owner>-<repository>-runners, when that isn't set either. Not a Claude runner, the merge job runs no Claude and waits for up to two hours for runs that need the cluster's memory, e.g. ubuntu-latest
+        type: string
+        default: ""
       app-slug:
         description: The Claude agent GitHub App's slug, its bot's issues start the agent, its comments don't
         type: string
@@ -226,7 +230,12 @@ jobs:
       github.event.pull_request.user.login == format('{0}[bot]', inputs.app-slug) &&
       startsWith(github.event.pull_request.head.ref, inputs.branch-prefix) &&
       github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ inputs.runner != '' && inputs.runner || vars.CLAUDE_AGENT_RUNNER || format('{0}claude-{1}-{2}', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}
+    # The repository's general runners, not its Claude runner: the job only calls the GitHub API, but waits for up to
+    # merge-wait-minutes for the approved commit's runs and merge-watch-minutes for the merge's, e.g. CI and CD. On a
+    # Claude runner, which requests 3Gi with its BuildKit sidecar, it held the memory those runs' runners needed on the
+    # kind cluster's node, and they waited, Pending, until it timed out. CLAUDE_AGENT_RUNNER chooses the cluster the
+    # agent reads, the merge job reads none
+    runs-on: ${{ inputs.merge-runner != '' && inputs.merge-runner || inputs.runner != '' && inputs.runner || format('{0}{1}-{2}-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}
     # Waiting for the approved commit's runs takes up to merge-wait-minutes, watching the merge's up to
     # merge-watch-minutes
     timeout-minutes: 150

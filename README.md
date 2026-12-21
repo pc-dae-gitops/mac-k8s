@@ -525,10 +525,15 @@ variable reaches private repositories only on a paid plan, GitHub Free organisat
 
 To run a repository's agent on one particular scale set, whatever `RUNNER_PREFIX` says, set the repository's
 `CLAUDE_AGENT_RUNNER` Actions variable to the scale set's name, `gh variable set CLAUDE_AGENT_RUNNER --body <name>`, or
-pass the workflows' `runner` input, which wins over both. The reusable workflows' jobs, the agent's, the merge job's
-and the reviewer's, run there, and so the agent reads that scale set's cluster. GitHub has no runner fallback: a job
-waits for the scale set it names, so a job for the kind cluster's scale set waits while the MacBook sleeps, and a job
-for a prefixed one that doesn't exist waits until it times out, 24 hours.
+pass the workflows' `runner` input, which wins over both. The reusable workflows' jobs, the agent's and the
+reviewer's, run there, and so the agent reads that scale set's cluster. GitHub has no runner fallback: a job waits for
+the scale set it names, so a job for the kind cluster's scale set waits while the MacBook sleeps, and a job for a
+prefixed one that doesn't exist waits until it times out, 24 hours.
+
+The merge job runs on the repository's general runners, `[<RUNNER_PREFIX>-]<owner>-<repository>-runners`, not its Claude
+runner, unless the `merge-runner` or `runner` input names another, e.g. `merge-runner: ubuntu-latest`. It runs no
+Claude, but waits for up to two hours for the approved commit's runs and the merge's, which need the cluster's memory
+for their runners. On a Claude runner, 3Gi with its BuildKit sidecar, it could hold the memory they were waiting for.
 
 ### Metrics, logs and alerts
 
