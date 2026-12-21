@@ -31,3 +31,12 @@ server:
   # StorageClass for the server PVC, empty uses the cluster default. Helm does not substitute ${...} in this file,
   # set it from apps.yaml, e.g. values.server.storageClass: ${storageClass}, which Flux substitutes.
   storageClass: ""
+  # The server's requests and limits. The upstream chart requests its 200Mi limit, the server uses about 40Mi on the kind
+  # cluster, so the request leaves the node's memory for the runners. Empty keeps the upstream chart's
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 100m
+      memory: 200Mi

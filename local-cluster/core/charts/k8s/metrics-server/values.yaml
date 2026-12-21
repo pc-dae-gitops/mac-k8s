@@ -6,3 +6,9 @@ proxy: false
 certs: false
 # Kubelet serving certificates are not signed by the cluster CA
 kubeletInsecureTLS: false
+# metrics-server's requests, the upstream chart's 200Mi is for large clusters, a single node kind cluster's uses about
+# 40Mi, so the request leaves the node's memory for the runners. Empty keeps the upstream chart's
+resources:
+  requests:
+    cpu: 100m
+    memory: 64Mi

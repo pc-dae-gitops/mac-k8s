@@ -71,6 +71,9 @@ spec:
       {{- with .Values.server.storageClass }}
       storageClass: {{ . | quote }}
       {{- end }}
+      {{- with .Values.server.resources }}
+      resources: {{- toYaml . | nindent 8 }}
+      {{- end }}
     client:
       enabled: false
     connectInject:
