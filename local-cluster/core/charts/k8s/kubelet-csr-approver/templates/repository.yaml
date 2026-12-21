@@ -1,0 +1,10 @@
+{{- if and (eq (toString .Values.kindCluster) "true") (ne (toString .Values.kubeletInsecureTLS) "true") }}
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: HelmRepository
+metadata:
+  name: kubelet-csr-approver
+  namespace: kube-system
+spec:
+  interval: 5m0s
+  url: https://postfinance.github.io/kubelet-csr-approver
+{{- end }}

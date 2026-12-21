@@ -36,6 +36,7 @@ jobs:
       terraform: ${{ steps.changes.outputs.terraform }}
       commit_status: ${{ steps.changes.outputs.commit_status }}
       helm_release_wait: ${{ steps.changes.outputs.helm_release_wait }}
+      core_charts: ${{ steps.changes.outputs.core_charts }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -156,6 +157,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: bin/ci-helm-release-wait.sh
+
+  # The core addon charts and the HelmReleases that deploy them, see bin/ci-core-charts.sh
+  core-charts:
+    needs: changes
+    if: needs.changes.outputs.core_charts == 'true'
+    runs-on: ${{ format('{0}pc-dae-gitops-mac-k8s-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '') }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: bin/ci-core-charts.sh
 
   # The Terraform modules tofu-controller applies, e.g. the EKS target cluster's, see bin/ci-terraform.sh
   terraform:

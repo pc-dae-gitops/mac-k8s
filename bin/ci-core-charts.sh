@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+
+# Checks the core addon charts, local-cluster/core/charts: helm lint and helm template for every addon chart, and that
+# every chart the core HelmReleases, local-cluster/core/charts/*/release.yaml, point at exists. For the
+# kubelet-csr-approver chart, issue #109, checks it renders only on a kind cluster whose kubelet serving certificates are
+# signed by the cluster CA, kindCluster true and kubeletInsecureTLS false, its image with and without a mirror, that the
+# node name regex and IP prefixes it gives the approver accept the kind nodes' requests and nothing else, and renders the
+# upstream chart with those values. Validates everything with kubeconform against the Kubernetes and CRD schemas. Needs
+# helm, yq and python3, installs kubeconform with bin/ci-tools.sh.
+# Usage: bin/ci-core-charts.sh
+# Version: 1.0
+
+set -euo pipefail
+
+ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." &>/dev/null && pwd)"
+CHARTS="${ROOT_DIR}/local-cluster/core/charts"
+KUBERNETES_VERSION="${KUBERNETES_VERSION:-1.37.0}"
+CRD_SCHEMAS='https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
+
+"${ROOT_DIR}/bin/ci-tools.sh" kubeconform
+PATH="${HOME}/.local/bin:${PATH}"
+
+work="$(mktemp -d)"
+trap 'rm -rf "${work}"' EXIT
+
+failures=0
+function fail() {
+    echo "FAIL: $*" >&2
+    failures=$((failures + 1))
+}
+
+function kubeconform_check() {
+    kubeconform -strict -summary -kubernetes-version "${KUBERNETES_VERSION}" \
+        -schema-location default -schema-location "${CRD_SCHEMAS}" "$@"
+}
+
+# Every addon chart, rendered with a kind cluster's settings, the metrics extra's, and with a mirror and pull secret.
+# OpenShift's own kinds have no schema, kubeconform skips them
+kind_values=(--set kindCluster=true --set kubeletInsecureTLS=false --set dnsSuffix=local.example.com)
+openshift_kinds=ClusterCSIDriver,SecurityContextConstraints,Route
+mirror_values=(--set mirrorRegistry=mirror.example.com --set imagePullSecretName=pull-secret)
+for chart_yaml in "${CHARTS}"/*/*/Chart.yaml; do
+    chart="$(dirname "${chart_yaml}")"
+    [[ "$(yq '.type // "application"' "${chart_yaml}")" == "library" ]] && continue
+    name="${chart#"${CHARTS}/"}"
+    helm dependency build "${chart}" >/dev/null || { fail "${name}: helm dependency build"; continue; }
+    helm lint "${chart}" "${kind_values[@]}" >/dev/null || fail "${name}: helm lint"
+    out="${work}/${name//\//-}.yaml"
+    if helm template addon "${chart}" "${kind_values[@]}" > "${out}" &&
+        helm template addon "${chart}" "${kind_values[@]}" "${mirror_values[@]}" >> "${out}"; then
+        kubeconform_check -skip "${openshift_kinds}" "${out}" >/dev/null || fail "${name}: kubeconform"
+    else
+        fail "${name}: helm template"
+    fi
+done
+
+# The charts the core HelmReleases point at
+for release in "${CHARTS}"/*/release.yaml; do
+    while read -r path; do
+        [[ -f "${ROOT_DIR}/${path#./}/Chart.yaml" ]] || fail "${release#"${ROOT_DIR}/"}: chart ${path} doesn't exist"
+    done < <(yq -N '.spec.chart.spec.chart' "${release}" | grep '^\./')
+done
+
+# kubelet-csr-approver, issue #109
+approver="${CHARTS}/k8s/kubelet-csr-approver"
+grep -q 'chart: ./local-cluster/core/charts/k8s/kubelet-csr-approver$' "${CHARTS}/k8s/release.yaml" ||
+    fail "kubelet-csr-approver: no HelmRelease in local-cluster/core/charts/k8s/release.yaml"
+function approver_kinds() {
+    helm template addon "${approver}" "$@" | yq -N 'select(.kind) | .kind' | sort | tr '\n' ' '
+}
+for settings in "false false" "false true" "true true" "true false"; do
+    read -r kind insecure <<<"${settings}"
+    kinds="$(approver_kinds --set-string kindCluster="${kind}" --set-string kubeletInsecureTLS="${insecure}")"
+    expected=""
+    [[ "${kind}" == "true" && "${insecure}" == "false" ]] && expected="HelmRelease HelmRepository "
+    [[ "${kinds}" == "${expected}" ]] ||
+        fail "kubelet-csr-approver kindCluster=${kind} kubeletInsecureTLS=${insecure}: renders [${kinds}], expected [${expected}]"
+done
+
+function approver_release() {
+    helm template addon "${approver}" "${kind_values[@]}" "$@" | yq 'select(.kind == "HelmRelease")'
+}
+image="$(approver_release | yq '.spec.values.image.repository')"
+[[ "${image}" == "ghcr.io/postfinance/kubelet-csr-approver" ]] || fail "kubelet-csr-approver image: ${image}"
+image="$(approver_release "${mirror_values[@]}" | yq '.spec.values.image.repository')"
+[[ "${image}" == "mirror.example.com/postfinance/kubelet-csr-approver" ]] ||
+    fail "kubelet-csr-approver image with a mirror: ${image}"
+
+approver_release > "${work}/approver-release.yaml"
+for setting in bypassDnsResolution ignoreNonSystemNode skipDenyStep; do
+    [[ "$(yq ".spec.values.${setting}" "${work}/approver-release.yaml")" == "true" ]] ||
+        fail "kubelet-csr-approver: ${setting} isn't true"
+done
+
+# The node name regex and IP prefixes, the approver matches a request's DNS name with Go's regexp and its IP addresses
+# with the prefixes. The regex is RE2 compatible, so Python's re gives the same answer for it
+yq -o json '.spec.values' "${work}/approver-release.yaml" > "${work}/approver-values.json"
+python3 -I - "${work}/approver-values.json" <<'PYTHON' || fail "kubelet-csr-approver: node name regex or IP prefixes"
+import ipaddress, json, re, sys
+
+values = json.load(open(sys.argv[1]))
+regex = re.compile(values["providerRegex"])
+prefixes = [ipaddress.ip_network(p) for p in values["providerIpPrefixes"]]
+failed = False
+
+def check(what, got, want):
+    global failed
+    if got != want:
+        print(f"FAIL: {what}: {got}, expected {want}", file=sys.stderr)
+        failed = True
+
+for name in ["local-control-plane", "local-control-plane2", "local-worker", "local-worker2", "kind-control-plane",
+             "my-cluster-worker10"]:
+    check(f"node name {name}", bool(regex.fullmatch(name) and regex.search(name)), True)
+for name in ["local", "control-plane", "local-control-plane.example.com", "evil.example.com", "local-etcd",
+             "-worker", "LOCAL-worker", "local-worker\nx"]:
+    check(f"node name {name!r}", bool(regex.search(name)), False)
+
+def allowed(ip):
+    return any(ipaddress.ip_address(ip) in p for p in prefixes)
+
+for ip in ["172.18.0.2", "172.18.0.7", "172.19.0.3", "fc00:f853:ccd:e793::2"]:
+    check(f"IP address {ip}", allowed(ip), True)
+for ip in ["10.0.0.1", "192.168.1.10", "8.8.8.8", "172.32.0.1", "127.0.0.1", "2001:db8::1", "::1"]:
+    check(f"IP address {ip}", allowed(ip), False)
+sys.exit(1 if failed else 0)
+PYTHON
+
+# The upstream chart, with the values the HelmRelease gives it, at the version it pins
+repository="$(helm template addon "${approver}" "${kind_values[@]}" | yq 'select(.kind == "HelmRepository") | .spec.url')"
+version="$(yq '.spec.chart.spec.version' "${work}/approver-release.yaml")"
+yq '.spec.values' "${work}/approver-release.yaml" > "${work}/approver-upstream-values.yaml"
+if helm template kubelet-csr-approver kubelet-csr-approver --repo "${repository}" --version "${version}" \
+    --namespace kube-system -f "${work}/approver-upstream-values.yaml" > "${work}/approver-upstream.yaml"; then
+    kubeconform_check "${work}/approver-upstream.yaml" || fail "kubelet-csr-approver upstream chart: kubeconform"
+    args="$(yq 'select(.kind == "Deployment") | .spec.template.spec.containers[0].env' "${work}/approver-upstream.yaml")"
+    for expected in 'PROVIDER_REGEX' 'PROVIDER_IP_PREFIXES' 'BYPASS_DNS_RESOLUTION'; do
+        grep -q "${expected}" <<<"${args}" || fail "kubelet-csr-approver upstream chart: no ${expected} in the Deployment"
+    done
+else
+    fail "kubelet-csr-approver: helm template of the upstream chart ${repository} ${version}"
+fi
+
+if [[ "${failures}" -gt 0 ]]; then
+    echo "${failures} check(s) failed" >&2
+    exit 1
+fi
+echo "core addon chart checks passed"

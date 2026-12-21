@@ -154,7 +154,7 @@ cluster, so delete and recreate the cluster, `kind-cluster.sh --delete`, to chan
 | --- | --- |
 | `ca` | Uses the CA certificate created by `ca-cert.sh` as the cluster CA |
 | `audit` | Enables API server audit logging, to `$KIND_DATA_DIR/audit` |
-| `metrics` | Exposes the control plane components' metrics and approves the kubelet serving certificates |
+| `metrics` | Exposes the control plane components' metrics and has the kubelets request serving certificates signed by the cluster CA. `kind-cluster.sh` approves the first requests, then Flux deploys [kubelet-csr-approver](https://github.com/postfinance/kubelet-csr-approver), `local-cluster/core/charts/k8s/kubelet-csr-approver`, which approves later ones, e.g. after a node restart changes its IP address, and the yearly renewal. It only approves `kubernetes.io/kubelet-serving` requests from the kind nodes, for addresses in the kind Docker network |
 | `registry` | A local image registry at `localhost:5001`, kept when clusters are deleted, with deletes on, so `bin/registry-gc.sh` can remove old images, see [Disk space on a Mac](#disk-space-on-a-mac) |
 | `mirror` | Pull through caches for docker.io, registry.k8s.io, ghcr.io and quay.io, which expire what they cache after 7 days |
 | `image-gc` | kubelet removes images a node hasn't used for `KIND_IMAGE_GC_MAX_AGE`, default `72h`, `0s` turns it off. Otherwise it only removes them when the node's disk, all of Docker's, is 85% full. Needs Kubernetes 1.30 or later |

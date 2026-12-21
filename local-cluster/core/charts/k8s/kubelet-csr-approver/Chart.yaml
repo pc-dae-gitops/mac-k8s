@@ -1,0 +1,9 @@
+apiVersion: v2
+name: kubelet-csr-approver
+description: Kubelet CSR Approver, approves kind nodes' kubelet serving certificate requests
+version: 0.1.0
+appVersion: "0.1.0"
+dependencies:
+  - name: addon-lib
+    version: 0.1.0
+    repository: file://../../lib/addon-lib
