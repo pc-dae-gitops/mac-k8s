@@ -45,6 +45,17 @@ spec:
     pullSecret: "flux-system"
   kustomize:
     patches:
+      # The CPU request of the controllers that idle at a few millicores, Flux's is 100m each. setup.sh sets
+      # FLUX_IDLE_CONTROLLER_CPU_REQUEST to 25m for a kind cluster, whose node's CPU requests, not its use, kept the
+      # ARC runners Pending. source-controller and kustomize-controller use theirs. Before the Deployment patch
+      # below, which setup.sh appends the certificate and proxy operations to
+      - target:
+          kind: Deployment
+          name: (helm|notification|image-reflector|image-automation)-controller
+        patch: |
+          - op: replace
+            path: /spec/template/spec/containers/0/resources/requests/cpu
+            value: ${FLUX_IDLE_CONTROLLER_CPU_REQUEST:-100m}
       - target:
           kind: Deployment
         patch: |

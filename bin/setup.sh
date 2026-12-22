@@ -186,6 +186,8 @@ fi
 export KIND_CLUSTER=false
 if [[ "$(kubectl get nodes -o jsonpath='{.items[0].spec.providerID}')" == kind://* ]]; then
   export KIND_CLUSTER=true
+  # The idle Flux controllers' CPU request, see resources/flux-instance.yaml
+  export FLUX_IDLE_CONTROLLER_CPU_REQUEST="${FLUX_IDLE_CONTROLLER_CPU_REQUEST:-25m}"
 fi
 # metrics-server can only verify kubelet serving certificates if they are signed by the cluster CA, see kind metrics extra
 kubelet_config="$(kubectl get configmap -n kube-system kubelet-config -o jsonpath='{.data.kubelet}' 2>/dev/null || true)"
