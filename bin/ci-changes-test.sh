@@ -2,7 +2,7 @@
 
 # Tests bin/ci-changes.sh on commits in a scratch git repository, checking its output for each kind of change.
 # Usage: bin/ci-changes-test.sh
-# Version: 1.14
+# Version: 1.15
 
 set -euo pipefail
 
@@ -43,9 +43,10 @@ function outputs() {
     # helm_release_wait, the eleventh, and core_charts, the twelfth, after it. They default to false, so the cases written
     # before they were added are unchanged
     local build="${8}" terraform="${9:-false}" commit_status="${10:-false}" helm_release_wait="${11:-false}"
-    local core_charts="${12:-false}"
-    printf 'arc_runners_chart=%s\narc_runner_image=%s\nkind=%s\nworkflows=%s\nclaude_actions=%s\nci_scripts=%s\nalert_issues=%s\nterraform=%s\narc_runner_build=%s\ncommit_status=%s\nhelm_release_wait=%s\ncore_charts=%s' \
-        "$1" "$2" "$3" "$4" "$5" "$6" "$7" "${terraform}" "${build}" "${commit_status}" "${helm_release_wait}" "${core_charts}"
+    local core_charts="${12:-false}" orchestrator="${13:-false}" orchestrator_build="${14:-false}"
+    printf 'arc_runners_chart=%s\narc_runner_image=%s\nkind=%s\nworkflows=%s\nclaude_actions=%s\nci_scripts=%s\nalert_issues=%s\nterraform=%s\narc_runner_build=%s\ncommit_status=%s\nhelm_release_wait=%s\ncore_charts=%s\nclaude_orchestrator=%s\nclaude_orchestrator_build=%s' \
+        "$1" "$2" "$3" "$4" "$5" "$6" "$7" "${terraform}" "${build}" "${commit_status}" "${helm_release_wait}" "${core_charts}" \
+        "${orchestrator}" "${orchestrator_build}"
 }
 
 base="$(commit README.md)"
@@ -80,10 +81,10 @@ base="${head}"
 head="$(commit .github/workflows/claude.yaml)"
 expect "${base}" "${head}" "$(outputs false false false true false false false false)"
 
-# The CD workflow builds the image when it changes
+# The CD workflow builds the images when it changes
 base="${head}"
 head="$(commit .github/workflows/cd.yaml)"
-expect "${base}" "${head}" "$(outputs false false false true false false false true)"
+expect "${base}" "${head}" "$(outputs false false false true false false false true false false false false false true)"
 
 base="${head}"
 head="$(commit .github/actions/claude-agent/watch-merge-runs)"
@@ -104,7 +105,21 @@ expect "${base}" "${head}" "$(outputs false false false true false false false f
 
 base="${head}"
 head="$(commit bin/ci-changes.sh)"
-expect "${base}" "${head}" "$(outputs true true true true true true true false true true true true)"
+expect "${base}" "${head}" "$(outputs true true true true true true true false true true true true true)"
+
+# The orchestration server, issue #118: its image is built, its chart only checked. The agent's session client is
+# checked against it, and is a Claude action and a workflow change
+base="${head}"
+head="$(commit images/claude-orchestrator/claude_orchestrator/sessions.py)"
+expect "${base}" "${head}" "$(outputs false false false false false false false false false false false false true true)"
+
+base="${head}"
+head="$(commit local-cluster/apps/claude-orchestrator/chart/values.yaml)"
+expect "${base}" "${head}" "$(outputs false false false false false false false false false false false false true)"
+
+base="${head}"
+head="$(commit .github/actions/claude-agent/agent-session)"
+expect "${base}" "${head}" "$(outputs false false false true true false false false false false false false true)"
 
 # The alert issues action, its workflow and alerts/, the action is also a Claude action and a workflow change
 base="${head}"
@@ -199,8 +214,8 @@ head="$(commit bin/ns-list.sh)"
 expect "${base}" "${head}" "$(outputs false false false false false false false false)"
 
 # A new branch's push, with no base, checks everything in the repository
-expect 0000000000000000000000000000000000000000 "${head}" "$(outputs true true true true true true true true true true true true)"
-expect 1111111111111111111111111111111111111111 "${head}" "$(outputs true true true true true true true true true true true true)"
+expect 0000000000000000000000000000000000000000 "${head}" "$(outputs true true true true true true true true true true true true true true)"
+expect 1111111111111111111111111111111111111111 "${head}" "$(outputs true true true true true true true true true true true true true true)"
 
 if [[ "${failures}" -gt 0 ]]; then
     echo "${failures} test(s) failed" >&2

@@ -22,10 +22,14 @@
 # and resources/flux-instance.yaml.
 # core_charts is the core addon charts and the HelmReleases that deploy them, local-cluster/core/charts,
 # bin/ci-core-charts.sh.
+# claude_orchestrator is the Claude agent's orchestration server and session store, images/claude-orchestrator, its
+# chart, local-cluster/apps/claude-orchestrator, and the agent's session client, which bin/ci-claude-orchestrator.sh
+# runs against it, .github/actions/claude-agent/agent-session. claude_orchestrator_build is for the CD workflow, which
+# builds and pushes its image when images/claude-orchestrator or cd.yaml changes.
 # arc_runner_build is for the CD workflow, .github/workflows/cd.yaml, which builds and pushes the arc-runner image when
 # images/arc-runner or cd.yaml changes, but not for a change to the CI scripts, which doesn't change the image.
 # Usage: bin/ci-changes.sh <base commit> [<head commit>]
-# Version: 1.16
+# Version: 1.17
 
 set -euo pipefail
 
@@ -60,3 +64,5 @@ echo "arc_runner_build=$(changed '^(images/arc-runner/|\.github/workflows/cd\.ya
 echo "commit_status=$(check '^(local-cluster/bases/flux/alerts\.yaml$|local-cluster/templates/namespace/|local-cluster/resourcesets/apps\.yaml$|bin/secrets\.sh$|bin/lib\.sh$|bin/test/eso-template/)')"
 echo "helm_release_wait=$(check '^(local-cluster/resourcesets/apps\.yaml$|local-cluster/templates/helm-release[^/]*/|resources/flux-instance\.yaml$)')"
 echo "core_charts=$(check '^local-cluster/core/charts/')"
+echo "claude_orchestrator=$(check '^(images/claude-orchestrator/|local-cluster/apps/claude-orchestrator/|\.github/actions/claude-agent/agent-session$)')"
+echo "claude_orchestrator_build=$(changed '^(images/claude-orchestrator/|\.github/workflows/cd\.yaml$)')"

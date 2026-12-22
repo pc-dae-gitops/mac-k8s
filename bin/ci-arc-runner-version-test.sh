@@ -2,7 +2,7 @@
 
 # Tests bin/ci-arc-runner-version.sh and bin/ci-arc-runner-tag.sh on commits in a scratch git repository.
 # Usage: bin/ci-arc-runner-version-test.sh
-# Version: 1.1
+# Version: 1.2
 
 set -euo pipefail
 
@@ -125,6 +125,40 @@ got="$("${TAG}" pull_request "$(printf 'b%.0s' {1..100})")"
 pattern=$'^tag=0\\.5\\.0-b{60}-[0-9]{6}-[0-9]{6}\nrelease=false$'
 if [[ ! "${got}" =~ ${pattern} ]]; then
     echo "FAIL: pull request with a long branch: ${got}" >&2
+    failures=$((failures + 1))
+fi
+
+# Another image, the claude-orchestrator's, its version the chart's imageTag. Its tests aren't in the image
+mkdir -p images/claude-orchestrator/tests local-cluster/apps/claude-orchestrator/chart
+# orchestrator <version> <chart tag> [<file to change>...]
+function orchestrator() {
+    echo "$1" > images/claude-orchestrator/VERSION
+    printf 'image: ""\nimageTag: %s\n' "$2" > local-cluster/apps/claude-orchestrator/chart/values.yaml
+    shift 2
+    for file in "$@"; do
+        echo "${RANDOM}" >> "${file}"
+    done
+    git add -A
+    git commit -qm orchestrator
+    git rev-parse HEAD
+}
+function orchestrator_check() {
+    IMAGE_DIR=images/claude-orchestrator VALUES=local-cluster/apps/claude-orchestrator/chart/values.yaml \
+        VALUES_KEY=imageTag "${VERSION_CHECK}" "$@"
+}
+base="$(orchestrator 0.1.0 0.1.0 images/claude-orchestrator/Dockerfile)"
+head="$(orchestrator 0.1.0 0.1.0 images/claude-orchestrator/tests/test_x.py images/claude-orchestrator/requirements-test.txt)"
+expect pass "orchestrator: only its tests changed" orchestrator_check "${base}" "${head}"
+base="${head}"
+head="$(orchestrator 0.1.0 0.1.0 images/claude-orchestrator/server.py)"
+expect fail "orchestrator: its code changed without a new version" orchestrator_check "${base}" "${head}"
+head="$(orchestrator 0.1.1 0.1.1 images/claude-orchestrator/server.py)"
+expect pass "orchestrator: its code changed with a patch release" orchestrator_check "${base}" "${head}"
+head="$(orchestrator 0.1.2 0.1.1)"
+expect fail "orchestrator: the chart's imageTag isn't the version" orchestrator_check "${base}" "${head}"
+got="$(VERSION_FILE=images/claude-orchestrator/VERSION "${TAG}" push main)"
+if [[ "${got}" != $'tag=0.1.2\nrelease=true' ]]; then
+    echo "FAIL: the orchestrator's tag: ${got}" >&2
     failures=$((failures + 1))
 fi
 

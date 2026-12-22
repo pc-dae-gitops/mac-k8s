@@ -1,0 +1,32 @@
+{{- if .Values.networkPolicy.enabled }}
+# Only the Claude agent runners' namespaces, those of config.repositories, reach the session store. Its own token check
+# still applies. Egress is open, it calls GitHub and the Kubernetes API
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "claude-orchestrator.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "claude-orchestrator.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "claude-orchestrator.selector" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    {{- if .Values.config.repositories }}
+    - from:
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values:
+                  {{- range .Values.config.repositories }}
+                  - {{ .namespace | quote }}
+                  {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.service.port }}
+    {{- end }}
+{{- end }}

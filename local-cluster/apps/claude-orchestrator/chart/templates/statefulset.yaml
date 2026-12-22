@@ -1,0 +1,102 @@
+# One replica: it polls GitHub and keeps the merges in progress and the sessions on its volume, /data
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "claude-orchestrator.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "claude-orchestrator.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  serviceName: {{ include "claude-orchestrator.name" . }}
+  selector:
+    matchLabels:
+      {{- include "claude-orchestrator.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "claude-orchestrator.labels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include "claude-orchestrator.config" . | sha256sum }}
+    spec:
+      serviceAccountName: {{ include "claude-orchestrator.name" . }}
+      {{- with include "claude-orchestrator.pullSecret" . }}
+      imagePullSecrets:
+        - name: {{ . }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: orchestrator
+          image: {{ include "claude-orchestrator.image" . }}
+          args: ["--config", "/etc/claude-orchestrator/config.json"]
+          ports:
+            - name: http
+              containerPort: {{ .Values.service.port }}
+          env:
+            # Optional: without the App's Secret only the session store runs
+            - name: GITHUB_APP_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.githubAppSecret }}
+                  key: github_app_id
+                  optional: true
+            - name: GITHUB_APP_PRIVATE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.githubAppSecret }}
+                  key: github_app_private_key
+                  optional: true
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          # exec, not httpGet, so the NetworkPolicy needn't let the kubelet in
+          readinessProbe:
+            exec:
+              command: ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:{{ .Values.service.port }}/healthz', timeout=5)"]
+            periodSeconds: 30
+            timeoutSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:{{ .Values.service.port }}/healthz', timeout=5)"]
+            initialDelaySeconds: 30
+            periodSeconds: 60
+            timeoutSeconds: 10
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/claude-orchestrator
+              readOnly: true
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "claude-orchestrator.name" . }}
+        - name: tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with .Values.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.storageSize }}

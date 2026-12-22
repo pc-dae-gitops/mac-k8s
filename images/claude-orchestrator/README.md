@@ -1,0 +1,209 @@
+**Classification:** Internal
+**Document Status:** Draft v0.1
+**Review Status:** Unreviewed AI output
+
+# Claude orchestration server
+
+A small Python server, issue #118, that runs in the kind cluster next to the Claude agents' runners. It does two jobs:
+
+- **It watches the agent's work.** It polls the open issues and pull requests the agent works on in the repositories
+  it is configured for. When it looks as if something has been dropped, it nudges the agent, and it can take over the
+  `merge` job of `.github/workflows/claude-agent.yaml`, so no Actions runner waits for up to 150 minutes per merge.
+- **It is the agent's session store, issue #116.** It keeps the agent's latest Claude Code session for each issue and
+  pull request on its volume, so the next run resumes the conversation, see `agent-session` in
+  `.github/actions/claude-agent`.
+
+It runs no Claude itself. It uses its own GitHub App, `pc-dae-claude-orchestrator`, so its comments appear as
+`pc-dae-claude-orchestrator[bot]`, not as the agent.
+
+| Path | What it is |
+| ---- | ---------- |
+| `claude_orchestrator/orchestrator.py` | The poll: nudges, reruns and merges |
+| `claude_orchestrator/sessions.py` | The session store's API, its TokenReview check and its storage |
+| `claude_orchestrator/github.py` | A small GitHub REST client: the App's installation tokens, ETag conditional requests and pagination |
+| `claude_orchestrator/config.py` | Its configuration, the `config.json` the chart renders from its values |
+| `tests` | pytest tests, against recorded GitHub API responses (`tests/fake.py`) and a local session store |
+| `local-cluster/apps/claude-orchestrator/chart` | Its Helm chart: a StatefulSet with one replica and a PVC, a ClusterIP Service, a NetworkPolicy and the RBAC for TokenReviews |
+
+## What it does each poll
+
+Every `pollSeconds`, 300 by default, it looks at each configured repository's open issues labelled `claude` and the
+open pull requests the agent opened:
+
+1. **A human's comment with no answer.** This is a comment, review or inline comment newer than the latest
+   `handled-through` time in the agent's `<!-- claude-agent-status ... -->` comments, and older than
+   `nudgeAfterMinutes` (15 by default). Only comments by people with write access count, as only they can start the
+   agent.
+   - When the agent's status comment says a run is going, there is nothing to do.
+   - When a run of `claude.yaml` for it is queued, matched by its `display_title` and time, e.g. waiting for a runner,
+     it posts one notice saying so, and edits that notice as things change rather than posting another.
+   - When there is no run, it posts a **nudge**: a comment that mentions `@claude`, which starts the agent. It nudges
+     once per comment. After that, a human takes it from there.
+2. **A run that ended early.** The agent's status comment says it is working, but its workflow run failed, timed out
+   or was cancelled, so its finish step never ran. It reruns the failed jobs up to `maxReruns` attempts (2 by
+   default), then nudges the agent once.
+3. **An approved pull request, for a repository with `merge: true`.** This is a pull request from the agent's
+   `claude/` branches, approved at its head commit by someone with write access. It does what the merge job did:
+   - waits for the agent's runs on the pull request and on the issues it closes
+   - waits for every workflow run on the approved commit, rerunning failures that look transient (a cancelled run,
+     or a log that matches `transientPattern`), at most `maxReruns` times
+   - squash-merges with the approved commit as the required head, then deletes the branch
+   - watches the runs on the default branch and, when one fails, raises an issue labelled `claude` for the agent
+   - reports the merge on the issue each closed issue was raised from, its `<!-- claude-origin -->` marker
+   When a check still fails after reruns, it nudges the agent on the pull request.
+
+The merges in progress are kept in `/data/state.json`, so a restart carries on. Everything else comes from GitHub's
+markers each poll. The GET requests are conditional on their last ETag, so the repeated polls barely touch the rate
+limit.
+
+### Its comments
+
+- Every comment starts with a `<!-- claude-orchestrator: <kind> -->` marker.
+- Only nudges and reports, `nudge ...` and `report ...`, mention `@claude`, as the first word of their second line.
+- Every other comment, a **notice**, has the trigger phrase broken up, even inside a login it mentions.
+- `authorise` in `claude-agent.yaml` lets the orchestrator App's comments start the agent only when they mention the
+  trigger phrase. Its job `if` doesn't even start a runner for a notice. It lets the issues the orchestrator raises
+  start the agent too.
+- The tests check this rule for every comment in every test, see `tests/conftest.py`. `bin/ci-claude-actions.sh`
+  checks `authorise` with nudges, notices and the orchestrator's issues.
+
+## The session store API
+
+| Request | Response |
+| --- | --- |
+| `GET /v1/sessions/<owner>/<repo>/<number>` | `200` with the gzipped transcript as the body, and its ID in the `Claude-Session-Id` header. `404` when there's none |
+| `PUT /v1/sessions/<owner>/<repo>/<number>` | The body is the gzipped transcript, with the `Claude-Session-Id: <uuid>` and `Claude-Agent-Run-Id: <run id>` headers. `204` once it's stored |
+| `GET /healthz` | `200` |
+
+- **Auth:** `Authorization: Bearer <token>`, the runner pod's `claude-runner-sa` token, projected for the audience
+  `claude-session-store`, see the arc-runners chart's `sessionStore`.
+  - It is checked with a TokenReview for that audience.
+  - Then the token's namespace and ServiceAccount are looked up in `config.repositories`, never parsed from the name.
+    Each maps to the one repository it may use.
+  - Any other repository, namespace, ServiceAccount or audience gets `403`, and a missing token gets `401`.
+- **Validation:** the owner, repository and number are checked before the token, so a path such as `..` is rejected
+  with `400` or `404`. So are a session ID that isn't a lower-case UUID, a body that isn't gzipped, and a body over
+  `maxSessionMB` (64MB by default, `413`).
+- **Storage:** sessions are kept under `/data/sessions/<owner>/<repo>/`:
+  - `<number>.<session id>.gz` is the transcript, and `<number>.json` names the latest one.
+  - Each is written to a temporary file and renamed, so a crash never leaves a half-written session.
+  - Once a day, sessions for issues and pull requests closed more than `sessionRetentionDays` ago (30 by default) are
+    removed.
+- **Contents:** transcripts hold what the agent read. Only paths, sizes and status codes are logged, never their
+  contents.
+
+`bin/ci-claude-orchestrator.sh` runs the agent's own client, `agent-session`, against this server, so the two agree.
+
+## Configuration
+
+The chart's `config` values become `/etc/claude-orchestrator/config.json`. The main ones:
+
+| Value | Default | What it does |
+| --- | --- | --- |
+| `dryRun` | `true` | Logs what it would do, without commenting, rerunning or merging. The session store works either way |
+| `repositories` | `[]` | `{repo, namespace, serviceAccount: claude-runner-sa, watch: true, merge: false}` for each repository. `namespace` is its Claude agent runner scale set's |
+| `pollSeconds`, `mergePollSeconds` | `300`, `60` | How often it polls, and how often it moves merges in progress on |
+| `nudgeAfterMinutes`, `lookbackHours` | `15`, `72` | How long a comment can go unanswered, and how far back it looks |
+| `maxReruns`, `mergeWaitMinutes`, `mergeWatchMinutes` | `2`, `60`, `60` | As the merge job's inputs |
+
+The App's ID and private key come from the `claude-orchestrator-github-app` Secret, in its `github_app_id` and
+`github_app_private_key` keys. It needs no installation IDs, as it looks each repository's installation up with the
+App's JWT. Without the Secret, only the session store runs.
+
+## Deploying it
+
+1. **Create the GitHub App** `pc-dae-claude-orchestrator`, with no webhook, and these repository permissions:
+   - Actions: read and write, to rerun jobs
+   - Contents: read and write, to merge and delete the merged branch
+   - Pull requests: read and write, to merge and comment
+   - Issues: read and write, to comment and raise issues for failed runs
+   - Checks: read, for the failed jobs' annotations
+   - Metadata: read
+
+   Install it on the repositories it watches, and on those whose issues it reports merges to. Generate a private key.
+2. **Add its credentials** to `~/.bash_creds.sh`:
+
+   ```bash
+   export GITHUB_CLAUDE_ORCHESTRATOR_APP_ID=<the App ID>
+   export GITHUB_CLAUDE_ORCHESTRATOR_APP_PRIVATE_KEY="$(cat <path to the .pem>)"
+   ```
+
+3. **Add the app** to the configuration repository's `local-cluster/apps/inputs/apps.yaml`. Then run `deploy-apps.sh`,
+   which writes the App's credentials to Vault at `apps/claude-orchestrator/claude-orchestrator-github-app`. For
+   example:
+
+   ```yaml
+   - name: claude-orchestrator
+     namespace: claude-orchestrator
+     source:
+       sourceSecret: gitops-read
+     secrets:
+       claude-orchestrator-github-app:
+         github_app_id: ${GITHUB_CLAUDE_ORCHESTRATOR_APP_ID}
+         github_app_private_key: ${GITHUB_CLAUDE_ORCHESTRATOR_APP_PRIVATE_KEY}
+       gitops-read:
+         username: git
+         password: ${GITHUB_TOKEN_GITOPS_READ}
+     releases:
+       - name: claude-orchestrator
+         chart: ./local-cluster/apps/claude-orchestrator/chart
+         values:
+           storageClass: ${storageClass}
+           config:
+             dryRun: true
+             repositories:
+               - repo: pc-dae-gitops/mac-k8s
+                 namespace: claude-pc-dae-gitops-mac-k8s
+   ```
+
+4. **Read its log** while it runs in dry-run mode: `kubectl logs -n claude-orchestrator claude-orchestrator-0`. It logs
+   each thing it would do once. When that looks right, set `dryRun: false`.
+5. **Turn on the session store** for each Claude agent runner scale set in `apps.yaml`, with
+   `sessionStore.enabled: true` and `sessionStore.url: http://claude-orchestrator.claude-orchestrator.svc:8080`.
+
+For a dry run from a laptop, poll once with a token that can read the repositories:
+`GITHUB_TOKEN="$(gh auth token)" python -m claude_orchestrator --config config.json --once --dry-run`.
+
+## Switching a repository's merges over
+
+The merge job and the server must never both merge, so switch one repository at a time:
+
+1. In the repository's `.github/workflows/claude.yaml`, pass `merge-on-approval: false` to `claude-agent.yaml`, and
+   merge that. From then on, approvals don't start the merge job.
+2. In `apps.yaml`, set `merge: true` for the repository. Until this deploys, approved pull requests wait. Approve again
+   afterwards, or merge by hand.
+
+**To roll back,** do it in the reverse order: set `merge: false` first, then remove `merge-on-approval: false`.
+
+## Testing it
+
+```bash
+make test                      # pytest in a virtual environment
+../../bin/ci-claude-orchestrator.sh   # everything CI runs: pytest, hadolint, the chart, the session client
+```
+
+## AI Generation Disclosure
+
+| Field | Value |
+| --- | --- |
+| AI Involvement | Drafted |
+| AI Model | Claude Opus 5.5 (`claude-opus-5-5`) |
+| AI Platform | Claude Code, through claude-code-action in GitHub Actions |
+| Human Accountable | Paul Carlton |
+| Date of Generation | 22 December 2026 |
+| Document Status | Draft v0.1 |
+| Review Status | Unreviewed AI output |
+| Classification | Internal |
+| Intended Audience and Distribution Scope | The maintainers of pc-dae-gitops/mac-k8s and its configuration repositories |
+| Personal Data | No |
+| Known Limitations | Tested with recorded GitHub API responses, a local session store, and a read-only dry run against pc-dae-gitops/mac-k8s. Not yet run in the cluster or with the orchestrator GitHub App, which doesn't exist yet |
+
+## Input Document Register
+
+| Ref | Title | Type | Author/Source | Date | Classification | How Used |
+| --- | --- | --- | --- | --- | --- | --- |
+| IDR-001 | Issue #118, Orchestration server that nudges the Claude agent and merges approved pull requests, and its comments | Conversation | pc-dae-gitops/mac-k8s, Paul Carlton and the Claude agent | 22 December 2026 | Internal | The requirements, the session store API and the decision to use a separate GitHub App |
+| IDR-002 | `.github/workflows/claude-agent.yaml` and `.github/actions/claude-agent` | Source code | pc-dae-gitops/mac-k8s | 22 December 2026 | Internal | The merge job's behaviour, the status comment markers and the session client, which the server reimplements or serves |
+| IDR-003 | `local-cluster/apps/arc-runners/chart`, `local-cluster/resourcesets/apps.yaml`, `bin/deploy-apps.sh` | Source code | pc-dae-gitops/mac-k8s | 22 December 2026 | Internal | How apps, their secrets and the runners' session store tokens are deployed |
+| IDR-004 | `local-cluster/apps/inputs/apps.yaml` | Configuration | pc-dae-gitops/aws-eks-voters | 22 December 2026 | Internal | The Claude agent apps' entries, for the deployment example |
+| IDR-005 | AI Training Data / General Knowledge | AI Training Data / General Knowledge | Anthropic | June 2026 | Public | GitHub's REST API, Kubernetes TokenReviews and Python's standard library |

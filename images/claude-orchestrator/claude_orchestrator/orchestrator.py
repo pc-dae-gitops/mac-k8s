@@ -1,0 +1,670 @@
+"""Watches the repositories' open issues and pull requests for the Claude agent, issue #118.
+
+Each poll, for every open issue with the agent's label and every open pull request the agent opened:
+
+- a human's comment newer than the agent's last status comment's handled-through time, older than nudge_after_minutes:
+  when an agent run for it is queued or running, one notice says so, edited, not reposted. When there's none, a nudge,
+  a comment mentioning the trigger phrase, starts the agent, once per comment
+- a run whose status comment says the agent is working, but whose workflow run failed or was cancelled: rerun its
+  failed jobs, up to max_reruns, then a nudge
+- for a repository with merge on, a pull request from the agent's branches approved by a human with write access:
+  what the merge job in claude-agent.yaml did, wait for the agent's runs on it and the issues it closes, wait for every
+  workflow run on the approved commit, rerunning transient failures, merge with the approved commit as the head, watch
+  the runs on the default branch, raising an issue for the agent when one fails, and report the merge on the issues the
+  closed issues were raised from
+
+Every comment it posts starts with a <!-- claude-orchestrator marker. Only nudges mention the trigger phrase, so
+claude-agent.yaml's authorise ignores every other comment of the orchestrator's App. Most state is GitHub's markers,
+the merges in progress are kept in the state file on the volume, so a restart carries on.
+"""
+
+import json
+import logging
+import os
+import re
+import tempfile
+import time
+from datetime import datetime, timezone
+from typing import Callable, Dict, List, Optional
+
+from .config import Config, Repository
+from .github import GitHub, GitHubError
+
+log = logging.getLogger(__name__)
+
+STATUS_MARKER = "<!-- claude-agent-status"
+MARKER = "<!-- claude-orchestrator"
+NOTICE = "<!-- claude-orchestrator: notice -->"
+FAILED = ("failure", "timed_out", "startup_failure", "cancelled", "action_required")
+AGENT_EVENTS = ("issues", "issue_comment", "pull_request_review", "pull_request_review_comment")
+ORIGIN = re.compile(r"<!-- claude-origin: ([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([0-9]+) -->")
+RAISED_FROM = re.compile(r"Raised from ([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([0-9]+)")
+WRITE = ("admin", "maintain", "write")
+
+CLOSING_ISSUES = """query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) { closingIssuesReferences(first: 10) { nodes { number } } }
+  }
+}"""
+
+
+def parse_time(value: Optional[str]) -> float:
+    if not value:
+        return 0.0
+    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+
+
+def iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class State:
+    """The merges in progress, in a JSON file on the volume, written to a temporary file and renamed."""
+
+    def __init__(self, path: Optional[str]):
+        self.path = path
+        self.data: Dict = {"merges": {}}
+        if path and os.path.exists(path):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    self.data = json.load(f)
+            except (OSError, ValueError) as e:
+                log.error("couldn't read the state file %s, starting afresh: %s", path, e)
+        self.data.setdefault("merges", {})
+
+    @property
+    def merges(self) -> Dict[str, Dict]:
+        return self.data["merges"]
+
+    def save(self) -> None:
+        if not self.path:
+            return
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(self.path) or ".", prefix=".state-")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(self.data, f, indent=1, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.path)
+
+
+class Orchestrator:
+    def __init__(self, config: Config, client: Callable[[str], GitHub], state: State,
+                 clock: Callable[[], float] = time.time):
+        self.config = config
+        self.client = client
+        self.state = state
+        self.clock = clock
+        self.transient = re.compile(config.transient_pattern, re.IGNORECASE)
+        self.actions: List[str] = []  # what it did, or would do in dry-run mode, for the tests and the log
+        self._permissions: Dict[str, str] = {}
+        self._logged: set = set()
+
+    # --- acting, or in dry-run mode only logging
+
+    def _act(self, description: str, fn: Callable, *args):
+        self.actions.append(description)
+        if self.config.dry_run:
+            # Each poll finds the same things to do, logged once
+            if description not in self._logged:
+                self._logged.add(description)
+                log.info("dry run, would %s", description)
+            return None
+        log.info("%s", description)
+        return fn(*args)
+
+    def safe(self, body: str) -> str:
+        """A notice mustn't start the agent: breaks up any trigger phrase in it, e.g. in a login it mentions."""
+        phrase = self.config.trigger_phrase
+        return body.replace(phrase, phrase[0] + "​" + phrase[1:])
+
+    def comment(self, gh: GitHub, repo: str, number: int, kind: str, text: str):
+        """Posts a comment starting with <!-- claude-orchestrator: <kind> -->. Only a nudge or a report, kind
+        "nudge ..." or "report ...", mentions the trigger phrase, it starts the agent, anything else has it broken up."""
+        nudge = kind.split(" ", 1)[0] in ("nudge", "report")
+        body = f"{MARKER}: {kind} -->\n"
+        body += f"{self.config.trigger_phrase}, {text}" if nudge else self.safe(text)
+        return self._act(f"comment on {repo}#{number}: {kind}", gh.send, "POST",
+                         f"/repos/{repo}/issues/{number}/comments", {"body": body})
+
+    # --- reading
+
+    def can_write(self, gh: GitHub, repo: str, login: str) -> bool:
+        key = f"{repo}:{login}".lower()
+        if key not in self._permissions:
+            try:
+                self._permissions[key] = gh.get(f"/repos/{repo}/collaborators/{login}/permission").get("permission", "")
+            except GitHubError as e:
+                log.warning("couldn't get %s's permission on %s: %s", login, repo, e)
+                return False
+        return self._permissions[key] in WRITE
+
+    def status_comments(self, comments: List[Dict]) -> List[Dict]:
+        """The agent's status comments, with their run ids and handled-through times."""
+        found = []
+        for c in comments:
+            body = c.get("body") or ""
+            if c["user"]["login"] != self.config.agent_bot or not body.startswith(STATUS_MARKER):
+                continue
+            first = body.split("\n", 1)[0]
+            run = re.search(r"run=([0-9]+)", first)
+            handled = re.search(r"handled-through=([0-9TZ:-]+)", first)
+            found.append({"run": int(run.group(1)) if run else None,
+                          "handled": handled.group(1) if handled else None, "comment": c})
+        return found
+
+    def run(self, gh: GitHub, repo: str, run_id: int, runs: Dict[int, Dict]) -> Optional[Dict]:
+        if run_id in runs:
+            return runs[run_id]
+        try:
+            runs[run_id] = gh.get(f"/repos/{repo}/actions/runs/{run_id}")
+        except GitHubError as e:
+            log.warning("couldn't read run %s on %s: %s", run_id, repo, e)
+            runs[run_id] = None
+        return runs[run_id]
+
+    def agent_runs(self, gh: GitHub, repo: str) -> Dict[int, Dict]:
+        try:
+            runs = gh.get(f"/repos/{repo}/actions/workflows/{self.config.agent_workflow}/runs",
+                          {"per_page": 50}).get("workflow_runs", [])
+        except GitHubError as e:
+            log.warning("couldn't list %s's agent runs: %s", repo, e)
+            runs = []
+        return {r["id"]: r for r in runs}
+
+    def human_comments(self, gh: GitHub, repo: str, item: Dict, comments: List[Dict]) -> List[Dict]:
+        """Comments, reviews and inline comments by people who can start the agent, as {at, by, url, id}."""
+        found = []
+        for c in comments:
+            found.append({"at": c["created_at"], "by": c["user"], "url": c["html_url"], "id": f"comment-{c['id']}",
+                          "body": c.get("body") or ""})
+        if item.get("pull_request"):
+            number = item["number"]
+            for r in gh.paginate(f"/repos/{repo}/pulls/{number}/reviews"):
+                # Approvals are for the merge, an empty COMMENTED review is only the container of inline comments
+                if not (r.get("state") == "CHANGES_REQUESTED" or
+                        (r.get("state") == "COMMENTED" and (r.get("body") or "").strip())):
+                    continue
+                found.append({"at": r.get("submitted_at"), "by": r["user"], "url": r["html_url"],
+                              "id": f"review-{r['id']}", "body": r.get("body") or ""})
+            for c in gh.paginate(f"/repos/{repo}/pulls/{number}/comments"):
+                found.append({"at": c["created_at"], "by": c["user"], "url": c["html_url"],
+                              "id": f"inline-{c['id']}", "body": c.get("body") or ""})
+        bots = (self.config.agent_bot, self.config.orchestrator_bot)
+        return [c for c in found if c["at"] and (c["by"] or {}).get("type") != "Bot" and c["by"]["login"] not in bots]
+
+    # --- the poll
+
+    def poll(self) -> None:
+        for repository in self.config.repositories:
+            try:
+                self.poll_repository(repository)
+            except Exception:  # noqa: BLE001 - one repository's failure mustn't stop the others
+                log.exception("polling %s failed", repository.repo)
+        self.advance_merges()
+
+    def poll_repository(self, repository: Repository) -> None:
+        repo = repository.repo
+        gh = self.client(repo)
+        self._permissions = {}
+        issues = gh.paginate(f"/repos/{repo}/issues", {"state": "open", "labels": self.config.label})
+        pulls = [p for p in gh.paginate(f"/repos/{repo}/pulls", {"state": "open"})
+                 if p["user"]["login"] == self.config.agent_bot]
+        items = {i["number"]: i for i in issues}
+        for p in pulls:
+            if p["number"] not in items:
+                items[p["number"]] = {"number": p["number"], "title": p["title"], "pull_request": {},
+                                      "html_url": p["html_url"], "user": p["user"]}
+        runs = self.agent_runs(gh, repo) if repository.watch else {}
+        for number in sorted(items):
+            try:
+                if repository.watch:
+                    self.check_item(gh, repo, items[number], runs)
+            except Exception:  # noqa: BLE001
+                log.exception("checking %s#%s failed", repo, number)
+        if repository.merge:
+            for p in pulls:
+                try:
+                    self.check_approval(gh, repo, p)
+                except Exception:  # noqa: BLE001
+                    log.exception("checking %s#%s's approval failed", repo, p["number"])
+
+    def check_item(self, gh: GitHub, repo: str, item: Dict, runs: Dict[int, Dict]) -> None:
+        number = item["number"]
+        comments = gh.paginate(f"/repos/{repo}/issues/{number}/comments")
+        statuses = self.status_comments(comments)
+        mine = [c for c in comments if c["user"]["login"] == self.config.orchestrator_bot
+                and (c.get("body") or "").startswith(MARKER)]
+        now = self.clock()
+        self.check_failed_runs(gh, repo, number, statuses, runs, mine)
+
+        handled = max((s["handled"] for s in statuses if s["handled"]), default="")
+        since = max(handled, iso(now - self.config.lookback_hours * 3600))
+        due = iso(now - self.config.nudge_after_minutes * 60)
+        unanswered = sorted((c for c in self.human_comments(gh, repo, item, comments) if since < c["at"] <= due),
+                            key=lambda c: c["at"])
+        unanswered = [c for c in unanswered if self.can_write(gh, repo, c["by"]["login"])]
+        notice = next((c for c in mine if c["body"].startswith(NOTICE)), None)
+        if not unanswered:
+            if notice and "has answered" not in notice["body"]:
+                self.edit_notice(gh, repo, number, notice,
+                                 f"The Claude agent has answered the comments up to {handled or 'now'}.")
+            return
+
+        first = unanswered[0]
+        # A run the agent's status comment says is going needs no notice, the status comment says so
+        if any(self.going(gh, repo, s, runs) for s in statuses):
+            return
+        active = self.active_runs(gh, repo, item, runs, first["at"])
+        if active:
+            links = ", ".join(f"[{r.get('status', 'running').replace('_', ' ')}]({r['html_url']})" for r in active)
+            text = (f"The Claude agent has a run for the comments since {handled or 'the start'}: {links}. "
+                    f"It answers them when that run gets to them.")
+            self.edit_notice(gh, repo, number, notice, text)
+            return
+        key = f"nudge {first['id']}"
+        if any(c["body"].startswith(f"{MARKER}: {key} -->") for c in mine):
+            return  # nudged once already, a human takes it from here
+        others = len(unanswered) - 1
+        more = f", and {others} more after it," if others else ""
+        self.comment(gh, repo, number, key,
+                     f"[this comment by `{first['by']['login']}`]({first['url']}){more} has had no reply since "
+                     f"{first['at']}, and no agent run is queued for it. Read the conversation, and answer the comments "
+                     f"from humans since your last reply. Posted by the orchestration server, which watches for "
+                     f"comments the agent hasn't answered.")
+
+    def edit_notice(self, gh, repo, number, notice, text):
+        """Posts the item's one notice, or edits it when what it says has changed."""
+        body = f"{NOTICE}\n{self.safe(text)}"
+        if notice is None:
+            if "has answered" in text:
+                return
+            self._act(f"post the notice on {repo}#{number}", gh.send, "POST",
+                      f"/repos/{repo}/issues/{number}/comments", {"body": body})
+        elif notice["body"] != body:
+            self._act(f"edit the notice on {repo}#{number}", gh.send, "PATCH",
+                      f"/repos/{repo}/issues/comments/{notice['id']}", {"body": body})
+
+    def going(self, gh, repo, s: Dict, runs) -> bool:
+        """Whether a status comment's run is still going."""
+        if not s["run"] or s["handled"]:
+            return False
+        r = self.run(gh, repo, s["run"], runs)
+        return bool(r) and r.get("status") != "completed"
+
+    def active_runs(self, gh, repo, item, runs, since: str) -> List[Dict]:
+        """The agent's workflow's runs queued or going for an issue or pull request, by its title, created since the
+        comment, e.g. waiting for a runner, before the agent posts its status comment."""
+        active: Dict[int, Dict] = {}
+        since_ts = parse_time(since) - 60
+        for r in runs.values():
+            if (r.get("status") != "completed" and r.get("display_title") == item.get("title")
+                    and parse_time(r.get("created_at")) >= since_ts):
+                active[r["id"]] = r
+        return [active[k] for k in sorted(active)]
+
+    def check_failed_runs(self, gh, repo, number, statuses, runs, mine) -> None:
+        """A status comment with no handled-through time, whose run failed: its finish step never ran."""
+        cutoff = self.clock() - self.config.lookback_hours * 3600
+        finished = {s["run"] for s in statuses if s["handled"]}
+        for s in statuses:
+            if not s["run"] or s["handled"] or s["run"] in finished:
+                continue
+            if parse_time(s["comment"]["created_at"]) < cutoff:
+                continue
+            r = self.run(gh, repo, s["run"], runs)
+            if not r or r.get("status") != "completed" or r.get("conclusion") not in FAILED:
+                continue
+            attempt = int(r.get("run_attempt") or 1)
+            if attempt <= self.config.max_reruns:
+                try:
+                    self._act(f"rerun {repo}'s run {r['id']}, attempt {attempt} {r['conclusion']}",
+                              gh.send, "POST", f"/repos/{repo}/actions/runs/{r['id']}/rerun-failed-jobs")
+                    continue
+                except GitHubError as e:
+                    log.warning("couldn't rerun %s's run %s: %s", repo, r["id"], e)
+            key = f"nudge run-{r['id']}"
+            if any(c["body"].startswith(f"{MARKER}: {key} -->") for c in mine):
+                continue
+            self.comment(gh, repo, number, key,
+                         f"your [run]({r['html_url']}) on #{number} ended, {r['conclusion']}, after {attempt} attempts, "
+                         f"before it finished its work. Read the conversation, carry on with what it was doing, and "
+                         f"answer the comments from humans since your last reply.")
+
+    # --- merging
+
+    def check_approval(self, gh: GitHub, repo: str, pull: Dict) -> None:
+        number = pull["number"]
+        head = pull["head"]
+        if (pull["user"]["login"] != self.config.agent_bot or not head["ref"].startswith(self.config.branch_prefix)
+                or (head.get("repo") or {}).get("full_name", "").lower() != repo.lower()):
+            return
+        latest: Dict[str, Dict] = {}
+        for r in gh.paginate(f"/repos/{repo}/pulls/{number}/reviews"):
+            if (r.get("user") or {}).get("type") == "Bot" or r.get("state") in ("COMMENTED", "PENDING"):
+                continue
+            login = r["user"]["login"]
+            if login not in latest or r["id"] > latest[login]["id"]:
+                latest[login] = r
+        approvals = sorted((r for r in latest.values()
+                            if r["state"] == "APPROVED" and r.get("commit_id") == head["sha"]),
+                           key=lambda r: r["id"], reverse=True)
+        approval = next((r for r in approvals if self.can_write(gh, repo, r["user"]["login"])), None)
+        if not approval:
+            return
+        key = f"{repo}#{number}"
+        existing = self.state.merges.get(key)
+        # A dry run's record doesn't stop the real merge once actions are turned on
+        if existing and existing["review"] == approval["id"] and existing.get("dry", False) == self.config.dry_run:
+            return
+        log.info("%s approved %s at %s, merging when its runs pass", approval["user"]["login"], key, head["sha"])
+        self.state.merges[key] = {
+            "repo": repo, "number": number, "review": approval["id"], "sha": head["sha"], "ref": head["ref"],
+            "approver": approval["user"]["login"], "phase": "agent", "started": self.clock(),
+            "deadline": self.clock() + self.config.merge_wait_minutes * 60,
+            "issues": self.closing_issues(gh, repo, number), "reran": {}, "notes": [], "settled": False, "empty": 0,
+            "dry": self.config.dry_run,
+        }
+        self.state.save()
+
+    def closing_issues(self, gh: GitHub, repo: str, number: int) -> List[int]:
+        owner, name = repo.split("/", 1)
+        try:
+            data = gh.graphql(CLOSING_ISSUES, {"owner": owner, "name": name, "number": number})
+            return [n["number"] for n in data["repository"]["pullRequest"]["closingIssuesReferences"]["nodes"]]
+        except (GitHubError, RuntimeError, KeyError, TypeError) as e:
+            log.warning("couldn't read the issues %s#%s closes: %s", repo, number, e)
+            return []
+
+    def advance_merges(self) -> None:
+        for key in list(self.state.merges):
+            m = self.state.merges[key]
+            if m["phase"] in ("done", "failed"):
+                # Kept so the same approval isn't merged again, forgotten after a week
+                if self.clock() - m.get("started", 0) > 7 * 86400:
+                    del self.state.merges[key]
+                    self.state.save()
+                continue
+            repository = self.config.repository(m["repo"])
+            if not repository or not repository.merge:
+                continue
+            try:
+                self.advance(self.client(m["repo"]), m)
+            except Exception:  # noqa: BLE001
+                log.exception("advancing the merge of %s failed", key)
+            self.state.save()
+
+    def advance(self, gh: GitHub, m: Dict) -> None:
+        if m["phase"] == "agent":
+            self.wait_agent(gh, m)
+        if m["phase"] == "checks":
+            self.wait_checks(gh, m)
+        if m["phase"] == "merge":
+            self.merge(gh, m)
+        if m["phase"] == "watch":
+            self.watch(gh, m)
+
+    def wait_agent(self, gh: GitHub, m: Dict) -> None:
+        repo = m["repo"]
+        going = []
+        runs: Dict[int, Dict] = {}
+        for number in [m["number"]] + m["issues"]:
+            for s in self.status_comments(gh.paginate(f"/repos/{repo}/issues/{number}/comments")):
+                if s["run"] and not s["handled"]:
+                    r = self.run(gh, repo, s["run"], runs)
+                    if r and r.get("status") != "completed":
+                        going.append((number, r))
+        if not going:
+            m["phase"] = "checks"
+            return
+        if self.clock() < m["deadline"]:
+            return
+        listing = "\n".join(f"- #{n}: {r['html_url']}" for n, r in going)
+        self.comment(gh, repo, m["number"], "merge",
+                     f"@{m['approver']} approved #{m['number']}, but it wasn't merged, as the Claude agent was still "
+                     f"working on it, or on the issue it closes:\n\n{listing}\n\nApprove again once the agent has "
+                     f"finished, or merge it yourself.")
+        m["phase"] = "failed"
+
+    def commit_runs(self, gh: GitHub, repo: str, sha: str) -> List[Dict]:
+        return gh.get(f"/repos/{repo}/actions/runs", {"head_sha": sha, "per_page": 100}).get("workflow_runs", [])
+
+    def is_transient(self, gh: GitHub, repo: str, r: Dict) -> bool:
+        if r.get("conclusion") == "cancelled":
+            return True
+        texts = []
+        try:
+            for job in gh.get(f"/repos/{repo}/actions/runs/{r['id']}/jobs").get("jobs", []):
+                if job.get("conclusion") not in ("failure", "cancelled", "timed_out"):
+                    continue
+                try:
+                    texts.append(gh.text(f"/repos/{repo}/actions/jobs/{job['id']}/logs"))
+                except GitHubError as e:
+                    log.info("no log for job %s: %s", job["id"], e)
+                for a in gh.get(f"/repos/{repo}/check-runs/{job['id']}/annotations") or []:
+                    texts.append(a.get("message") or "")
+        except GitHubError as e:
+            log.warning("couldn't read run %s's jobs: %s", r["id"], e)
+        return any(self.transient.search(t) for t in texts)
+
+    @staticmethod
+    def listing(runs: List[Dict]) -> str:
+        return "\n".join(f"- [{r['name']}]({r['html_url']}), {r['event']}, attempt {r.get('run_attempt', 1)}: "
+                         f"{r['conclusion'] if r['status'] == 'completed' else r['status']}" for r in runs)
+
+    def wait_checks(self, gh: GitHub, m: Dict) -> None:
+        repo, number, sha = m["repo"], m["number"], m["sha"]
+        pull = gh.get(f"/repos/{repo}/pulls/{number}")
+        if pull["state"] != "open" or pull["head"]["sha"] != sha:
+            state = "merged" if pull.get("merged") else pull["state"]
+            self.comment(gh, repo, number, "merge",
+                         f"@{m['approver']} approved {sha}, but the pull request is now {state} at "
+                         f"{pull['head']['sha']}, so it wasn't merged. Review and approve its head commit.")
+            m["phase"] = "failed"
+            return
+        own = f".github/workflows/{self.config.agent_workflow}"
+        latest: Dict[tuple, Dict] = {}
+        for r in self.commit_runs(gh, repo, sha):
+            if r.get("path", "").split("@")[0] == own or r.get("event") in AGENT_EVENTS:
+                continue
+            k = (r.get("workflow_id"), r.get("event"))
+            if k not in latest or r["id"] > latest[k]["id"]:
+                latest[k] = r
+        runs = sorted(latest.values(), key=lambda r: r["id"])
+        pending = sum(1 for r in runs if r["status"] != "completed")
+        stuck = 0
+        for r in runs:
+            if r["status"] != "completed" or r.get("conclusion") not in FAILED:
+                continue
+            attempt = int(r.get("run_attempt") or 1)
+            if m["reran"].get(str(r["id"])) == attempt:
+                pending += 1  # rerun requested, the run hasn't restarted yet
+            elif attempt <= self.config.max_reruns and self.is_transient(gh, repo, r):
+                try:
+                    self._act(f"rerun {r['name']} on {repo}, attempt {attempt} {r['conclusion']}", gh.send, "POST",
+                              f"/repos/{repo}/actions/runs/{r['id']}/rerun-failed-jobs")
+                    m["notes"].append(f"- Reran {r['name']}'s failed jobs after attempt {attempt}, "
+                                      f"{r['conclusion']}, the failure looked transient")
+                    m["reran"][str(r["id"])] = attempt
+                    pending += 1
+                except GitHubError as e:
+                    log.warning("couldn't rerun %s: %s", r["name"], e)
+                    m["notes"].append(f"- Couldn't rerun {r['name']}, the App may need Actions write, "
+                                      f"a human can rerun it")
+                    stuck += 1
+            else:
+                stuck += 1
+        listing = self.listing(runs)
+        if m["notes"]:
+            listing += "\n\n" + "\n".join(m["notes"])
+        if stuck:
+            self.report_checks(gh, m, listing)
+            m["phase"] = "failed"
+            return
+        if not runs:
+            m["empty"] += 1
+            if m["empty"] > self.config.settle_polls:
+                log.info("no workflow runs for %s, nothing to wait for", sha)
+                m["phase"] = "merge"
+            return
+        if pending == 0:
+            if m["settled"]:
+                m["phase"] = "merge"
+                return
+            m["settled"] = True
+        else:
+            m["settled"] = False
+        if self.clock() >= m["deadline"]:
+            text = (f"@{m['approver']} approved {sha}, but it wasn't merged, as workflow runs on it were still going "
+                    f"after {self.config.merge_wait_minutes} minutes:\n\n{listing}\n\nApprove again once they have "
+                    f"passed, or merge it yourself.")
+            self.comment(gh, repo, number, "merge", text)
+            self.note_issues(gh, m, text)
+            m["phase"] = "failed"
+
+    def note_issues(self, gh: GitHub, m: Dict, text: str) -> None:
+        for issue in m["issues"]:
+            try:
+                self.comment(gh, m["repo"], issue, "merge",
+                             f"Pull request #{m['number']} was approved but not merged:\n\n{text}")
+            except GitHubError as e:
+                log.warning("couldn't comment on %s#%s: %s", m["repo"], issue, e)
+
+    def report_checks(self, gh: GitHub, m: Dict, listing: str) -> None:
+        text = (f"@{m['approver']} approved {m['sha']}, but it wasn't merged, as workflow runs on it failed:\n\n"
+                f"{listing}\n")
+        self.comment(gh, m["repo"], m["number"], f"nudge merge-checks {m['sha']}",
+                     f"{text}\nRead the failed jobs' logs with `gh run view <run id> --log-failed`, fix the cause on "
+                     f"this pull request's branch, or rerun a transient failure, and say what you did. A human then "
+                     f"approves again, or merges it themselves.")
+        self.note_issues(gh, m, text)
+
+    def merge(self, gh: GitHub, m: Dict) -> None:
+        repo, number, sha = m["repo"], m["number"], m["sha"]
+        try:
+            # sha: only the approved commit is merged, as gh pr merge --match-head-commit
+            result = self._act(f"merge {repo}#{number} at {sha}", gh.send, "PUT",
+                               f"/repos/{repo}/pulls/{number}/merge", {"merge_method": "squash", "sha": sha})
+        except GitHubError as e:
+            self.comment(gh, repo, number, "merge",
+                         f"Approved by @{m['approver']}, but it can't be merged yet:\n\n```\n{e}\n```\n\n"
+                         f"Approve it again once that's fixed, or merge it yourself.")
+            m["phase"] = "failed"
+            return
+        try:
+            self._act(f"delete {repo}'s branch {m['ref']}", gh.send, "DELETE", f"/repos/{repo}/git/refs/heads/{m['ref']}")
+        except GitHubError as e:
+            log.warning("couldn't delete %s's branch %s: %s", repo, m["ref"], e)
+        self.comment(gh, repo, number, "merge",
+                     f"Merged after @{m['approver']}'s approval, once every workflow run on {sha} had passed.")
+        m["merge_sha"] = (result or {}).get("sha", "")
+        m.update(phase="watch", deadline=self.clock() + self.config.merge_watch_minutes * 60, settled=False, empty=0)
+        if self.config.dry_run:
+            m["phase"] = "done"
+
+    def watch(self, gh: GitHub, m: Dict) -> None:
+        repo, number = m["repo"], m["number"]
+        sha = m.get("merge_sha") or (gh.get(f"/repos/{repo}/pulls/{number}").get("merge_commit_sha") or "")
+        m["merge_sha"] = sha
+        runs = [r for r in self.commit_runs(gh, repo, sha) if r.get("event") in ("push", "workflow_run")] if sha else []
+        pending = sum(1 for r in runs if r["status"] != "completed")
+        failed = [r for r in runs if r["status"] == "completed"
+                  and r.get("conclusion") in ("failure", "timed_out", "startup_failure")]
+        if not runs:
+            m["empty"] += 1
+            if m["empty"] <= self.config.settle_polls:
+                return
+            self.report_merge(gh, m, "There were no workflow runs on the default branch to watch.")
+            m["phase"] = "done"
+            return
+        # Complete on two polls in a row, a completed run can start another, e.g. by workflow_run
+        if pending and self.clock() < m["deadline"]:
+            m["settled"] = False
+            return
+        if not pending and not m["settled"]:
+            m["settled"] = True
+            return
+        listing = self.listing(sorted(runs, key=lambda r: r["id"]))
+        if failed:
+            names = ", ".join(sorted({r["name"] for r in failed}))
+            url = self.raise_failure(gh, m, f"{names} failed after merging #{number}", listing)
+            self.comment(gh, repo, number, "merge",
+                         f"Workflow runs failed after this merge, {url} is for the Claude agent to fix them:\n\n{listing}")
+            outcome = ("A workflow run the merge started on the default branch failed, see the pull request, the "
+                       "agent here has an issue to fix it.")
+        elif pending:
+            self.comment(gh, repo, number, "merge",
+                         f"Workflow runs were still running {self.config.merge_watch_minutes} minutes after this "
+                         f"merge, a human needs to check them:\n\n{listing}")
+            outcome = "The merge's workflow runs on the default branch weren't watched to the end, see the pull request."
+        else:
+            outcome = "Every workflow run the merge started on the default branch passed."
+        self.report_merge(gh, m, outcome)
+        m["phase"] = "done"
+
+    def raise_failure(self, gh: GitHub, m: Dict, title: str, listing: str) -> str:
+        repo, sha = m["repo"], m["merge_sha"]
+        marker = f"<!-- claude-merge-watch: {sha} -->"
+        found = gh.get("/search/issues", {"q": f"repo:{repo} is:issue is:open {sha} in:body"}).get("items", [])
+        if found:
+            return found[0]["html_url"]
+        # The orchestrator's App opening it starts the agent, see authorise, so it doesn't mention the trigger phrase
+        body = (f"Workflow runs failed on the default branch after the merge of "
+                f"#{m['number']}, commit {sha}:\n\n{listing}\n\nRead the failed jobs' logs with `gh run view <run id> "
+                f"--log-failed`, and the change with `gh pr diff {m['number']}`. If the failure is in the change, or "
+                f"something it needs, fix it with a pull request, adding the CI check that would have caught it on the "
+                f"pull request. If it is transient, e.g. a lost runner or a network or registry timeout, rerun the "
+                f"failed jobs with `gh run rerun <run id> --failed`, at most twice, watch them, and say what happened "
+                f"in a comment. For a fix needed in the cluster or another repository, follow your policy.\n\n"
+                f"---\nRaised by the Claude orchestration server.\n{marker}\n")
+        body = self.safe(body)
+        issue = self._act(f"raise an issue on {repo}: {title}", gh.send, "POST", f"/repos/{repo}/issues",
+                          {"title": title, "body": body})
+        if not issue:
+            return "(dry run, no issue)"
+        try:
+            # After it is opened, so the agent starts once, on the issue being opened
+            gh.send("POST", f"/repos/{repo}/issues/{issue['number']}/labels", {"labels": [self.config.label]})
+        except GitHubError as e:
+            log.warning("couldn't label %s: %s", issue["html_url"], e)
+        return issue["html_url"]
+
+    def report_merge(self, gh: GitHub, m: Dict, outcome: str) -> None:
+        """Tells the issue each closed issue was raised from, which starts its agent, so it carries on with what
+        waited for this change."""
+        repo = m["repo"]
+        url = f"{self.config.github_server}/{repo}/pull/{m['number']}"
+        for issue in m["issues"]:
+            try:
+                body = gh.get(f"/repos/{repo}/issues/{issue}").get("body") or ""
+                found = ORIGIN.findall(body)
+                origin = found[-1] if found else (RAISED_FROM.findall(body) or [None])[0]
+                if not origin or (origin[0].lower() == repo.lower() and int(origin[1]) == issue):
+                    continue
+                target_repo, target = origin[0], int(origin[1])
+                target_gh = gh if target_repo.lower() == repo.lower() else self.client(target_repo)
+                self.comment(target_gh, target_repo, target, f"report {repo}#{issue}",
+                             f"a report from {repo}#{issue}, which the Claude agent raised from this issue: pull request "
+                             f"{url}, which closes #{issue}, has been approved and merged. {outcome}\n\nCarry on with "
+                             f"the work that waited on it, or tell the humans on this issue what it means for it.")
+            except Exception as e:  # noqa: BLE001 - e.g. the App isn't installed on the origin's repository
+                log.warning("couldn't report %s#%s's merge upstream: %s", repo, issue, e)
+
+    # --- the session store's clean-up
+
+    def clean_sessions(self, store) -> None:
+        cutoff = self.clock() - self.config.session_retention_days * 86400
+        for owner, name, number, saved in list(store.sessions()):
+            repo = self.config.repository(f"{owner}/{name}")
+            if not repo:
+                continue
+            try:
+                issue = self.client(repo.repo).get(f"/repos/{repo.repo}/issues/{number}")
+            except GitHubError as e:
+                if e.status not in (404, 410):
+                    log.warning("couldn't read %s#%s: %s", repo.repo, number, e)
+                    continue
+                issue = {"state": "closed", "closed_at": iso(saved)}
+            if issue.get("state") == "closed" and parse_time(issue.get("closed_at")) < cutoff:
+                log.info("removing the session for %s#%s, closed at %s", repo.repo, number, issue.get("closed_at"))
+                store.delete(owner, name, number)
+

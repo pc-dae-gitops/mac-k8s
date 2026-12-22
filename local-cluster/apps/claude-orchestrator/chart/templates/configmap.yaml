@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "claude-orchestrator.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "claude-orchestrator.labels" . | nindent 4 }}
+data:
+  config.json: |
+    {{- include "claude-orchestrator.config" . | nindent 4 }}
