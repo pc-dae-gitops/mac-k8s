@@ -15,9 +15,15 @@ inputs:
     description: The pull request to review
     required: true
   model:
-    description: Claude model, use a different one from the agent's
+    description: Claude model, used unless the agent wrote one of the pull request's commits with it, see reviewer-model
     required: false
     default: claude-sonnet-5-5
+  fallback-models:
+    description: >-
+      The models to use, the first the agent used for none of the pull request's commits, when it used model for one,
+      separated by spaces, commas or newlines
+    required: false
+    default: claude-opus-5-5 claude-fable-5-2
   max-turns:
     description: Maximum conversation turns
     required: false
@@ -77,11 +83,26 @@ runs:
         fetch-depth: 0
         persist-credentials: false
 
+    # Not a model that wrote the pull request, from the commits' Claude-Agent-Model trailers, see reviewer-model
+    - name: Choose the reviewer's model
+      id: model
+      shell: bash
+      env:
+        MODEL: ${{ inputs.model }}
+        FALLBACK_MODELS: ${{ inputs.fallback-models }}
+        BASE: ${{ github.event.pull_request.base.sha }}
+        HEAD: ${{ github.event.pull_request.head.sha }}
+      run: |
+        choice="$(bash "${GITHUB_ACTION_PATH}/reviewer-model" "${BASE}" "${HEAD}")"
+        echo "${choice}"
+        echo "${choice}" >> "${GITHUB_OUTPUT}"
+
     - name: Run Claude
       id: claude
       uses: anthropics/claude-code-action@v1
       env:
         GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        CLAUDE_REVIEWER_MODEL: ${{ steps.model.outputs.model }}
       with:
         claude_code_oauth_token: ${{ steps.oauth.outputs.token }}
         github_token: ${{ steps.app-token.outputs.token }}
@@ -94,6 +115,6 @@ runs:
         # Read-only: the repository's files, the pull request, and the review file. No cluster, no edits, no gh api
         claude_args: >-
           --max-turns ${{ inputs.max-turns }}
-          --model ${{ inputs.model }}
+          --model ${{ steps.model.outputs.model }}
           --allowedTools "Read,Glob,Grep,LS,TodoWrite,Write(/tmp/review.json),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(gh issue view:*),Bash(pr-review-comments:*),Bash(submit-review:*),Bash(git log:*),Bash(git show:*),Bash(git diff:*),Bash(git status:*),Bash(jq:*),Bash(yq:*),Bash(cat:*),Bash(ls:*),Bash(grep:*),Bash(head:*),Bash(tail:*),Bash(wc:*),Bash(helm lint:*),Bash(helm template:*)"
           --disallowedTools "Bash(gh api:*),Bash(gh pr review:*),Bash(gh pr merge:*),Bash(gh pr comment:*),Bash(env:*),Bash(printenv:*)"

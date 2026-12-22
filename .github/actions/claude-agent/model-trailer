@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+
+# A git prepare-commit-msg hook, installed in the agent's checkout, .git/hooks, by action.yml. Adds a
+# "Claude-Agent-Model: <model id>" trailer, the run's model from the checkout's claude-agent.model git config, to every
+# commit the agent makes, so the Claude reviewer can review the pull request with a different model from the ones that
+# wrote it, see the reviewer's reviewer-model. A commit that already has the trailer with another model, e.g. amended
+# by a run on another model, gets a second one. Does nothing when the config isn't set.
+# usage: model-trailer <commit message file> [source [sha]]
+
+set -euo pipefail
+
+message="${1:?usage: model-trailer <commit message file> [source [sha]]}"
+model="$(git config --get claude-agent.model || true)"
+[[ -n "${model}" ]] || exit 0
+git interpret-trailers --in-place --if-exists addIfDifferent --trailer "Claude-Agent-Model: ${model}" "${message}"
