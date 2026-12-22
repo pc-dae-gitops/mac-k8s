@@ -57,7 +57,7 @@ inputs:
       first run the session of the issue it closes, see agent-session. The sessions are kept in the cluster by its
       session store, on runner scale sets whose sessionStore is enabled, never in GitHub
     required: false
-    default: "true"
+    default: "false"
 
 outputs:
   conclusion:
