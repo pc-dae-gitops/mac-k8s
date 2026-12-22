@@ -93,6 +93,8 @@ jobs:
           shellcheck -S error -s bash bin/kind-cluster.sh bin/deploy-apps.sh bin/aws-creds.sh bin/eks-teardown.sh bin/eks-target.sh resources/kind-extras/*.sh
       - name: Render the kind configuration
         run: bin/test/kind-cluster-test.sh
+      - name: Test the metrics extra's ensure hook
+        run: bin/test/kind-extras-metrics-test.sh
       - name: Test setup.sh without --target
         run: bin/test/setup-target-test.sh
       - name: Test registry-gc.sh against a registry
