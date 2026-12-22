@@ -1,0 +1,56 @@
+{{- /*
+The metrics kind extra, resources/kind-extras/metrics.yaml, sets the kubelets' serverTLSBootstrap, so their serving
+certificates are signed by the cluster CA, and metrics.sh approves their first signing requests. A kubelet requests a
+new certificate when its node's IP address changes, e.g. Docker gives the node container another one when Docker
+Desktop restarts, and when its certificate is near expiry. Unapproved, the kubelet keeps serving the old certificate,
+metrics-server and the otel kubeletstats receiver can't verify it, metrics-server never becomes ready, its HelmRelease
+fails and so do the core Kustomizations' health checks. This approves the requests of the kind nodes, named
+<cluster>-control-plane and <cluster>-worker[<n>], for addresses on Docker's private networks, as metrics.sh does.
+Without serverTLSBootstrap the kubelets request no serving certificates, and it approves nothing.
+*/ -}}
+{{- if eq (toString .Values.kindCluster) "true" }}
+{{- $registry := include "addon.registry" (list . "ghcr.io") -}}
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: kubelet-csr-approver
+  namespace: kube-system
+spec:
+  chart:
+    spec:
+      chart: kubelet-csr-approver
+      version: 1.2.16
+      sourceRef:
+        kind: HelmRepository
+        name: kubelet-csr-approver
+  install:
+    remediation:
+      retries: -1
+  upgrade:
+    remediation:
+      retries: -1
+  interval: 5m0s
+  timeout: 5m
+  values:
+    image:
+      repository: {{ $registry }}/postfinance/kubelet-csr-approver
+    imagePullSecrets: {{- include "addon.imagePullSecrets" . | nindent 6 }}
+    providerRegex: '^.+-(control-plane[0-9]*|worker[0-9]*)$'
+    # Docker's networks, kind's is 172.18.0.0/16 by default
+    providerIpPrefixes:
+      - 172.16.0.0/12
+      - 192.168.0.0/16
+      - 10.0.0.0/8
+      - fc00::/7
+    # The node names only resolve in Docker's DNS
+    bypassDnsResolution: true
+    # One replica, it only acts when a kubelet asks
+    replicas: 1
+    resources:
+      requests:
+        cpu: 10m
+        memory: 32Mi
+      limits:
+        cpu: 200m
+        memory: 128Mi
+{{- end }}
