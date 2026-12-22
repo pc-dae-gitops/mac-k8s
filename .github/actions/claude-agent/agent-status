@@ -10,7 +10,8 @@
 #   covered   exits 0 when an earlier run of the agent handled what triggered this one, its status comment's
 #             handled-through time is after the trigger, so this run can stop without starting Claude, 1 otherwise
 # Needs GH_TOKEN, GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_EVENT_NAME, GITHUB_EVENT_PATH, CLAUDE_AGENT_NUMBER, the issue
-# or pull request number, CLAUDE_AGENT_BOT, the agent's login, and CLAUDE_AGENT_STATE_DIR.
+# or pull request number, CLAUDE_AGENT_BOT, the agent's login, and CLAUDE_AGENT_STATE_DIR. CLAUDE_AGENT_MODEL,
+# CLAUDE_AGENT_MODEL_SOURCE and CLAUDE_AGENT_MODEL_NOTE, from select-model, add the run's model to the comment.
 
 set -euo pipefail
 
@@ -59,6 +60,18 @@ function trigger_time() {
     end // empty' "${event}"
 }
 
+# The run's model and what chose it, from select-model, as Markdown, nothing when it isn't known
+function model_line() {
+  [[ -n "${CLAUDE_AGENT_MODEL_SOURCE:-}" ]] || return 0
+  local model="${CLAUDE_AGENT_MODEL:-}"
+  [[ -n "${model}" ]] || model="Claude Code's default"
+  echo "Model: \`${model}\`, from ${CLAUDE_AGENT_MODEL_SOURCE}."
+  if [[ -n "${CLAUDE_AGENT_MODEL_NOTE:-}" ]]; then
+    echo "⚠️ ${CLAUDE_AGENT_MODEL_NOTE}."
+  fi
+  echo
+}
+
 # Posts body file $2 as a new comment, or edits comment $1 when it is set, prints the comment's id
 function comment() {
   if [[ -n "$1" ]]; then
@@ -78,6 +91,7 @@ case "${1:-}" in
       echo "${marker} run=${GITHUB_RUN_ID} -->"
       echo "🔄 **The Claude agent is working on $(trigger).**"
       echo
+      model_line
       echo "It will edit this comment when it finishes. Its progress is in the run's log, in the Run Claude step."
       echo
       echo "[View job run](${run_url}), started ${started}"
@@ -129,6 +143,7 @@ case "${1:-}" in
         echo "</details>"
         echo
       fi
+      model_line
       if [[ "${conclusion}" != "success" ]]; then
         echo "The run didn't finish normally, see its log. Comment again to start the agent again."
         echo

@@ -86,6 +86,10 @@ on:
       model:
         type: string
         default: claude-opus-5-5
+      models:
+        description: The models a "/model <name>" line in the comment that starts a run, or a "model:<name>" label on the issue or pull request, can choose instead of model, name=model-id pairs separated by spaces, empty turns the choice off
+        type: string
+        default: fable=claude-fable-5-2 opus=claude-opus-5-5 sonnet=claude-sonnet-5-5
       # Enough for a change, its tests and CI scripts, waiting for CI and fixing what it finds
       max-turns:
         type: number
@@ -212,6 +216,7 @@ jobs:
           branch-prefix: ${{ inputs.branch-prefix }}
           auto-respond: ${{ inputs.auto-respond }}
           model: ${{ inputs.model }}
+          models: ${{ inputs.models }}
           max-turns: ${{ inputs.max-turns }}
           extra-allowed-tools: ${{ inputs.extra-allowed-tools }}
 

@@ -33,9 +33,16 @@ inputs:
     required: false
     default: "false"
   model:
-    description: Claude model, the Claude Code default when empty
+    description: Claude model, the Claude Code default when empty, unless a /model line or model:<name> label picks one of models
     required: false
     default: ""
+  models:
+    description: >-
+      The models a "/model <name>" line in the comment that starts a run, or a "model:<name>" label on the issue or pull
+      request, can choose, name=model-id pairs separated by spaces, commas or newlines, see select-model. Empty turns
+      the choice off
+    required: false
+    default: fable=claude-fable-5-2 opus=claude-opus-5-5 sonnet=claude-sonnet-5-5
   max-turns:
     description: Maximum conversation turns per run
     required: false
@@ -122,6 +129,22 @@ runs:
           echo "skip=false" >> "${GITHUB_OUTPUT}"
         fi
 
+    # The run's model: a /model line in what started the run, a model:<name> label, or the model input, only from the
+    # models allowlist, see select-model. agent-status puts it in the status comment, model-trailer on each commit
+    - name: Choose the agent's model
+      if: steps.covered.outputs.skip != 'true'
+      id: model
+      shell: bash
+      env:
+        DEFAULT_MODEL: ${{ inputs.model }}
+        MODELS: ${{ inputs.models }}
+      run: |
+        choice="$(bash "${GITHUB_ACTION_PATH}/select-model")"
+        echo "${choice}"
+        echo "${choice}" >> "${GITHUB_OUTPUT}"
+        sed -n 's/^model=/CLAUDE_AGENT_MODEL=/p; s/^source=/CLAUDE_AGENT_MODEL_SOURCE=/p; s/^note=/CLAUDE_AGENT_MODEL_NOTE=/p' \
+          <<< "${choice}" >> "${GITHUB_ENV}"
+
     # So a human can follow the run from the issue or pull request, agent-status finish edits it when the run ends
     - name: Post the agent's status comment
       id: status
@@ -193,6 +216,9 @@ runs:
           echo "- Configuration repository: ${CLAUDE_AGENT_CONFIG_REPO:-unknown}"
           echo "- Repositories you can read and raise issues on: ${ISSUE_TARGETS:-none}"
           echo "- Observability: ${observability}"
+          model="${CLAUDE_AGENT_MODEL:-}"
+          [[ -n "${model}" ]] || model="Claude Code's default"
+          echo "- Model: ${model}, chosen by ${CLAUDE_AGENT_MODEL_SOURCE:-}. A \`/model <name>\` line or \`model:<name>\` label is for the workflow, it has already been applied"
           echo "${target_access}"
           echo "- Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
         } > "${HOME}/.claude/CLAUDE.md"
@@ -213,6 +239,21 @@ runs:
         mkdir -p .claude-agent/tmp
         grep -qxF '/.claude-agent/' .git/info/exclude || echo '/.claude-agent/' >> .git/info/exclude
 
+    # Each of the agent's commits records the run's model in a Claude-Agent-Model trailer, so the Claude reviewer can
+    # use a different one, see model-trailer. Not when the repository sets its own hooks directory
+    - name: Record the model in the agent's commits
+      if: steps.covered.outputs.skip != 'true' && steps.model.outputs.model != ''
+      shell: bash
+      env:
+        MODEL: ${{ steps.model.outputs.model }}
+      run: |
+        if [[ -n "$(git config --get core.hooksPath || true)" ]]; then
+          echo "::warning::The repository sets core.hooksPath, the agent's commits won't record its model"
+          exit 0
+        fi
+        git config claude-agent.model "${MODEL}"
+        install -m 755 "${GITHUB_ACTION_PATH}/model-trailer" .git/hooks/prepare-commit-msg
+
     - name: Set up the prompt and Claude Code arguments
       if: steps.covered.outputs.skip != 'true'
       id: args
@@ -222,7 +263,7 @@ runs:
         TRIGGER: ${{ inputs.trigger-phrase }}
         LABEL: ${{ inputs.label-trigger }}
         BRANCH_PREFIX: ${{ inputs.branch-prefix }}
-        MODEL: ${{ inputs.model }}
+        MODEL: ${{ steps.model.outputs.model }}
         MAX_TURNS: ${{ inputs.max-turns }}
         EXTRA_TOOLS: ${{ inputs.extra-allowed-tools }}
         MCP_CONFIG: ${{ steps.policy.outputs.mcp-config }}

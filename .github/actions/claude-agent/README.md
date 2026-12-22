@@ -10,6 +10,8 @@ of the repository's README.
 | ---- | ------- |
 | `action.yml` | Gets the agent's GitHub tokens, installs its policy, `raise-issue` and `report-origin`, sets the prompt, e.g. for the agents' issues and reports, and runs claude-code-action |
 | `agent-policy.md` | The agent's rules, installed as `~/.claude/CLAUDE.md` on the runner |
+| `select-model` | Chooses the run's model: a `/model <name>` line in the human's comment, review or new issue that started the run, a `model:<name>` label on the issue or pull request, or the `model` input, only from the `models` allowlist |
+| `model-trailer` | A `prepare-commit-msg` hook installed in the agent's checkout, adds a `Claude-Agent-Model:` trailer with the run's model to each commit, for the Claude reviewer's `reviewer-model` |
 | `mcp-config` | Writes the agent's MCP configuration, Grafana's read-only MCP server when the runner's `CLAUDE_AGENT_GRAFANA_URL` is set, see Metrics, logs and alerts in the repository's README |
 | `mint-issue-tokens.sh` | Mints the tokens for the other repositories, contents and pull requests read and issues write, the App's private key stays in this step |
 | `pr-review-comments` | Lets the agent read a pull request's reviews and inline comments, read-only, it is denied `gh api` |

@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+
+# Chooses the Claude reviewer's model: one that wrote none of the pull request's commits, so the review isn't by the
+# same model as the work, issue #105. The agent records its model in a "Claude-Agent-Model:" trailer on each commit,
+# see the agent's model-trailer. Uses MODEL, the reviewer's model input, unless one of the commits base..head has it,
+# then the first of FALLBACK_MODELS, separated by spaces, commas or newlines, that none has. When every one has, or the
+# list is empty, MODEL with a warning.
+# usage: reviewer-model <base sha> <head sha>
+# Run in the checkout of the pull request, with the base commit fetched. Prints, for $GITHUB_OUTPUT:
+#   model=<model id>
+#   agent-models=<the models the commits' trailers name, separated by spaces, or empty>
+
+set -euo pipefail
+
+if [[ $# -ne 2 ]]; then
+  echo "usage: reviewer-model <base sha> <head sha>" >&2
+  exit 2
+fi
+base="$1"
+head="$2"
+preferred="${MODEL:?MODEL is not set}"
+
+if ! used="$(git log --format='%(trailers:key=Claude-Agent-Model,valueonly,separator=%x0a)' "${base}..${head}" 2> /dev/null)"; then
+  echo "::warning::reviewer-model: couldn't read the commits ${base}..${head}, using ${preferred}" >&2
+  used=""
+fi
+used="$(grep -E '^[A-Za-z0-9._:-]+$' <<< "${used}" | sort -u | tr '\n' ' ' | sed 's/ $//' || true)"
+
+function was_used() {
+  [[ " ${used} " == *" $1 "* ]]
+}
+
+model="${preferred}"
+if was_used "${preferred}"; then
+  model=""
+  for candidate in ${FALLBACK_MODELS//,/ }; do
+    if ! was_used "${candidate}"; then
+      model="${candidate}"
+      break
+    fi
+  done
+  if [[ -z "${model}" ]]; then
+    echo "::warning::reviewer-model: the agent used every reviewer model, ${used}, reviewing with ${preferred}" >&2
+    model="${preferred}"
+  fi
+fi
+echo "model=${model}"
+echo "agent-models=${used}"

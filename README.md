@@ -335,6 +335,21 @@ How it works:
   events' `author_association` says `CONTRIBUTOR` for organisation members whose membership is private. Anyone else's issues and comments are ignored, the
   repositories are public and the agent can read the cluster.
 - The agent answers questions with a comment. It makes changes on `claude/` branches and opens a pull request.
+- The agent uses `claude-agent.yaml`'s `model` input, `claude-opus-5-5` by default, unless a human picks another for a
+  run, `select-model` in the action:
+  - a `/model <name>` line, on its own, in the comment or review that starts the run, or in a new issue's body, for
+    that run only, e.g. `/model fable`
+  - a `model:<name>` label on the issue or pull request, e.g. `model:sonnet`, for every run on it while the label is
+    there. A `/model` line wins over the label
+
+  `<name>` is one of the `models` input's names, `fable` (`claude-fable-5-2`), `opus` (`claude-opus-5-5`) and `sonnet`
+  (`claude-sonnet-5-5`) by default, or its model id. Any other name is ignored, the run uses the next choice and its
+  status comment says so, so a comment can't choose a model the workflow doesn't allow or put its own text on Claude
+  Code's command line. Bots' comments and reviews, e.g. the Claude reviewer's, can't choose one, and only people who can
+  write to the repository start the agent at all. The status comment says which model the run used and what chose it.
+  A caller can pass its own `models`, or `""` to turn the choice off. Each of the agent's commits records its model in
+  a `Claude-Agent-Model:` trailer, `model-trailer`, a `prepare-commit-msg` hook in the agent's checkout, so the Claude
+  reviewer can use a different one.
 - Each run posts a status comment on the issue or pull request when it starts, saying what started it, e.g. a link to
   the comment, with the run's link, and edits it when it finishes, with the conclusion, how long it took and the
   agent's own summary, `agent-status` in the action. The run's log, in the Run Claude step, shows what the agent does
@@ -404,7 +419,7 @@ doesn't share its blind spots, before a human reviews it.
 | ---- | ------------ |
 | `.github/workflows/claude-review.yaml`, in each repository | Calls the reusable workflow on pull request events |
 | `.github/workflows/claude-reviewer.yaml` | The reusable workflow: the `authorise` job, then the `review` job on the repository's Claude runner |
-| `.github/actions/claude-reviewer` | The composite action: installs `reviewer-policy.md` and `submit-review`, and runs claude-code-action read-only with the `model` input, `claude-sonnet-5-5` by default, the agent uses `claude-opus-5-5` |
+| `.github/actions/claude-reviewer` | The composite action: installs `reviewer-policy.md` and `submit-review`, chooses the model with `reviewer-model`, and runs claude-code-action read-only |
 
 - Every commit to a pull request from a branch of the repository itself, labelled `claude` or opened by the agent, is
   reviewed. Fork pull requests aren't, they can't use the secrets or the runners. Adding the label reviews the
@@ -418,10 +433,15 @@ doesn't share its blind spots, before a human reviews it.
   branches it didn't create.
 - `max-rounds`, four by default, limits the reviewer's reviews of one pull request, so the two can't loop. After that,
   only humans review it.
+- The reviewer uses a model that wrote none of the pull request's commits, from their `Claude-Agent-Model:` trailers,
+  `reviewer-model`: the `model` input, `claude-sonnet-5-5` by default, unless the agent used it, e.g. after
+  `/model sonnet`, then the first of `fallback-models`, `claude-opus-5-5 claude-fable-5-2` by default, that it didn't
+  use. When the agent used them all, the reviewer uses `model` and warns in its log. Each review names the model that
+  wrote it. Commits without the trailer, e.g. a human's, don't count.
 - The reviews carry the `<!-- claude-reviewer -->` marker, which `claude-agent.yaml` uses to accept the bot's reviews.
 
 To add it to a repository, add `.github/workflows/claude-review.yaml`, as in this repository's, next to its
-`claude.yaml`. It uses the same secrets and runner. Set `model` to use another model.
+`claude.yaml`. It uses the same secrets and runner. Set `model` and `fallback-models` to use other models.
 
 ### Workflow failures
 

@@ -14,9 +14,11 @@
 # the label or without, and checks which get the new-issue prompt, that the agents' issues are implemented without
 # asking, and that the agents' reports get the report prompt. Runs claude-agent.yaml's authorise step, which lets the
 # agents' App's reports start the agent but not its other comments. Tests target-access, the "This run" lines for the
-# read-only target cluster and AWS account, with stub kubectl and aws. Needs jq, installs shellcheck and mcp-grafana with bin/ci-tools.sh.
+# read-only target cluster and AWS account, with stub kubectl and aws. Tests select-model, which picks the agent's model
+# from a /model line or model: label, model-trailer, which records it on the agent's commits, and the reviewer's
+# reviewer-model, which picks a model that wrote none of them. Needs jq, installs shellcheck and mcp-grafana with bin/ci-tools.sh.
 # Usage: bin/ci-claude-actions.sh
-# Version: 2.8
+# Version: 2.9
 
 set -euo pipefail
 
@@ -914,6 +916,149 @@ rc=0; bash "${TA}" extra > /dev/null 2>&1 || rc=$?
 [[ "${rc}" -eq 2 ]] || fail "target-access: exit ${rc} with an argument, not 2"
 # shellcheck disable=SC2016 # the line in action.yml
 grep -q 'echo "${target_access}"' "${AGENT}/action.yml" || fail "action.yml: This run doesn't have target-access's lines"
+
+echo "--- select-model"
+SELECT="${AGENT}/select-model"
+MODELS_LIST="fable=claude-fable-5-2 opus=claude-opus-5-5, sonnet=claude-sonnet-5-5"
+# select-model <event name> <event json> [models], prints its output
+function sm() {
+    echo "$2" > "${work}/sm-event.json"
+    GITHUB_EVENT_NAME="$1" GITHUB_EVENT_PATH="${work}/sm-event.json" DEFAULT_MODEL=claude-opus-5-5 \
+        MODELS="${3-${MODELS_LIST}}" bash "${SELECT}"
+}
+function comment_event() {
+    jq -n --arg body "$1" --arg labels "${2:-}" '{action: "created", comment: {body: $body},
+        issue: {labels: ($labels | split(",") | map(select(. != "") | {name: .}))}}'
+}
+got="$(sm issue_comment "$(comment_event "@claude fix it")")"
+[[ "${got}" == $'model=claude-opus-5-5\nsource=the workflow\'s default\nnote=' ]] ||
+    fail "select-model: without a /model line or label: ${got}"
+got="$(sm issue_comment "$(comment_event $'Please fix it\r\n/model fable\r\nthanks')")"
+[[ "${got}" == *"model=claude-fable-5-2"* && "${got}" == *'source=the `/model fable` line in the comment'* ]] ||
+    fail "select-model: a /model line: ${got}"
+got="$(sm issue_comment "$(comment_event "  /model SONNET  ")")"
+[[ "${got}" == *"model=claude-sonnet-5-5"* ]] || fail "select-model: a /model name isn't case-insensitive: ${got}"
+got="$(sm issue_comment "$(comment_event "/model claude-fable-5-2")")"
+[[ "${got}" == *"model=claude-fable-5-2"* ]] || fail "select-model: a /model with the model id: ${got}"
+got="$(sm issue_comment "$(comment_event "use /model fable in the text")")"
+[[ "${got}" == *"model=claude-opus-5-5"* ]] || fail "select-model: a /model not on its own line was used: ${got}"
+got="$(sm issue_comment "$(comment_event "fix it" "claude,model:sonnet")")"
+[[ "${got}" == *"model=claude-sonnet-5-5"* && "${got}" == *'source=the `model:sonnet` label'* ]] ||
+    fail "select-model: a model: label: ${got}"
+got="$(sm issue_comment "$(comment_event "/model fable" "model:sonnet")")"
+[[ "${got}" == *"model=claude-fable-5-2"* ]] || fail "select-model: the label won over the comment: ${got}"
+got="$(sm issue_comment "$(comment_event '/model $(touch-me);x' "model:gpt")")"
+[[ "${got}" == *"model=claude-opus-5-5"* && "${got}" == *"source=the workflow's default"* ]] ||
+    fail "select-model: a model that isn't allowed wasn't ignored: ${got}"
+[[ "${got}" == *'note=the `model:gpt` label isn'"'"'t one of the allowed models, fable, opus, sonnet'*'; `/model $(touch-me);x` isn'"'"'t one'* ]] ||
+    fail "select-model: no note saying the label and comment were ignored: ${got}"
+[[ "$(grep -c . <<< "${got}")" -eq 3 ]] || fail "select-model: more than three lines of output: ${got}"
+got="$(sm issue_comment "$(comment_event "/model bogus" "model:sonnet")")"
+[[ "${got}" == *"model=claude-sonnet-5-5"* && "${got}" == *"note="*"bogus"* ]] ||
+    fail "select-model: an unknown /model didn't fall back to the label: ${got}"
+got="$(sm issue_comment "$(comment_event "/model fable" "model:sonnet")" "")"
+[[ "${got}" == *"model=claude-opus-5-5"* ]] || fail "select-model: chose a model with an empty allowlist: ${got}"
+got="$(sm pull_request_review "$(jq -n '{action: "submitted", review: {body: "/model sonnet"}, pull_request: {labels: []}}')")"
+[[ "${got}" == *"model=claude-sonnet-5-5"* && "${got}" == *"in the review"* ]] ||
+    fail "select-model: a /model line in a review: ${got}"
+got="$(sm pull_request_review_comment "$(jq -n '{action: "created", comment: {body: "nit"}, pull_request: {labels: [{name: "model:fable"}]}}')")"
+[[ "${got}" == *"model=claude-fable-5-2"* ]] || fail "select-model: the pull request's model: label: ${got}"
+got="$(sm issues "$(jq -n '{action: "opened", issue: {body: "Do it\n/model fable", labels: []}}')")"
+[[ "${got}" == *"model=claude-fable-5-2"* && "${got}" == *"in the issue"* ]] ||
+    fail "select-model: a /model line in a new issue's body: ${got}"
+got="$(sm pull_request_review "$(jq -n '{action: "submitted", review: {body: "/model sonnet"}, sender: {login: "agent[bot]"},
+    pull_request: {labels: [{name: "model:fable"}]}}')")"
+[[ "${got}" == *"model=claude-fable-5-2"* ]] || fail "select-model: a bot's review picked the model: ${got}"
+got="$(sm issues "$(jq -n '{action: "labeled", issue: {body: "/model fable", labels: [{name: "claude"}]}}')")"
+[[ "${got}" == *"model=claude-opus-5-5"* ]] || fail "select-model: an issue body's /model applied to a later run: ${got}"
+got="$(sm issue_comment "$(comment_event "x")" "bad fable=claude-fable-5-2" 2> "${work}/err")"
+grep -q "ignoring 'bad'" "${work}/err" || fail "select-model: no warning for a models entry that isn't name=id"
+rc=0; bash "${SELECT}" extra > /dev/null 2>&1 || rc=$?
+[[ "${rc}" -eq 2 ]] || fail "select-model: exit ${rc} with an argument, not 2"
+if command -v yq > /dev/null; then
+    [[ "$(yq '.runs.steps[] | select(.id == "args") | .env.MODEL' "${AGENT}/action.yml")" == '${{ steps.model.outputs.model }}' ]] ||
+        fail "action.yml: the Claude Code arguments don't use select-model's model"
+    [[ "$(yq '[.runs.steps[].id] | (to_entries | map(select(.value == "model")) | .[0].key) < (to_entries | map(select(.value == "status")) | .[0].key)' "${AGENT}/action.yml")" == true ]] ||
+        fail "action.yml: the model isn't chosen before the status comment is posted"
+fi
+
+echo "--- model-trailer"
+repo="${work}/trailer-repo"
+git init -q "${repo}"
+git -C "${repo}" config user.email ci@example.com
+git -C "${repo}" config user.name CI
+install -m 755 "${AGENT}/model-trailer" "${repo}/.git/hooks/prepare-commit-msg"
+git -C "${repo}" commit -q --allow-empty -m "Without a model"
+[[ "$(git -C "${repo}" log -1 --format=%B)" != *Claude-Agent-Model* ]] ||
+    fail "model-trailer: added a trailer without claude-agent.model"
+git -C "${repo}" config claude-agent.model claude-fable-5-2
+git -C "${repo}" commit -q --allow-empty -m "Change it" -m "Co-Authored-By: Claude <noreply@anthropic.com>"
+[[ "$(git -C "${repo}" log -1 --format='%(trailers:key=Claude-Agent-Model,valueonly)')" == claude-fable-5-2* ]] ||
+    fail "model-trailer: no Claude-Agent-Model trailer: $(git -C "${repo}" log -1 --format=%B)"
+git -C "${repo}" commit -q --amend --no-edit --allow-empty
+[[ "$(git -C "${repo}" log -1 --format=%B | grep -c '^Claude-Agent-Model:')" -eq 1 ]] ||
+    fail "model-trailer: amending with the same model added another trailer"
+git -C "${repo}" config claude-agent.model claude-sonnet-5-5
+git -C "${repo}" commit -q --amend --no-edit --allow-empty
+[[ "$(git -C "${repo}" log -1 --format='%(trailers:key=Claude-Agent-Model,valueonly,separator=%x2c)')" == "claude-fable-5-2,claude-sonnet-5-5" ]] ||
+    fail "model-trailer: amending with another model didn't add it: $(git -C "${repo}" log -1 --format=%B)"
+
+echo "--- reviewer-model"
+REVIEWER_MODEL="${ACTIONS}/claude-reviewer/reviewer-model"
+base="$(git -C "${repo}" rev-list --max-parents=0 HEAD)"
+# reviewer-model <commit's models, separated by spaces> [fallbacks]: one commit on top of base with those trailers
+function rm_with() {
+    git -C "${repo}" reset -q --hard "${base}"
+    git -C "${repo}" config --unset claude-agent.model || true
+    local args=() m
+    for m in $1; do args+=(--trailer "Claude-Agent-Model: ${m}"); done
+    git -C "${repo}" commit -q --allow-empty -m "Work" "${args[@]}"
+    (cd "${repo}" && MODEL=claude-sonnet-5-5 FALLBACK_MODELS="${2-claude-opus-5-5 claude-fable-5-2}" \
+        bash "${REVIEWER_MODEL}" "${base}" HEAD)
+}
+got="$(rm_with "")"
+[[ "${got}" == $'model=claude-sonnet-5-5\nagent-models=' ]] || fail "reviewer-model: without trailers: ${got}"
+got="$(rm_with "claude-opus-5-5")"
+[[ "${got}" == *"model=claude-sonnet-5-5"* && "${got}" == *"agent-models=claude-opus-5-5"* ]] ||
+    fail "reviewer-model: the agent on Opus: ${got}"
+got="$(rm_with "claude-sonnet-5-5")"
+[[ "${got}" == *"model=claude-opus-5-5"* ]] || fail "reviewer-model: the agent on Sonnet didn't get Opus: ${got}"
+got="$(rm_with "claude-sonnet-5-5 claude-opus-5-5")"
+[[ "${got}" == *"model=claude-fable-5-2"* ]] || fail "reviewer-model: Sonnet and Opus commits didn't get Fable: ${got}"
+got="$(rm_with "claude-sonnet-5-5 claude-opus-5-5 claude-fable-5-2" 2> "${work}/err")"
+[[ "${got}" == *"model=claude-sonnet-5-5"* ]] && grep -q "used every reviewer model" "${work}/err" ||
+    fail "reviewer-model: every model used, no fallback to model with a warning: ${got}"
+got="$(rm_with "claude-sonnet-5-5" "" 2> /dev/null)"
+[[ "${got}" == *"model=claude-sonnet-5-5"* ]] || fail "reviewer-model: with no fallbacks: ${got}"
+got="$(cd "${repo}" && MODEL=claude-sonnet-5-5 bash "${REVIEWER_MODEL}" 0000000 HEAD 2> /dev/null)"
+[[ "${got}" == *"model=claude-sonnet-5-5"* ]] || fail "reviewer-model: a base it can't read: ${got}"
+if command -v yq > /dev/null; then
+    grep -qF -- '--model ${{ steps.model.outputs.model }}' "${ACTIONS}/claude-reviewer/action.yml" ||
+        fail "claude-reviewer action.yml: Run Claude doesn't use reviewer-model's model"
+fi
+
+echo "--- submit-review: the reviewer's model"
+reset_stub
+echo '{"headRefOid": "abcdef0123456789"}' > "${STUB}/pr_view"
+echo '{"summary": "Looks right", "actionable": false}' > "${work}/review.json"
+CLAUDE_REVIEWER_MODEL=claude-opus-5-5 bash "${ACTIONS}/claude-reviewer/submit-review" 5 "${work}/review.json" > /dev/null ||
+    fail "submit-review: a clean review failed"
+grep -qF '**Claude review of abcdef0 by `claude-opus-5-5`:** Looks right' "${work}/review.json.body" ||
+    fail "submit-review: the review doesn't name the reviewer's model: $(cat "${work}/review.json.body")"
+logged "gh pr comment 5 --repo example/repository --body-file" || fail "submit-review: a clean review wasn't a comment"
+
+echo "--- agent-status: the model"
+export CLAUDE_AGENT_NUMBER=60 CLAUDE_AGENT_BOT='agent[bot]' CLAUDE_AGENT_STATE_DIR="${work}/state" \
+    GITHUB_EVENT_NAME=issue_comment GITHUB_EVENT_PATH="${work}/event.json"
+reset_stub
+echo '{"id": 99}' > "${STUB}/api"
+CLAUDE_AGENT_MODEL=claude-fable-5-2 CLAUDE_AGENT_MODEL_SOURCE='the `/model fable` line in the comment' \
+    CLAUDE_AGENT_MODEL_NOTE='the `model:gpt` label isn'"'"'t allowed' "${STATUS}" start > /dev/null ||
+    fail "agent-status: start with a model failed"
+grep -qF 'Model: `claude-fable-5-2`, from the `/model fable` line in the comment.' \
+    "${CLAUDE_AGENT_STATE_DIR}/status-start.md" || fail "agent-status: the status comment doesn't give the model"
+grep -qF 'model:gpt' "${CLAUDE_AGENT_STATE_DIR}/status-start.md" ||
+    fail "agent-status: the status comment doesn't say a model was ignored"
 
 if [[ "${failures}" -gt 0 ]]; then
     echo "${failures} check(s) failed" >&2

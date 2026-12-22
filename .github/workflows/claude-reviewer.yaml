@@ -16,7 +16,7 @@
 #         CLAUDE_AGENT_APP_PRIVATE_KEY: ${{ secrets.CLAUDE_AGENT_APP_PRIVATE_KEY }}
 #
 # Every commit to a pull request labelled claude, or opened by the agent, is reviewed by a different model from the
-# agent's. The review is posted as the agent's GitHub App, so on the agent's own pull requests it starts the agent,
+# agent's: the model input, or a fallback-models one when the agent's commits' Claude-Agent-Model trailers name it. The review is posted as the agent's GitHub App, so on the agent's own pull requests it starts the agent,
 # claude-agent.yaml, to reassess and push fixes, which are reviewed in turn, up to max-rounds reviews. It never
 # approves, so a human still approves, and only reviews pull requests from branches of the repository itself, a
 # fork's can't use the secrets or the runners.
@@ -38,9 +38,13 @@ on:
         type: string
         default: claude
       model:
-        description: The reviewer's model, a different one from the agent's, claude-agent.yaml's default is Claude Opus
+        description: The reviewer's model, unless the agent wrote one of the pull request's commits with it, claude-agent.yaml's default is Claude Opus
         type: string
         default: claude-sonnet-5-5
+      fallback-models:
+        description: The reviewer's models when the agent used model, the first the agent used for none of the pull request's commits, separated by spaces
+        type: string
+        default: claude-opus-5-5 claude-fable-5-2
       max-rounds:
         description: Reviews of one pull request, so the agent and reviewer can't loop for ever
         type: number
@@ -127,4 +131,5 @@ jobs:
           app-private-key: ${{ secrets.CLAUDE_AGENT_APP_PRIVATE_KEY }}
           pr-number: ${{ github.event.pull_request.number }}
           model: ${{ inputs.model }}
+          fallback-models: ${{ inputs.fallback-models }}
           max-turns: ${{ inputs.max-turns }}

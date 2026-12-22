@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+
+# Chooses the agent's model for this run, from the event that started it, issue #105:
+#   1. a "/model <name>" line, on its own, in the comment or review that started the run, or in the issue's body when
+#      the issue was opened, when a human wrote it, not a bot: for this run only
+#   2. a "model:<name>" label on the issue or pull request: for every run on it while the label is there
+#   3. the workflow's default, DEFAULT_MODEL
+# The comment wins over the label. <name> is one of MODELS' names, e.g. fable, or the model id it maps to. A name that
+# isn't on the list is ignored, the run uses the next choice and says so, so a comment can only pick a model the
+# workflow allows, and never puts its own text on Claude Code's command line.
+# usage: select-model
+# Needs GITHUB_EVENT_NAME and GITHUB_EVENT_PATH. DEFAULT_MODEL, the model input, may be empty, Claude Code's default.
+# MODELS is the allowlist, name=model-id pairs separated by spaces, commas or newlines, empty turns the choice off.
+# Prints, for $GITHUB_OUTPUT:
+#   model=<model id, or empty for Claude Code's default>
+#   source=<where it came from, Markdown, e.g. the `/model fable` line in the comment>
+#   note=<why a name was ignored, or empty>
+
+set -euo pipefail
+
+if [[ $# -ne 0 ]]; then
+  echo "usage: select-model" >&2
+  exit 2
+fi
+event="${GITHUB_EVENT_PATH:?GITHUB_EVENT_PATH is not set}"
+event_name="${GITHUB_EVENT_NAME:?GITHUB_EVENT_NAME is not set}"
+default="${DEFAULT_MODEL:-}"
+
+declare -A ids=()
+names=()
+for pair in ${MODELS//,/ }; do
+  name="${pair%%=*}"
+  id="${pair#*=}"
+  if [[ "${pair}" != *=* || ! "${name}" =~ ^[A-Za-z0-9._-]+$ || ! "${id}" =~ ^[A-Za-z0-9._:-]+$ ]]; then
+    echo "::warning::select-model: ignoring '${pair}' in the models input, it isn't name=model-id" >&2
+    continue
+  fi
+  ids["${name,,}"]="${id}"
+  names+=("${name,,}")
+done
+
+# The model id for a name or an id on the list, nothing when it isn't on it
+function lookup() {
+  local wanted="${1,,}" name
+  [[ -n "${ids[${wanted}]:-}" ]] && { echo "${ids[${wanted}]}"; return; }
+  for name in "${names[@]}"; do
+    [[ "${ids[${name}],,}" == "${wanted}" ]] && { echo "${ids[${name}]}"; return; }
+  done
+  return 0
+}
+
+model="${default}"
+source="the workflow's default"
+notes=()
+allowed=""
+for name in "${names[@]}"; do
+  allowed="${allowed:+${allowed}, }${name}"
+done
+
+if [[ "${#names[@]}" -gt 0 ]]; then
+  # The text of what started the run, only that, an earlier comment's /model doesn't carry over. Not a bot's, e.g. the
+  # Claude reviewer's review or an issue another agent raised, which may quote a /model line, only a human picks a model
+  text="$(jq -r --arg event "${event_name}" '
+    if (.sender.login // "") | endswith("[bot]") then empty
+    elif $event == "issue_comment" or $event == "pull_request_review_comment" then .comment.body
+    elif $event == "pull_request_review" then .review.body
+    elif $event == "issues" and .action == "opened" then .issue.body
+    else empty end // ""' "${event}")"
+  where="comment"
+  [[ "${event_name}" == "pull_request_review" ]] && where="review"
+  [[ "${event_name}" == "issues" ]] && where="issue"
+  command="$(tr -d '\r' <<< "${text}" | sed -nE 's/^[[:space:]]*\/model[[:space:]]+([^[:space:]]+)[[:space:]]*$/\1/p' | head -n 1)"
+  # The labels of the issue or pull request
+  label="$(jq -r '(.issue // .pull_request // {}).labels // [] | .[].name | select(startswith("model:"))
+    | sub("^model:[[:space:]]*"; "")' "${event}" | head -n 1)"
+
+  chosen=""
+  if [[ -n "${label}" ]]; then
+    if id="$(lookup "${label}")" && [[ -n "${id}" ]]; then
+      chosen="${id}"
+      source="the \`model:${label}\` label"
+    else
+      notes+=("the \`model:${label}\` label isn't one of the allowed models, ${allowed}, so it was ignored")
+    fi
+  fi
+  if [[ -n "${command}" ]]; then
+    if id="$(lookup "${command}")" && [[ -n "${id}" ]]; then
+      chosen="${id}"
+      source="the \`/model ${command}\` line in the ${where}"
+    else
+      notes+=("\`/model ${command}\` isn't one of the allowed models, ${allowed}, so it was ignored")
+    fi
+  fi
+  [[ -n "${chosen}" ]] && model="${chosen}"
+fi
+
+note=""
+for n in "${notes[@]}"; do
+  note="${note:+${note}; }${n}"
+done
+echo "model=${model}"
+echo "source=${source}"
+echo "note=${note}"

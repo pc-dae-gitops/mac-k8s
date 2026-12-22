@@ -27,15 +27,18 @@ jq -e '(.summary | type == "string") and (.comments // [] | all(.path and .line 
 summary="$(jq -r .summary "${file}")"
 count="$(jq '.comments // [] | length' "${file}")"
 actionable="$(jq -r '.actionable // false' "${file}")"
+# The reviewer's model, from reviewer-model, so a human sees it differs from the agent's
+by=""
+[[ "${CLAUDE_REVIEWER_MODEL:-}" =~ ^[A-Za-z0-9._:-]+$ ]] && by=" by \`${CLAUDE_REVIEWER_MODEL}\`"
 head_sha="$(gh pr view "${pr}" --repo "${repo}" --json headRefOid --jq .headRefOid)"
 
 if [[ "${count}" -eq 0 && "${actionable}" != "true" ]]; then
-  printf '%s\n\n**Claude review of %s:** %s\n' "${marker}" "${head_sha:0:7}" "${summary}" > "${file}.body"
+  printf '%s\n\n**Claude review of %s%s:** %s\n' "${marker}" "${head_sha:0:7}" "${by}" "${summary}" > "${file}.body"
   gh pr comment "${pr}" --repo "${repo}" --body-file "${file}.body"
   exit 0
 fi
 
-body="$(printf '%s\n\n**Claude review of %s:** %s' "${marker}" "${head_sha:0:7}" "${summary}")"
+body="$(printf '%s\n\n**Claude review of %s%s:** %s' "${marker}" "${head_sha:0:7}" "${by}" "${summary}")"
 request="$(jq --arg body "${body}" --arg sha "${head_sha}" \
   '{commit_id: $sha, event: "COMMENT", body: $body,
     comments: [(.comments // [])[] | {path, line, side: "RIGHT", body}]}' "${file}")"
