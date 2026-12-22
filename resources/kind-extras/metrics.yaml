@@ -4,7 +4,8 @@
 #   etcd :2381 (http), kube-proxy :10249 (http)
 # - kubelet serving certificates signed by the cluster CA rather than self signed, so kubelet :10250 can be
 #   accessed with certificate verification, e.g. by OpenTelemetry kubeletstats receiver and metrics-server.
-#   metrics.sh approves the kubelet serving certificate signing requests.
+#   metrics.sh approves the first kubelet serving certificate signing requests, kubelet-csr-approver,
+#   local-cluster/core/charts/k8s/kubelet-csr-approver, approves later ones, e.g. after a node's IP address changes.
 cluster:
   kubeadmConfigPatches:
   - |

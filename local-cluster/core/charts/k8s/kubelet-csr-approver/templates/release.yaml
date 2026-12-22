@@ -1,0 +1,42 @@
+{{- if and (eq (toString .Values.kindCluster) "true") (ne (toString .Values.kubeletInsecureTLS) "true") }}
+{{- $registry := include "addon.registry" (list . "ghcr.io") -}}
+# Approves the kind nodes' kubelet serving certificate signing requests, so metrics-server, which verifies the kubelets'
+# certificates, keeps working after a node's IP address changes or its certificate is renewed
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: kubelet-csr-approver
+  namespace: kube-system
+spec:
+  chart:
+    spec:
+      chart: kubelet-csr-approver
+      version: 1.2.16
+      sourceRef:
+        kind: HelmRepository
+        name: kubelet-csr-approver
+  install:
+    remediation:
+      retries: -1
+  upgrade:
+    remediation:
+      retries: -1
+  interval: 5m0s
+  timeout: 5m
+  values:
+    image:
+      repository: {{ $registry }}/postfinance/kubelet-csr-approver
+    imagePullSecrets: {{- include "addon.imagePullSecrets" . | nindent 6 }}
+    providerRegex: {{ .Values.nodeNameRegex | quote }}
+    providerIpPrefixes: {{- toYaml .Values.ipPrefixes | nindent 6 }}
+    # kind node names don't resolve in DNS
+    bypassDnsResolution: true
+    # Only approve kubelet serving requests from system:node:<node>, ignore, rather than deny, the others
+    ignoreNonSystemNode: true
+    skipDenyStep: true
+    # One replica is enough for a kind cluster, a request waits until it restarts
+    replicas: 1
+    {{- with .Values.resources }}
+    resources: {{- toYaml . | nindent 6 }}
+    {{- end }}
+{{- end }}

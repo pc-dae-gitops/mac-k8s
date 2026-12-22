@@ -1,5 +1,7 @@
 # Approves kubelet serving certificate signing requests, sourced by kind-cluster.sh
-# Kubelet serving certificates are valid for a year, renewal requests will need approving if the cluster is kept longer
+# Approves the requests made when the cluster is created, before Flux deploys kubelet-csr-approver,
+# local-cluster/core/charts/k8s/kubelet-csr-approver, which approves later ones, i.e. after a node restart changes its
+# IP address and the yearly renewal
 
 function approve_kubelet_csrs() {
   kubectl get csr -o json | jq -r '.items[] |

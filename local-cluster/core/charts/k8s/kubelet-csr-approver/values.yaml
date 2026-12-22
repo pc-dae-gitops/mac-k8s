@@ -1,0 +1,25 @@
+# Cluster settings, set from the cluster-config ConfigMap by the HelmRelease, see lib/addon-lib
+clusterType: k8s
+mirrorRegistry: ""
+imagePullSecretName: ""
+proxy: false
+certs: false
+# The approver is only deployed to kind clusters whose kubelets request serving certificates signed by the cluster CA,
+# i.e. created with the metrics extra, kindCluster true and kubeletInsecureTLS false. kind-cluster.sh approves the
+# first requests, the approver approves later ones, after a node restart changes its IP address and the yearly renewal
+kindCluster: false
+kubeletInsecureTLS: false
+# Node names whose requests are approved, the request's DNS name must match too. kind names its nodes
+# <kind cluster name>-control-plane[N] and <kind cluster name>-worker[N]
+nodeNameRegex: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?-(control-plane|worker)[0-9]*$'
+# IP addresses a request may ask for, the kind Docker network's, by default 172.18.0.0/16 and fc00:f853:ccd:e793::/64,
+# within the IPv4 private range Docker allocates its networks from and the IPv6 unique local range
+ipPrefixes:
+  - 172.16.0.0/12
+  - fc00::/7
+resources:
+  requests:
+    cpu: 10m
+    memory: 32Mi
+  limits:
+    memory: 128Mi
