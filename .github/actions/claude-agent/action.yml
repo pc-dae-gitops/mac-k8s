@@ -51,6 +51,13 @@ inputs:
     description: No longer used, the agent runs without permission prompts, kept so callers that pass it still work
     required: false
     default: ""
+  resume-sessions:
+    description: >-
+      Resume the agent's Claude Code session from its last run on the issue or pull request, or on a pull request's
+      first run the session of the issue it closes, see agent-session. The sessions are kept in the cluster by its
+      session store, on runner scale sets whose sessionStore is enabled, never in GitHub
+    required: false
+    default: "true"
 
 outputs:
   conclusion:
@@ -166,6 +173,19 @@ runs:
         TOKEN_DIR: ${{ runner.temp }}/claude-agent/issue-tokens
       run: bash "${GITHUB_ACTION_PATH}/mint-issue-tokens.sh"
 
+    # The agent's Claude Code session from its last run on this issue or pull request, or on a pull request's first run
+    # from the issue it closes, fetched from the cluster's session store, see agent-session. Optional: without it, e.g.
+    # when the runner scale set has no session store, the agent starts a new conversation, as it did before
+    - name: Resume the agent's earlier session
+      if: steps.covered.outputs.skip != 'true' && inputs.resume-sessions == 'true'
+      id: session
+      continue-on-error: true
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        CLAUDE_AGENT_IS_PR: ${{ github.event.pull_request != null || github.event.issue.pull_request != null }}
+      run: bash "${GITHUB_ACTION_PATH}/agent-session" restore >> "${GITHUB_OUTPUT}"
+
     # The agent's MCP servers: Grafana's, read only, when the runner scale set's CLAUDE_AGENT_GRAFANA_URL is set, see
     # mcp-config. The URL comes from the configuration repository's apps.yaml, the Viewer token from the runner's
     # envFromSecrets, mcp-grafana inherits it and it isn't written to the configuration
@@ -178,6 +198,8 @@ runs:
         BRANCH_PREFIX: ${{ inputs.branch-prefix }}
         DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         AGENT_LABEL: ${{ inputs.label-trigger }}
+        SESSION_ID: ${{ steps.session.outputs.session-id }}
+        SESSION_FROM: ${{ steps.session.outputs.from }}
       run: |
         mkdir -p "${HOME}/.local/bin" "${HOME}/.claude"
         install -m 755 "${GITHUB_ACTION_PATH}/raise-issue" "${HOME}/.local/bin/raise-issue"
@@ -220,6 +242,11 @@ runs:
           [[ -n "${model}" ]] || model="Claude Code's default"
           echo "- Model: ${model}, chosen by ${CLAUDE_AGENT_MODEL_SOURCE:-}. A \`/model <name>\` line or \`model:<name>\` label is for the workflow, it has already been applied"
           echo "${target_access}"
+          if [[ -n "${SESSION_ID}" ]]; then
+            echo "- Session: resumed from your last run on #${SESSION_FROM}, see Resumed sessions. This runner is new: what that run installed, checked out or wrote is gone, and the issue may have changed since"
+          else
+            echo "- Session: new, no earlier conversation to resume"
+          fi
           echo "- Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
         } > "${HOME}/.claude/CLAUDE.md"
 
@@ -283,6 +310,8 @@ runs:
         REVIEW_ID: ${{ github.event.review.id }}
         REVIEW_STATE: ${{ github.event.review.state }}
         REVIEW_BODY: ${{ github.event.review.body }}
+        SESSION_ID: ${{ steps.session.outputs.session-id }}
+        SESSION_FROM: ${{ steps.session.outputs.from }}
       run: |
         # A new issue that doesn't mention the trigger phrase or have the label, the action's tag mode handles the rest,
         # comments, reviews, labels and assignments, and starts with a tracking comment. An issue the agent's own App
@@ -350,6 +379,14 @@ runs:
         issue and its comments with gh issue view ${ISSUE_NUMBER} --comments, and act on the comments from humans since your last reply.
         Follow the policy in your user instructions, and reply with a comment on the issue, or a pull request if it asks for a change."
         fi
+        # A resumed session remembers the last run, but not that the runner was replaced since
+        if [[ -n "${prompt}" && -n "${SESSION_ID:-}" ]]; then
+          prompt="This run resumes your conversation from your last run on #${SESSION_FROM}, on a new runner: your earlier
+        checkouts, branches, installed tools and scratch files are gone, check out again what you need, and re-read the issue
+        or pull request, it may have changed since. Your user instructions' This run section has this run's details.
+
+        ${prompt}"
+        fi
         {
           echo "prompt<<CLAUDE_AGENT_EOF"
           echo "${prompt}"
@@ -366,6 +403,8 @@ runs:
           echo "claude-args<<CLAUDE_AGENT_EOF"
           echo "--max-turns ${MAX_TURNS}"
           [[ -n "${MODEL}" ]] && echo "--model ${MODEL}"
+          # Only a session agent-session put in place and checked, Claude Code fails the run on one it can't find
+          [[ "${SESSION_ID:-}" =~ ^[0-9a-f-]{36}$ ]] && echo "--resume ${SESSION_ID}"
           echo "--permission-mode bypassPermissions"
           [[ -n "${MCP_CONFIG}" ]] && echo "--mcp-config ${MCP_CONFIG}"
           echo "--disallowedTools \"${disallowed}\""
@@ -433,6 +472,17 @@ runs:
           *) CONCLUSION=failure ;;
         esac
         bash "${GITHUB_ACTION_PATH}/agent-status" finish "${CONCLUSION}" "${EXECUTION_FILE}"
+
+    # The session for the next run on this issue or pull request, sent to the cluster's session store, see agent-session.
+    # Even when the run failed, the next run can carry on from where it stopped
+    - name: Save the agent's session
+      if: always() && steps.claude.outputs.execution_file != '' && inputs.resume-sessions == 'true'
+      id: save-session
+      continue-on-error: true
+      shell: bash
+      env:
+        EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+      run: bash "${GITHUB_ACTION_PATH}/agent-session" save "${EXECUTION_FILE}" >> "${GITHUB_OUTPUT}"
 
     # The tool calls Claude Code denied, so a run that did less than asked can be diagnosed from its log. Only the
     # tool and the start of its command or path, never the conversation

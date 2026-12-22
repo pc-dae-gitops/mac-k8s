@@ -213,6 +213,15 @@ spec:
                 value: {{ printf "%s/kubeconfig" (trimSuffix "/" .mountPath) | quote }}
 {{- end }}
 {{- end }}
+{{- with .Values.sessionStore }}
+{{- if .enabled }}
+              # The Claude agent's session store, see sessionStore in values.yaml
+              - name: CLAUDE_AGENT_SESSION_STORE_URL
+                value: {{ required "sessionStore.url is required when sessionStore is enabled" .url | quote }}
+              - name: CLAUDE_AGENT_SESSION_TOKEN_FILE
+                value: {{ printf "%s/token" (trimSuffix "/" .mountPath) | quote }}
+{{- end }}
+{{- end }}
 {{- with .Values.runner.extraEnv }}
 {{ toYaml . | indent 14 }}
 {{- end }}
@@ -267,6 +276,11 @@ spec:
                 mountPath: {{ .Values.targetReader.mountPath | quote }}
                 readOnly: true
 {{- end }}
+{{- if .Values.sessionStore.enabled }}
+              - name: claude-session-store
+                mountPath: {{ .Values.sessionStore.mountPath | quote }}
+                readOnly: true
+{{- end }}
 {{- if .Values.customCA.enabled }}
               # In kubernetes mode, the hook job-pod template would also need this mount; none mode only runs this runner pod.
               - name: custom-ca
@@ -293,6 +307,17 @@ spec:
               optional: true
               # The runner's fsGroup can read them, the files are root's
               defaultMode: 0440
+{{- end }}
+{{- with .Values.sessionStore }}
+{{- if .enabled }}
+          - name: claude-session-store
+            projected:
+              sources:
+                - serviceAccountToken:
+                    audience: {{ .audience | quote }}
+                    expirationSeconds: {{ .expirationSeconds }}
+                    path: token
+{{- end }}
 {{- end }}
 {{- if .Values.runner.buildkit.enabled }}
           - name: buildkit

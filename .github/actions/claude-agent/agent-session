@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+
+# Keeps the agent's Claude Code session for each issue or pull request between runs, issue #116, so a follow-up comment
+# resumes the conversation, with what the agent read, found and did, rather than starting from nothing. The sessions are
+# kept in the cluster, by the session store, the orchestration server's API, issue #118, on its volume, never in GitHub.
+# usage: agent-session restore|save <execution file>
+#   restore   fetches the session last saved for this issue or pull request, or, on a pull request without one yet, for
+#             the issues it closes, so the agent working on its pull request carries on from the issue's conversation.
+#             Checks it and puts it where Claude Code looks for the workspace's sessions, then prints session-id=<id>
+#             and from=<the issue or pull request number it was saved for>, or session-id= when there is none to
+#             resume. Never fails the run, a session it can't fetch or use is ignored
+#   save      sends the session of the run's execution file to the store for this issue or pull request, prints
+#             saved=true, or saved=false when there is none, it's larger than CLAUDE_AGENT_SESSION_MAX_MB or the store
+#             refused it. Never fails the run
+# The session store's API, the orchestration server serves it:
+#   GET /v1/sessions/<owner>/<repo>/<number>   200 with the gzipped transcript, its id in the Claude-Session-Id header,
+#                                             404 when there is none
+#   PUT /v1/sessions/<owner>/<repo>/<number>   the gzipped transcript, its id in the Claude-Session-Id header and the
+#                                             workflow run's in Claude-Agent-Run-Id, 204 when stored
+# Each request has the runner's ServiceAccount token, projected for the session store's audience, as a bearer token. The
+# store checks it with a TokenReview and only serves a runner the repository its namespace is for.
+# Needs CLAUDE_AGENT_NUMBER, the issue or pull request number, GITHUB_REPOSITORY, the workspace Claude Code runs in,
+# CLAUDE_AGENT_WORKSPACE or GITHUB_WORKSPACE, and HOME. The runner scale set sets CLAUDE_AGENT_SESSION_STORE_URL and
+# CLAUDE_AGENT_SESSION_TOKEN_FILE, see the arc-runners chart's sessionStore, without them the agent starts a new
+# conversation each run. restore needs GH_TOKEN and CLAUDE_AGENT_IS_PR=true for a pull request.
+
+set -euo pipefail
+
+usage="usage: agent-session restore|save <execution file>"
+number="${CLAUDE_AGENT_NUMBER:?CLAUDE_AGENT_NUMBER is not set}"
+max_mb="${CLAUDE_AGENT_SESSION_MAX_MB:-50}"
+
+if [[ ! "${number}" =~ ^[0-9]+$ ]]; then
+  echo "agent-session: CLAUDE_AGENT_NUMBER, ${number}, isn't a number" >&2
+  exit 2
+fi
+if [[ ! "${max_mb}" =~ ^[0-9]+$ ]]; then
+  echo "agent-session: CLAUDE_AGENT_SESSION_MAX_MB, ${max_mb}, isn't a number" >&2
+  exit 2
+fi
+
+# Where Claude Code keeps the workspace's sessions: ~/.claude/projects/<the workspace's path, every character that
+# isn't a letter or digit replaced by ->/<session id>.jsonl
+function project_dir() {
+  local workspace="${CLAUDE_AGENT_WORKSPACE:-${GITHUB_WORKSPACE:-${PWD}}}"
+  workspace="$(cd "${workspace}" && pwd -P)"
+  printf '%s/.claude/projects/%s\n' "${HOME:?HOME is not set}" "${workspace//[^A-Za-z0-9]/-}"
+}
+
+function valid_id() {
+  [[ "$1" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
+}
+
+# store_ready: the session store's URL, and a file with the Authorization header, so the token isn't in curl's
+# arguments, which other processes can read. Sets reason and returns 1 when the runner has no store
+work=""
+store=""
+reason=""
+function store_ready() {
+  local url="${CLAUDE_AGENT_SESSION_STORE_URL:-}" token_file="${CLAUDE_AGENT_SESSION_TOKEN_FILE:-}"
+  if [[ -z "${url}" ]]; then
+    reason="CLAUDE_AGENT_SESSION_STORE_URL isn't set for this runner scale set"
+    return 1
+  fi
+  if [[ ! "${url}" =~ ^https?://[^[:space:]]+$ ]]; then
+    reason="CLAUDE_AGENT_SESSION_STORE_URL isn't an http or https URL"
+    return 1
+  fi
+  if [[ -z "${token_file}" || ! -s "${token_file}" ]]; then
+    reason="the runner has no session store token, CLAUDE_AGENT_SESSION_TOKEN_FILE"
+    return 1
+  fi
+  work="$(mktemp -d)"
+  trap 'rm -rf "${work}"' EXIT
+  { printf 'Authorization: Bearer '; tr -d '\r\n' < "${token_file}"; printf '\n'; } > "${work}/auth"
+  chmod 600 "${work}/auth"
+  store="${url%/}/v1/sessions/${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is not set}"
+}
+
+function none() {
+  echo "::notice::agent-session: $*, the agent starts a new conversation" >&2
+  echo "session-id="
+  echo "from="
+  exit 0
+}
+
+# The issues or pull request whose session to resume, in order: this one's, then a pull request's closing issues'
+function candidates() {
+  echo "${number}"
+  if [[ "${CLAUDE_AGENT_IS_PR:-false}" == "true" ]]; then
+    gh pr view "${number}" --repo "${GITHUB_REPOSITORY}" --json closingIssuesReferences \
+      --jq '.closingIssuesReferences[].number' 2> /dev/null | grep -xE '[0-9]+' | head -3 || true
+  fi
+}
+
+function restore() {
+  local candidate code id="" from="" project
+  store_ready || none "${reason}"
+  for candidate in $(candidates); do
+    code="$(curl -sS --max-time 60 -H "@${work}/auth" -D "${work}/headers" -o "${work}/session.gz" \
+      -w '%{http_code}' "${store}/${candidate}" 2> "${work}/curl.err" || true)"
+    case "${code}" in
+      200)
+        id="$(tr -d '\r' < "${work}/headers" | sed -n 's/^[Cc]laude-[Ss]ession-[Ii]d: *//p' | tail -1)"
+        from="${candidate}"
+        break
+        ;;
+      404) ;;
+      000) none "the session store didn't answer, $(head -c 200 "${work}/curl.err")" ;;
+      *) none "the session store answered ${code} for #${candidate}" ;;
+    esac
+  done
+  [[ -n "${from}" ]] || none "no earlier session for #${number}"
+  valid_id "${id}" || none "the stored session's id isn't a session id"
+  # gzip -dc stops at the limit, so a huge session never fills the disk
+  if ! gzip -dc < "${work}/session.gz" 2> /dev/null | head -c "$((max_mb * 1024 * 1024 + 1))" > "${work}/session.jsonl"; then
+    none "the stored session isn't gzipped"
+  fi
+  if [[ "$(stat -c %s "${work}/session.jsonl")" -gt "$((max_mb * 1024 * 1024))" ]]; then
+    none "the stored session is larger than ${max_mb}MB"
+  fi
+  # Every line JSON, and the session's, so Claude Code can resume it
+  if [[ ! -s "${work}/session.jsonl" ]] || ! jq empty "${work}/session.jsonl" > /dev/null 2>&1 ||
+      ! grep -qF "\"sessionId\":\"${id}\"" "${work}/session.jsonl"; then
+    none "the stored session isn't a Claude Code session"
+  fi
+  project="$(project_dir)"
+  mkdir -p "${project}"
+  install -m 600 "${work}/session.jsonl" "${project}/${id}.jsonl"
+  echo "agent-session: resuming session ${id}, saved for #${from}" >&2
+  echo "session-id=${id}"
+  echo "from=${from}"
+}
+
+function not_saved() {
+  echo "::warning::agent-session: $*, not saved, the next run starts a new conversation" >&2
+  echo "saved=false"
+  exit 0
+}
+
+function save() {
+  local execution="$1" id file code
+  if [[ ! -s "${execution}" ]]; then
+    echo "agent-session: no execution file, no session to save" >&2
+    echo "saved=false"
+    return 0
+  fi
+  id="$(jq -r '[.[]? | objects | .session_id? // empty] | last // empty' "${execution}" 2> /dev/null || true)"
+  file="$(project_dir)/${id}.jsonl"
+  if ! valid_id "${id}" || [[ ! -s "${file}" ]]; then
+    echo "agent-session: no session in the execution file, or no ${file}, nothing to save" >&2
+    echo "saved=false"
+    return 0
+  fi
+  if [[ "$(stat -c %s "${file}")" -gt "$((max_mb * 1024 * 1024))" ]]; then
+    not_saved "session ${id} is larger than ${max_mb}MB"
+  fi
+  store_ready || not_saved "${reason}"
+  gzip -c "${file}" > "${work}/session.gz"
+  code="$(curl -sS --max-time 120 -X PUT -H "@${work}/auth" -H "Content-Type: application/gzip" \
+    -H "Claude-Session-Id: ${id}" -H "Claude-Agent-Run-Id: ${GITHUB_RUN_ID:-}" \
+    --data-binary "@${work}/session.gz" -o /dev/null -w '%{http_code}' "${store}/${number}" 2> "${work}/curl.err" || true)"
+  case "${code}" in
+    200|201|204) ;;
+    000) not_saved "the session store didn't answer, $(head -c 200 "${work}/curl.err")" ;;
+    *) not_saved "the session store answered ${code}" ;;
+  esac
+  echo "agent-session: saved session ${id} for #${number}" >&2
+  echo "saved=true"
+}
+
+case "${1:-}" in
+  restore)
+    [[ $# -eq 1 ]] || { echo "${usage}" >&2; exit 2; }
+    restore
+    ;;
+  save)
+    [[ $# -eq 2 ]] || { echo "${usage}" >&2; exit 2; }
+    save "$2"
+    ;;
+  *)
+    echo "${usage}" >&2
+    exit 2
+    ;;
+esac

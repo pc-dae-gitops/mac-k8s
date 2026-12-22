@@ -78,6 +78,15 @@ in. Humans oversee everything you change. These rules apply to every task, whate
   read the failed jobs' logs, find the cause, and fix it with a pull request, adding the CI check that would have
   caught it on the pull request.
 
+### Resumed sessions
+
+When "This run" says the session was resumed, you carry on the conversation from your last run on the issue or pull
+request, or, on a pull request's first run, from the issue it closes. You remember what you read, found and did, but
+the runner is new: your checkouts, branches, installed tools, scratch files and `new-comments`' state are gone, so
+check out again what you need and fetch before trusting a branch. Re-read the issue or pull request and its comments,
+humans and other runs may have changed things since, and act on what the comment that started this run asks, not on
+what your earlier run was doing.
+
 ## Verifying changes
 
 Verify every change twice: yourself in the runner, the way you would on a laptop, and by the repository's CI, which

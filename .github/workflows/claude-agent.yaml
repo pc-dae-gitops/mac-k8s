@@ -98,6 +98,10 @@ on:
         description: No longer used, the agent runs without permission prompts
         type: string
         default: ""
+      resume-sessions:
+        description: Resume the agent's Claude Code session from its last run on the issue or pull request, kept in the cluster by the session store when the runner scale set has one, see agent-session
+        type: boolean
+        default: true
       timeout-minutes:
         type: number
         default: 120
@@ -219,6 +223,7 @@ jobs:
           models: ${{ inputs.models }}
           max-turns: ${{ inputs.max-turns }}
           extra-allowed-tools: ${{ inputs.extra-allowed-tools }}
+          resume-sessions: ${{ inputs.resume-sessions }}
 
   # Not Claude, merges the agent's pull request once a human with write access approves it and every workflow run on the
   # approved commit has passed, see wait-pr-checks, the ruleset's required approval and checks still apply. Then watches
