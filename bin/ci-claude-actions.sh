@@ -16,9 +16,10 @@
 # agents' App's reports start the agent but not its other comments. Tests target-access, the "This run" lines for the
 # read-only target cluster and AWS account, with stub kubectl and aws. Tests select-model, which picks the agent's model
 # from a /model line or model: label, model-trailer, which records it on the agent's commits, and the reviewer's
-# reviewer-model, which picks a model that wrote none of them. Needs jq, installs shellcheck and mcp-grafana with bin/ci-tools.sh.
+# reviewer-model, which picks a model that wrote none of them, and agent-session, which saves the agent's session
+# encrypted for the cache and restores it for the next run, issue #116. Needs jq, openssl, installs shellcheck and mcp-grafana with bin/ci-tools.sh.
 # Usage: bin/ci-claude-actions.sh
-# Version: 2.9
+# Version: 2.10
 
 set -euo pipefail
 
@@ -1064,6 +1065,119 @@ grep -qF 'Model: `claude-fable-5-2`, from the `/model fable` line in the comment
 grep -qF 'model:gpt' "${CLAUDE_AGENT_STATE_DIR}/status-start.md" ||
     fail "agent-status: the status comment doesn't say a model was ignored"
 }
+
+echo "--- agent-session"
+# Issue #116: the session is saved encrypted for the cache after a run, restored and resumed by the next, and a session
+# it can't use is ignored, never failing the run
+SESSION="${AGENT}/agent-session"
+sid=0123abcd-4567-89ab-cdef-0123456789ab
+ws="${work}/session ws/repo"
+mkdir -p "${ws}" "${work}/home1" "${work}/home2"
+slug="$(cd "${ws}" && pwd -P | sed 's/[^A-Za-z0-9]/-/g')"
+mkdir -p "${work}/home1/.claude/projects/${slug}"
+printf '{"type":"user","sessionId":"%s","message":{"content":"SECRET-ISSUE-TEXT"}}\n{"type":"assistant","sessionId":"%s"}\n' \
+    "${sid}" "${sid}" > "${work}/home1/.claude/projects/${slug}/${sid}.jsonl"
+printf '[{"type":"system","session_id":"%s"},{"type":"result","session_id":"%s"}]\n' "${sid}" "${sid}" > "${work}/exec.json"
+# as <home> <command...>: agent-session with that home, the workspace and issue 12
+function as() {
+    local home="$1"
+    shift
+    HOME="${work}/${home}" CLAUDE_AGENT_WORKSPACE="${ws}" CLAUDE_AGENT_NUMBER=12 GITHUB_RUN_ATTEMPT=2 \
+        CLAUDE_AGENT_SESSION_SECRET="${SECRET-the-app-key}" "$@"
+}
+reset_stub
+got="$(as home1 "${SESSION}" keys)" || fail "agent-session: keys failed on an issue"
+[[ "${got}" == $'key=claude-agent-session-12-7-2\nrestore-keys<<CLAUDE_AGENT_EOF\nclaude-agent-session-12-\nCLAUDE_AGENT_EOF' ]] ||
+    fail "agent-session: keys on an issue: ${got}"
+logged "gh pr view" && fail "agent-session: keys looked up closing issues for an issue"
+reset_stub
+echo '{"closingIssuesReferences": [{"number": 9}, {"number": 10}]}' > "${STUB}/pr_view"
+got="$(CLAUDE_AGENT_IS_PR=true as home1 "${SESSION}" keys)" || fail "agent-session: keys failed on a pull request"
+[[ "${got}" == *$'claude-agent-session-12-\nclaude-agent-session-9-\nclaude-agent-session-10-\nCLAUDE_AGENT_EOF' ]] ||
+    fail "agent-session: keys on a pull request don't fall back to the issues it closes: ${got}"
+reset_stub
+touch "${STUB}/pr_view_fails"
+CLAUDE_AGENT_IS_PR=true as home1 "${SESSION}" keys > /dev/null 2>&1 ||
+    fail "agent-session: keys failed when the closing issues couldn't be read"
+
+got="$(as home1 "${SESSION}" save "${work}/missing.json" "${work}/cache" 2> /dev/null)"
+[[ "${got}" == saved=false ]] || fail "agent-session: saved without an execution file: ${got}"
+got="$(CLAUDE_AGENT_SESSION_MAX_MB=0 as home1 "${SESSION}" save "${work}/exec.json" "${work}/cache" 2> /dev/null)"
+[[ "${got}" == saved=false ]] || fail "agent-session: saved a session larger than CLAUDE_AGENT_SESSION_MAX_MB: ${got}"
+got="$(as home1 "${SESSION}" save "${work}/exec.json" "${work}/cache" 2> /dev/null)" ||
+    fail "agent-session: save failed"
+[[ "${got}" == saved=true && -s "${work}/cache/session.enc" ]] || fail "agent-session: didn't save the session: ${got}"
+grep -q SECRET-ISSUE-TEXT "${work}/cache/session.enc" && fail "agent-session: the cached session isn't encrypted"
+[[ "$(jq -r '"\(.session_id) \(.number)"' "${work}/cache/meta.json")" == "${sid} 12" ]] ||
+    fail "agent-session: meta.json: $(cat "${work}/cache/meta.json")"
+
+cp -r "${work}/cache" "${work}/cache-copy"
+got="$(as home2 "${SESSION}" restore "${work}/cache" 2> /dev/null)" || fail "agent-session: restore failed"
+[[ "${got}" == $'session-id='"${sid}"$'\nfrom=12' ]] || fail "agent-session: restore printed ${got}"
+cmp -s "${work}/home1/.claude/projects/${slug}/${sid}.jsonl" "${work}/home2/.claude/projects/${slug}/${sid}.jsonl" ||
+    fail "agent-session: the restored session isn't the saved one, where Claude Code looks for it"
+[[ -e "${work}/cache/session.jsonl" ]] && fail "agent-session: left the decrypted session in the cache directory"
+# restore_none <description> <command...>: agent-session restore must print no session and succeed
+function restore_none() {
+    local what="$1" out
+    shift
+    rm -rf "${work}/home3"
+    out="$("$@" 2> /dev/null)" || { fail "agent-session: restore failed with ${what}"; return; }
+    [[ "${out}" == $'session-id=\nfrom=' ]] || fail "agent-session: restore with ${what}: ${out}"
+    if [[ -n "$(find "${work}/home3" -name '*.jsonl' 2> /dev/null)" ]]; then
+        fail "agent-session: installed a session with ${what}"
+    fi
+}
+restore_none "no cached session" as home3 "${SESSION}" restore "${work}/empty"
+SECRET=another-key restore_none "another key" as home3 "${SESSION}" restore "${work}/cache-copy"
+SECRET='' restore_none "no key" as home3 "${SESSION}" restore "${work}/cache-copy"
+cp -r "${work}/cache-copy" "${work}/cache-bad-id"
+jq '.session_id = "../../etc/passwd"' "${work}/cache-copy/meta.json" > "${work}/cache-bad-id/meta.json"
+restore_none "a session id that isn't one" as home3 "${SESSION}" restore "${work}/cache-bad-id"
+cp -r "${work}/cache-copy" "${work}/cache-other-id"
+jq '.session_id = "ffffffff-4567-89ab-cdef-0123456789ab"' "${work}/cache-copy/meta.json" > "${work}/cache-other-id/meta.json"
+restore_none "another session's id" as home3 "${SESSION}" restore "${work}/cache-other-id"
+mkdir -p "${work}/cache-garbage"
+cp "${work}/cache-copy/meta.json" "${work}/cache-garbage/"
+head -c 300 /dev/urandom > "${work}/cache-garbage/session.enc"
+restore_none "a corrupt session" as home3 "${SESSION}" restore "${work}/cache-garbage"
+CLAUDE_AGENT_SESSION_MAX_MB=0 restore_none "a session larger than the limit" as home3 "${SESSION}" restore "${work}/cache-copy"
+rc=0; as home1 "${SESSION}" restore > /dev/null 2>&1 || rc=$?
+[[ "${rc}" -eq 2 ]] || fail "agent-session: exit ${rc} for restore without a directory, not 2"
+rc=0; CLAUDE_AGENT_NUMBER=x "${SESSION}" keys > /dev/null 2>&1 || rc=$?
+[[ "${rc}" -eq 2 ]] || fail "agent-session: exit ${rc} for a number that isn't one, not 2"
+
+if command -v yq > /dev/null; then
+    # session_args <session id>: the prompt step's prompt and Claude Code arguments for a comment on labelled issue 7
+    function session_args() {
+        : > "${work}/args.out"
+        env -i PATH="${PATH}" HOME="${work}" GITHUB_EVENT_NAME=issue_comment GITHUB_EVENT_PATH="${work}/opened.json" \
+            GITHUB_OUTPUT="${work}/args.out" GITHUB_REPOSITORY=example/repository AUTO_RESPOND=false \
+            TRIGGER=@claude LABEL=claude BRANCH_PREFIX=claude/ MAX_TURNS=10 ISSUE_NUMBER=7 ISSUE_TITLE="Alert" \
+            ISSUE_LABELS=claude COMMENT_BODY="Please" SENDER=human AGENT_BOT="agent[bot]" ISSUE_IS_PR=false \
+            SESSION_ID="$1" SESSION_FROM=5 bash "${work}/args.sh" > /dev/null || return 1
+        cat "${work}/args.out"
+    }
+    got="$(session_args "${sid}")" || fail "action.yml: the prompt step failed with a session"
+    [[ "${got}" == *"--resume ${sid}"* ]] || fail "action.yml: a restored session isn't resumed"
+    [[ "${got}" == *"prompt<<CLAUDE_AGENT_EOF"$'\n'"This run resumes your conversation from your last run on #5"*"A new comment has been added to issue #7"* ]] ||
+        fail "action.yml: a resumed run's prompt doesn't say the runner is new"
+    got="$(session_args "")" || fail "action.yml: the prompt step failed without a session"
+    [[ "${got}" == *"--resume"* || "${got}" == *"resumes your conversation"* ]] &&
+        fail "action.yml: resumes without a session"
+    got="$(session_args "x --dangerous")" || fail "action.yml: the prompt step failed with a bad session id"
+    [[ "${got}" == *"--resume"* ]] && fail "action.yml: passed a session id that isn't one to Claude Code"
+    # The order: the session is put in place before Claude runs and the policy is written, saved after
+    order="$(yq -r '[.runs.steps[].id // ""] | join(" ")' "${AGENT}/action.yml")"
+    [[ " ${order} " =~ \ session-keys\ +session\ +policy\ .*\ args\ .*\ claude\ .*\ save-session\  ]] ||
+        fail "action.yml: the session steps are out of order: ${order}"
+    [[ "$(yq -r '[.runs.steps[] | select(.name | test("session")) | .["continue-on-error"]] | all' "${AGENT}/action.yml")" == true ]] ||
+        fail "action.yml: a session step can fail the run"
+    [[ "$(yq -r '.runs.steps[] | select(.id == "session") | .env.CLAUDE_AGENT_SESSION_SECRET' "${AGENT}/action.yml")" == '${{ inputs.app-private-key }}' ]] ||
+        fail "action.yml: the session isn't decrypted with the App's private key"
+    grep -qF 'resume-sessions: ${{ inputs.resume-sessions }}' "${ROOT_DIR}/.github/workflows/claude-agent.yaml" ||
+        fail "claude-agent.yaml: doesn't pass resume-sessions to the action"
+fi
 
 if [[ "${failures}" -gt 0 ]]; then
     echo "${failures} check(s) failed" >&2

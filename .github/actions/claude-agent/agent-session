@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+
+# Keeps the agent's Claude Code session for each issue or pull request between runs, issue #116, so a follow-up comment
+# resumes the conversation, with what the agent read, found and did, rather than starting from nothing. The action
+# caches the session with actions/cache, encrypted, as the cache of a public repository can be restored by any of its
+# workflow runs, e.g. a fork's pull request's, which get no secrets.
+# usage: agent-session keys|restore <dir>|save <execution file> <dir>
+#   keys      prints, for $GITHUB_OUTPUT, the cache key to save this run's session under and the prefixes to restore an
+#             earlier one from: this issue or pull request's, then, on a pull request without one yet, the sessions of
+#             the issues it closes, so the agent reviewing its pull request carries on from the issue's conversation
+#   restore   decrypts the session the cache restored into <dir>, checks it and puts it where Claude Code looks for the
+#             workspace's sessions, then prints session-id=<id> and from=<the issue or pull request number it was saved
+#             for>, or session-id= when there is none to resume. Never fails the run, a session it can't use is ignored
+#   save      encrypts the session of the run's execution file into <dir> for the cache, prints saved=true, or
+#             saved=false when there is none, or it's larger than CLAUDE_AGENT_SESSION_MAX_MB
+# Needs CLAUDE_AGENT_NUMBER, the issue or pull request number. keys needs GITHUB_REPOSITORY, GITHUB_RUN_ID and
+# GITHUB_RUN_ATTEMPT, and GH_TOKEN and CLAUDE_AGENT_IS_PR=true for a pull request. restore and save need
+# CLAUDE_AGENT_SESSION_SECRET, the App's private key, the encryption key is derived from it and never leaves the step,
+# and the workspace Claude Code runs in, CLAUDE_AGENT_WORKSPACE or GITHUB_WORKSPACE, and HOME.
+
+set -euo pipefail
+
+usage="usage: agent-session keys|restore <dir>|save <execution file> <dir>"
+number="${CLAUDE_AGENT_NUMBER:?CLAUDE_AGENT_NUMBER is not set}"
+max_mb="${CLAUDE_AGENT_SESSION_MAX_MB:-50}"
+prefix="claude-agent-session"
+
+if [[ ! "${number}" =~ ^[0-9]+$ ]]; then
+  echo "agent-session: CLAUDE_AGENT_NUMBER, ${number}, isn't a number" >&2
+  exit 2
+fi
+if [[ ! "${max_mb}" =~ ^[0-9]+$ ]]; then
+  echo "agent-session: CLAUDE_AGENT_SESSION_MAX_MB, ${max_mb}, isn't a number" >&2
+  exit 2
+fi
+
+# Where Claude Code keeps the workspace's sessions: ~/.claude/projects/<the workspace's path, every character that
+# isn't a letter or digit replaced by ->/<session id>.jsonl
+function project_dir() {
+  local workspace="${CLAUDE_AGENT_WORKSPACE:-${GITHUB_WORKSPACE:-${PWD}}}"
+  workspace="$(cd "${workspace}" && pwd -P)"
+  printf '%s/.claude/projects/%s\n' "${HOME:?HOME is not set}" "${workspace//[^A-Za-z0-9]/-}"
+}
+
+# The passphrase for openssl, from the App's private key, so only a run with the App's secret can read a session
+function session_key() {
+  local secret="${CLAUDE_AGENT_SESSION_SECRET:-}"
+  if [[ -z "${secret}" ]]; then
+    echo "agent-session: CLAUDE_AGENT_SESSION_SECRET is not set" >&2
+    return 1
+  fi
+  { printf '%s' "${secret}"; printf '\nclaude-agent-session-v1'; } | sha256sum | cut -d' ' -f1
+}
+
+function valid_id() {
+  [[ "$1" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
+}
+
+function keys() {
+  local repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is not set}" issue
+  echo "key=${prefix}-${number}-${GITHUB_RUN_ID:?GITHUB_RUN_ID is not set}-${GITHUB_RUN_ATTEMPT:-1}"
+  echo "restore-keys<<CLAUDE_AGENT_EOF"
+  # The trailing - so #11's prefix doesn't match #116's sessions
+  echo "${prefix}-${number}-"
+  if [[ "${CLAUDE_AGENT_IS_PR:-false}" == "true" ]]; then
+    for issue in $(gh pr view "${number}" --repo "${repo}" --json closingIssuesReferences \
+        --jq '.closingIssuesReferences[].number' 2> /dev/null | head -3 || true); do
+      [[ "${issue}" =~ ^[0-9]+$ ]] && echo "${prefix}-${issue}-"
+    done
+  fi
+  echo "CLAUDE_AGENT_EOF"
+}
+
+function none() {
+  echo "::notice::agent-session: $*, the agent starts a new conversation" >&2
+  echo "session-id="
+  echo "from="
+  exit 0
+}
+
+function restore() {
+  local dir="$1" id from key project
+  [[ -s "${dir}/session.enc" && -s "${dir}/meta.json" ]] || none "no earlier session for #${number}"
+  id="$(jq -r '.session_id // empty' "${dir}/meta.json" 2> /dev/null || true)"
+  from="$(jq -r '.number // empty' "${dir}/meta.json" 2> /dev/null || true)"
+  valid_id "${id}" || none "the cached session's id isn't a session id"
+  [[ "${from}" =~ ^[0-9]+$ ]] || none "the cached session's issue number isn't a number"
+  key="$(session_key)" || none "no key to decrypt the cached session"
+  project="$(project_dir)"
+  mkdir -p "${project}"
+  if ! SESSION_KEY="${key}" openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -pass env:SESSION_KEY \
+      -in "${dir}/session.enc" 2> /dev/null | gzip -dc 2> /dev/null > "${dir}/session.jsonl"; then
+    rm -f "${dir}/session.jsonl"
+    none "the cached session couldn't be decrypted, e.g. the App's private key changed"
+  fi
+  if [[ "$(stat -c %s "${dir}/session.jsonl")" -gt "$((max_mb * 1024 * 1024))" ]]; then
+    rm -f "${dir}/session.jsonl"
+    none "the cached session is larger than ${max_mb}MB"
+  fi
+  # Every line JSON, and the session's, so Claude Code can resume it
+  if ! jq empty "${dir}/session.jsonl" > /dev/null 2>&1 ||
+      ! grep -qF "\"sessionId\":\"${id}\"" "${dir}/session.jsonl"; then
+    rm -f "${dir}/session.jsonl"
+    none "the cached session isn't a Claude Code session"
+  fi
+  install -m 600 "${dir}/session.jsonl" "${project}/${id}.jsonl"
+  rm -f "${dir}/session.jsonl"
+  echo "agent-session: resuming session ${id}, saved for #${from}" >&2
+  echo "session-id=${id}"
+  echo "from=${from}"
+}
+
+function save() {
+  local execution="$1" dir="$2" id file key
+  if [[ ! -s "${execution}" ]]; then
+    echo "agent-session: no execution file, no session to save" >&2
+    echo "saved=false"
+    return 0
+  fi
+  id="$(jq -r '[.[]? | objects | .session_id? // empty] | last // empty' "${execution}" 2> /dev/null || true)"
+  file="$(project_dir)/${id}.jsonl"
+  if ! valid_id "${id}" || [[ ! -s "${file}" ]]; then
+    echo "agent-session: no session in the execution file, or no ${file}, nothing to save" >&2
+    echo "saved=false"
+    return 0
+  fi
+  if [[ "$(stat -c %s "${file}")" -gt "$((max_mb * 1024 * 1024))" ]]; then
+    echo "::warning::agent-session: session ${id} is larger than ${max_mb}MB, not saved, the next run starts a new conversation" >&2
+    echo "saved=false"
+    return 0
+  fi
+  key="$(session_key)"
+  mkdir -p "${dir}"
+  rm -f "${dir}/session.enc" "${dir}/meta.json"
+  gzip -c "${file}" | SESSION_KEY="${key}" openssl enc -e -aes-256-cbc -salt -pbkdf2 -iter 100000 \
+    -pass env:SESSION_KEY -out "${dir}/session.enc"
+  jq -n --arg id "${id}" --argjson number "${number}" --arg run "${GITHUB_RUN_ID:-}" \
+    --arg saved "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    '{session_id: $id, number: $number, run_id: $run, saved_at: $saved}' > "${dir}/meta.json"
+  echo "agent-session: saved session ${id} for #${number}" >&2
+  echo "saved=true"
+}
+
+case "${1:-}" in
+  keys)
+    [[ $# -eq 1 ]] || { echo "${usage}" >&2; exit 2; }
+    keys
+    ;;
+  restore)
+    [[ $# -eq 2 ]] || { echo "${usage}" >&2; exit 2; }
+    restore "$2"
+    ;;
+  save)
+    [[ $# -eq 3 ]] || { echo "${usage}" >&2; exit 2; }
+    save "$2" "$3"
+    ;;
+  *)
+    echo "${usage}" >&2
+    exit 2
+    ;;
+esac
