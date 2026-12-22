@@ -1111,7 +1111,7 @@ grep -q SECRET-ISSUE-TEXT "${work}/cache/session.enc" && fail "agent-session: th
 [[ "$(jq -r '"\(.session_id) \(.number)"' "${work}/cache/meta.json")" == "${sid} 12" ]] ||
     fail "agent-session: meta.json: $(cat "${work}/cache/meta.json")"
 
-cp -r "${work}/cache" "${work}/cache-copy"
+cp -R "${work}/cache" "${work}/cache-copy"
 got="$(as home2 "${SESSION}" restore "${work}/cache" 2> /dev/null)" || fail "agent-session: restore failed"
 [[ "${got}" == $'session-id='"${sid}"$'\nfrom=12' ]] || fail "agent-session: restore printed ${got}"
 cmp -s "${work}/home1/.claude/projects/${slug}/${sid}.jsonl" "${work}/home2/.claude/projects/${slug}/${sid}.jsonl" ||
@@ -1131,10 +1131,10 @@ function restore_none() {
 restore_none "no cached session" as home3 "${SESSION}" restore "${work}/empty"
 SECRET=another-key restore_none "another key" as home3 "${SESSION}" restore "${work}/cache-copy"
 SECRET='' restore_none "no key" as home3 "${SESSION}" restore "${work}/cache-copy"
-cp -r "${work}/cache-copy" "${work}/cache-bad-id"
+cp -R "${work}/cache-copy" "${work}/cache-bad-id"
 jq '.session_id = "../../etc/passwd"' "${work}/cache-copy/meta.json" > "${work}/cache-bad-id/meta.json"
 restore_none "a session id that isn't one" as home3 "${SESSION}" restore "${work}/cache-bad-id"
-cp -r "${work}/cache-copy" "${work}/cache-other-id"
+cp -R "${work}/cache-copy" "${work}/cache-other-id"
 jq '.session_id = "ffffffff-4567-89ab-cdef-0123456789ab"' "${work}/cache-copy/meta.json" > "${work}/cache-other-id/meta.json"
 restore_none "another session's id" as home3 "${SESSION}" restore "${work}/cache-other-id"
 mkdir -p "${work}/cache-garbage"
@@ -1173,8 +1173,10 @@ if command -v yq > /dev/null; then
         fail "action.yml: the session steps are out of order: ${order}"
     [[ "$(yq -r '[.runs.steps[] | select(.name | test("session")) | .["continue-on-error"]] | all' "${AGENT}/action.yml")" == true ]] ||
         fail "action.yml: a session step can fail the run"
+    # shellcheck disable=SC2016 # the literal expression in action.yml
     [[ "$(yq -r '.runs.steps[] | select(.id == "session") | .env.CLAUDE_AGENT_SESSION_SECRET' "${AGENT}/action.yml")" == '${{ inputs.app-private-key }}' ]] ||
         fail "action.yml: the session isn't decrypted with the App's private key"
+    # shellcheck disable=SC2016 # the literal expression in claude-agent.yaml
     grep -qF 'resume-sessions: ${{ inputs.resume-sessions }}' "${ROOT_DIR}/.github/workflows/claude-agent.yaml" ||
         fail "claude-agent.yaml: doesn't pass resume-sessions to the action"
 fi
