@@ -97,7 +97,9 @@ the agent. The workflow logs a warning for each alert it skips, and raises it on
 room.
 
 Flux error events fire. Its info events resolve when their reason ends `Succeeded` or `Ready`, e.g. a HelmRelease's
-`UpgradeSucceeded`, or their message starts `Health check passed`. Other Flux info events are ignored.
+`UpgradeSucceeded`, or their message starts `Health check passed`. Other Flux info events are ignored. The reusable
+workflow's job ignores them too, in its `if`, so they start no runner: Flux sends every info event, e.g. each change
+a Kustomization applies, dozens an hour, and each held one of the repository's general runners, which its CI needs.
 
 **Kustomizations' recovery.** kustomize-controller v1.9 sends two events when a Kustomization recovers.
 `ReconciliationSucceeded` carries commit status metadata, and notification-controller only sends those to Git and

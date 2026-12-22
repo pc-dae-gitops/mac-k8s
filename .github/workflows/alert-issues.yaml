@@ -56,7 +56,20 @@ permissions: {}
 
 jobs:
   alert-issues:
-    if: github.event_name == 'repository_dispatch'
+    # Flux sends every info event of every object, e.g. a Kustomization applying a change, and alert_issues.py ignores
+    # those that don't mean recovery, see its docstring: error events raise, info events whose reason ends Succeeded or
+    # Ready, or whose message starts "Health check passed", resolve. Ignoring them here means they start no runner,
+    # there were dozens an hour, each holding one of the repository's general runners that CI needs. The functions are
+    # case-insensitive, so this lets through a few events alert_issues.py ignores, never one it acts on. Grafana's and
+    # Alertmanager's have no involvedObject
+    if: >-
+      github.event_name == 'repository_dispatch' && (
+        !github.event.client_payload.involvedObject ||
+        github.event.client_payload.severity == 'error' ||
+        endsWith(github.event.client_payload.reason, 'Succeeded') ||
+        endsWith(github.event.client_payload.reason, 'Ready') ||
+        startsWith(github.event.client_payload.message, 'Health check passed')
+      )
     runs-on: ${{ inputs.runner != '' && inputs.runner || format('{0}{1}-{2}-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}
     timeout-minutes: 10
     # One run at a time per Grafana notification group or Flux object, so two notifications for the same alert can't
