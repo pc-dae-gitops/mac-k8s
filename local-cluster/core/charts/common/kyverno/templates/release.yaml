@@ -41,6 +41,23 @@ spec:
       image:
         registry: {{ .Values.mirrorRegistry }}
     {{- end }}
+    {{- if eq (toString .Values.kindCluster) "true" }}
+    # The chart requests 100m of CPU for each controller. On a kind cluster these three idle at about 5m, and the
+    # node's CPU requests, not its use, kept the ARC runners Pending. The background controller uses its 100m
+    admissionController:
+      container:
+        resources:
+          requests:
+            cpu: 25m
+    cleanupController:
+      resources:
+        requests:
+          cpu: 25m
+    reportsController:
+      resources:
+        requests:
+          cpu: 25m
+    {{- end }}
     {{- if include "addon.isOpenShift" . }}
     # Do not block api requests if kyverno is unavailable, i.e. following crc stop/start
     features:

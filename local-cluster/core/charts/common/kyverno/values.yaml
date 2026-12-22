@@ -4,3 +4,5 @@ mirrorRegistry: ""
 imagePullSecretName: ""
 proxy: false
 certs: false
+# A kind cluster, its controllers request less CPU, see templates/release.yaml
+kindCluster: false
