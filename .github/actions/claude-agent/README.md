@@ -18,7 +18,7 @@ of the repository's README.
 | `read-repo` | Lets the agent clone another repository, read-only, into an ignored directory in its workspace |
 | `repo-gh` | Lets the agent read another repository's issues and pull requests |
 | `push-branch` | Pushes the agent's current branch, if it starts with the branch prefix. `--rebased` pushes a branch the agent rebased on the default branch, only if it contains the default branch, with `--force-with-lease` so it never drops a commit pushed since the agent fetched |
-| `agent-session` | Keeps the agent's Claude Code session for each issue or pull request between runs: works out the cache keys, a pull request falling back to the issues it closes, encrypts the session for the Actions cache after a run and decrypts, checks and puts it in place before the next, which resumes it with `--resume` |
+| `agent-session` | Keeps the agent's Claude Code session for each issue or pull request between runs, in the cluster's session store: sends the session to it after a run, and before the next fetches it, a pull request falling back to the issues it closes, checks it and puts it in place, so the run resumes it with `--resume`. Its header describes the store's API |
 | `agent-status` | Posts the run's status comment when it starts, edits it when it finishes, and tells a queued run whether an earlier run already handled what started it |
 | `new-comments` | Lets the agent see the comments, reviews and inline comments humans, and the agents' reports, added while it worked, it runs it before it finishes |
 | `wait-checks` | Lets the agent wait for its pull request's checks, and between polls runs `new-comments`, so it stops waiting to answer a human who comments while CI runs |

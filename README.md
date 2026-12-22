@@ -353,16 +353,15 @@ How it works:
 - Each run resumes the agent's Claude Code session from its last run on the issue or pull request, `agent-session` in
   the action, so a follow-up comment carries on the conversation, with what the agent read, found and did, rather than
   re-reading the issue, the repository and CI logs from nothing. A pull request's first run resumes the session of the
-  issue it closes. The session is saved after every run, even a failed one, in the repository's Actions cache, under
-  `claude-agent-session-<number>-<run id>-<attempt>`, and the next run restores the newest. The repositories are public
-  and any of their workflow runs, e.g. a fork's pull request's, can restore their cache, so it is encrypted, AES-256,
-  with a key derived from the agent App's private key, which only the agent's runs get. A session that is missing,
-  can't be decrypted, e.g. after the key is rotated, is larger than 50MB, or isn't a Claude Code session is ignored and
+  issue it closes. The Claude reviewer never resumes a session, each review starts with only the pull request. The
+  sessions are kept in the cluster, never in GitHub: after every run, even a failed one, the session is sent to the
+  session store, the orchestration server's API, issue #118, which keeps the latest for each issue and pull request on
+  its volume, and the next run fetches it, whatever branch or event started it. The runner authenticates with its
+  ServiceAccount token, projected for the store's audience, and the store only serves a runner the repository its
+  namespace is for. A runner scale set uses the store when the arc-runners chart's `sessionStore` is enabled with its
+  URL. Without it, or when the store is down, a session is missing, larger than 50MB or isn't a Claude Code session,
   the run starts a new conversation, as does every run when `claude-agent.yaml`'s `resume-sessions` input is `false`.
-  GitHub evicts cache entries not used for 7 days, so an issue idle for longer starts afresh. Sessions saved by a run for
-  a pull request review or inline comment are in the pull request's cache scope, so a later run for a comment on the
-  pull request's conversation, which runs on the default branch and can't read that scope, resumes the newest session
-  a default branch run saved instead. Claude Code compacts a long conversation itself.
+  Claude Code compacts a long conversation itself.
 - Each run posts a status comment on the issue or pull request when it starts, saying what started it, e.g. a link to
   the comment, with the run's link, and edits it when it finishes, with the conclusion, how long it took and the
   agent's own summary, `agent-status` in the action. The run's log, in the Run Claude step, shows what the agent does

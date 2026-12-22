@@ -285,6 +285,20 @@ targetReader:
   refreshInterval: 5m
   mountPath: /etc/claude-agent-target
 
+# The Claude agent's session store, issue #116: the orchestration server's API, issue #118, which keeps the agent's
+# Claude Code session for each issue and pull request in the cluster, so the next run resumes it, see agent-session in
+# .github/actions/claude-agent. Enable it for a Claude agent's runner scale set once the server is deployed, with its
+# in-cluster URL. The runner gets CLAUDE_AGENT_SESSION_STORE_URL and CLAUDE_AGENT_SESSION_TOKEN_FILE, a ServiceAccount
+# token projected for audience, which the kubelet refreshes, the store checks it with a TokenReview and serves the
+# runner only the repository its namespace is for. The token is only for the store, the Kubernetes API rejects it
+sessionStore:
+  enabled: false
+  # e.g. http://claude-orchestrator.claude-orchestrator.svc:8080
+  url: ""
+  audience: claude-session-store
+  expirationSeconds: 3600
+  mountPath: /var/run/secrets/claude-session-store
+
 # Work volume defaults. The size is also used as the none-mode emptyDir sizeLimit.
 workVolume:
   size: 10Gi

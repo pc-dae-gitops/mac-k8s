@@ -99,7 +99,7 @@ on:
         type: string
         default: ""
       resume-sessions:
-        description: Resume the agent's Claude Code session from its last run on the issue or pull request, cached encrypted in the repository's Actions cache, see agent-session
+        description: Resume the agent's Claude Code session from its last run on the issue or pull request, kept in the cluster by the session store when the runner scale set has one, see agent-session
         type: boolean
         default: true
       timeout-minutes:

@@ -7,10 +7,11 @@
 # and validates everything with kubeconform against the Kubernetes and CRD schemas. Also renders the cluster-config
 # ConfigMap, resources/cluster-config.yaml, as setup.sh does, and checks the runner image the chart builds from its
 # registry, with and without a CORP_REGISTRY, and with an unrelated REGISTRY in the environment. Renders targetReader, the
-# Claude agent's read-only EKS and AWS access, off and on, and checks its ExternalSecret, volume and environment. Needs helm, yq and jq,
+# Claude agent's read-only EKS and AWS access, off and on, and checks its ExternalSecret, volume and environment, and
+# sessionStore, the agent's session store, off and on, its projected token, mount and environment. Needs helm, yq and jq,
 # installs kubeconform with bin/ci-tools.sh and envsubst with bin/test/install-ci-tools.sh.
 # Usage: bin/ci-arc-runners-chart.sh
-# Version: 1.4
+# Version: 1.5
 
 set -euo pipefail
 
@@ -227,6 +228,46 @@ done
     fail "targetReader on: the runner doesn't mount the target's secret read only as a directory at /etc/claude-agent-target"
 [[ "$(yq '.spec.volumes[] | select(.name == "claude-agent-target") | .secret | [.secretName, .optional] | join(" ")' "${pod}")" == "claude-target true" ]] ||
     fail "targetReader on: the volume isn't the optional claude-target secret"
+
+
+# sessionStore, issue #116: off by default, then no token, mount or environment. On, the runner gets the store's URL
+# and a ServiceAccount token projected for the store's audience, mounted read only, and the chart needs the URL
+for name in CLAUDE_AGENT_SESSION_STORE_URL CLAUDE_AGENT_SESSION_TOKEN_FILE; do
+    [[ "$(NAME="${name}" yq '[.spec.containers[] | select(.name == "runner") | .env[]? | select(.name == strenv(NAME))] | length' "${work}/pod-off.yaml")" == "0" ]] ||
+        fail "sessionStore off: the runner has ${name}"
+done
+[[ "$(yq '[.spec.volumes[]? | select(.name == "claude-session-store")] | length' "${work}/pod-off.yaml")" == "0" ]] ||
+    fail "sessionStore off: the runner pod has the session store's token volume"
+if helm template claude "${CHART}" --namespace example -f "${work}/base.yaml" --set sessionStore.enabled=true > /dev/null 2>&1; then
+    fail "sessionStore on without a url: the chart renders"
+fi
+cat > "${work}/session.yaml" <<'VALUES'
+sessionStore:
+  enabled: true
+  url: http://claude-orchestrator.claude-orchestrator.svc:8080
+VALUES
+helm lint "${CHART}" -f "${work}/base.yaml" -f "${work}/session.yaml"
+rendered="${work}/wrapper-session.yaml"
+helm template claude "${CHART}" --namespace example -f "${work}/base.yaml" -f "${work}/session.yaml" > "${rendered}"
+echo "--- sessionStore on: the wrapper chart"
+kubeconform_check "${rendered}"
+yq 'select(.kind == "HelmRelease") | .spec.values' "${rendered}" > "${work}/upstream-values-session.yaml"
+helm template example-upstream "${work}/upstream/${upstream_chart}" --namespace example \
+    --kube-version "${KUBERNETES_VERSION}" -f "${work}/upstream-values-session.yaml" > "${work}/upstream-session.yaml"
+yq 'select(.kind == "AutoscalingRunnerSet") | {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "runner"}, "spec": .spec.template.spec}' \
+    "${work}/upstream-session.yaml" > "${work}/pod-session.yaml"
+echo "--- sessionStore on: the runner pod"
+kubeconform_check "${work}/upstream-session.yaml" "${work}/pod-session.yaml"
+pod="${work}/pod-session.yaml"
+for pair in CLAUDE_AGENT_SESSION_STORE_URL=http://claude-orchestrator.claude-orchestrator.svc:8080 \
+        CLAUDE_AGENT_SESSION_TOKEN_FILE=/var/run/secrets/claude-session-store/token; do
+    value="$(NAME="${pair%%=*}" yq '.spec.containers[] | select(.name == "runner") | .env[] | select(.name == strenv(NAME)) | .value' "${pod}")"
+    [[ "${value}" == "${pair#*=}" ]] || fail "sessionStore on: the runner's ${pair%%=*} is ${value}, expected ${pair#*=}"
+done
+[[ "$(yq '.spec.volumes[] | select(.name == "claude-session-store") | .projected.sources[0].serviceAccountToken | [.audience, .expirationSeconds, .path] | join(" ")' "${pod}")" == "claude-session-store 3600 token" ]] ||
+    fail "sessionStore on: the volume isn't a ServiceAccount token projected for the claude-session-store audience"
+[[ "$(yq '.spec.containers[] | select(.name == "runner") | .volumeMounts[] | select(.name == "claude-session-store") | [.mountPath, .readOnly] | join(" ")' "${pod}")" == "/var/run/secrets/claude-session-store true" ]] ||
+    fail "sessionStore on: the runner doesn't mount the token read only at /var/run/secrets/claude-session-store"
 
 if [[ "${failures}" -gt 0 ]]; then
     echo "${failures} check(s) failed" >&2

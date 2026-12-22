@@ -16,8 +16,9 @@
 # agents' App's reports start the agent but not its other comments. Tests target-access, the "This run" lines for the
 # read-only target cluster and AWS account, with stub kubectl and aws. Tests select-model, which picks the agent's model
 # from a /model line or model: label, model-trailer, which records it on the agent's commits, and the reviewer's
-# reviewer-model, which picks a model that wrote none of them, and agent-session, which saves the agent's session
-# encrypted for the cache and restores it for the next run, issue #116. Needs jq, openssl, installs shellcheck and mcp-grafana with bin/ci-tools.sh.
+# reviewer-model, which picks a model that wrote none of them, and agent-session, which sends the agent's session to
+# the cluster's session store and fetches it for the next run, issue #116, against a stub store, Python's http.server.
+# Needs jq, curl and python3, installs shellcheck and mcp-grafana with bin/ci-tools.sh.
 # Usage: bin/ci-claude-actions.sh
 # Version: 2.10
 
@@ -1067,56 +1068,119 @@ grep -qF 'model:gpt' "${CLAUDE_AGENT_STATE_DIR}/status-start.md" ||
 }
 
 echo "--- agent-session"
-# Issue #116: the session is saved encrypted for the cache after a run, restored and resumed by the next, and a session
-# it can't use is ignored, never failing the run
+# Issue #116: the session is sent to the cluster's session store after a run, fetched and resumed by the next, a pull
+# request falling back to the issues it closes, and a session it can't fetch or use is ignored, never failing the run.
+# A stub store, Python's http.server: GET and PUT /v1/sessions/<owner>/<repo>/<number>, the token in $STORE/token,
+# sessions in $STORE/<owner>/<repo>/<number>.gz and .id, every request logged to $STORE/log
 SESSION="${AGENT}/agent-session"
+STORE="${work}/store"
+mkdir -p "${STORE}"
+cat > "${work}/session-store.py" <<'PY'
+import http.server, os, re, sys
+store = sys.argv[1]
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def target(self):
+        with open(os.path.join(store, "log"), "a") as log:
+            log.write("%s %s %s\n" % (self.command, self.path, self.headers.get("Authorization", "")))
+        with open(os.path.join(store, "token")) as token:
+            if self.headers.get("Authorization") != "Bearer " + token.read().strip():
+                self.send_response(403); self.end_headers(); return None
+        status = os.path.join(store, "status")
+        if os.path.exists(status):
+            self.send_response(int(open(status).read())); self.end_headers(); return None
+        m = re.fullmatch(r"/v1/sessions/([\w.-]+)/([\w.-]+)/(\d+)", self.path)
+        if not m:
+            self.send_response(400); self.end_headers(); return None
+        return os.path.join(store, *m.groups())
+    def do_GET(self):
+        path = self.target()
+        if path is None:
+            return
+        if not os.path.exists(path + ".gz"):
+            self.send_response(404); self.end_headers(); return
+        body = open(path + ".gz", "rb").read()
+        self.send_response(200)
+        self.send_header("Claude-Session-Id", open(path + ".id").read().strip())
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_PUT(self):
+        path = self.target()
+        if path is None:
+            return
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path + ".gz", "wb").write(self.rfile.read(int(self.headers["Content-Length"])))
+        open(path + ".id", "w").write(self.headers.get("Claude-Session-Id", ""))
+        open(path + ".run", "w").write(self.headers.get("Claude-Agent-Run-Id", ""))
+        self.send_response(204); self.end_headers()
+server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+open(os.path.join(store, "port"), "w").write(str(server.server_port))
+server.serve_forever()
+PY
+echo the-runner-token > "${STORE}/token"
+python3 -I "${work}/session-store.py" "${STORE}" &
+store_pid=$!
+for _ in $(seq 50); do [[ -s "${STORE}/port" ]] && break; sleep 0.1; done
+STORE_URL="http://127.0.0.1:$(cat "${STORE}/port")"
 sid=0123abcd-4567-89ab-cdef-0123456789ab
 ws="${work}/session ws/repo"
 mkdir -p "${ws}" "${work}/home1" "${work}/home2"
 slug="$(cd "${ws}" && pwd -P | sed 's/[^A-Za-z0-9]/-/g')"
 mkdir -p "${work}/home1/.claude/projects/${slug}"
-printf '{"type":"user","sessionId":"%s","message":{"content":"SECRET-ISSUE-TEXT"}}\n{"type":"assistant","sessionId":"%s"}\n' \
+printf '{"type":"user","sessionId":"%s","message":{"content":"ISSUE-TEXT"}}\n{"type":"assistant","sessionId":"%s"}\n' \
     "${sid}" "${sid}" > "${work}/home1/.claude/projects/${slug}/${sid}.jsonl"
 printf '[{"type":"system","session_id":"%s"},{"type":"result","session_id":"%s"}]\n' "${sid}" "${sid}" > "${work}/exec.json"
-# as <home> <command...>: agent-session with that home, the workspace and issue 12
+printf 'the-runner-token\n' > "${work}/session-token"
+# as <home> <command...>: agent-session with that home, the workspace, issue 12 of example/repository and the store
 function as() {
     local home="$1"
     shift
-    HOME="${work}/${home}" CLAUDE_AGENT_WORKSPACE="${ws}" CLAUDE_AGENT_NUMBER=12 GITHUB_RUN_ATTEMPT=2 \
-        CLAUDE_AGENT_SESSION_SECRET="${SECRET-the-app-key}" "$@"
+    HOME="${work}/${home}" CLAUDE_AGENT_WORKSPACE="${ws}" CLAUDE_AGENT_NUMBER="${NUMBER:-12}" GITHUB_RUN_ID=7 \
+        GITHUB_REPOSITORY=example/repository CLAUDE_AGENT_SESSION_STORE_URL="${URL-${STORE_URL}}" \
+        CLAUDE_AGENT_SESSION_TOKEN_FILE="${TOKEN_FILE-${work}/session-token}" "$@"
 }
-reset_stub
-got="$(as home1 "${SESSION}" keys)" || fail "agent-session: keys failed on an issue"
-[[ "${got}" == $'key=claude-agent-session-12-7-2\nrestore-keys<<CLAUDE_AGENT_EOF\nclaude-agent-session-12-\nCLAUDE_AGENT_EOF' ]] ||
-    fail "agent-session: keys on an issue: ${got}"
-logged "gh pr view" && fail "agent-session: keys looked up closing issues for an issue"
-reset_stub
-echo '{"closingIssuesReferences": [{"number": 9}, {"number": 10}]}' > "${STUB}/pr_view"
-got="$(CLAUDE_AGENT_IS_PR=true as home1 "${SESSION}" keys)" || fail "agent-session: keys failed on a pull request"
-[[ "${got}" == *$'claude-agent-session-12-\nclaude-agent-session-9-\nclaude-agent-session-10-\nCLAUDE_AGENT_EOF' ]] ||
-    fail "agent-session: keys on a pull request don't fall back to the issues it closes: ${got}"
-reset_stub
-touch "${STUB}/pr_view_fails"
-CLAUDE_AGENT_IS_PR=true as home1 "${SESSION}" keys > /dev/null 2>&1 ||
-    fail "agent-session: keys failed when the closing issues couldn't be read"
 
-got="$(as home1 "${SESSION}" save "${work}/missing.json" "${work}/cache" 2> /dev/null)"
+got="$(as home1 "${SESSION}" save "${work}/missing.json" 2> /dev/null)"
 [[ "${got}" == saved=false ]] || fail "agent-session: saved without an execution file: ${got}"
-got="$(CLAUDE_AGENT_SESSION_MAX_MB=0 as home1 "${SESSION}" save "${work}/exec.json" "${work}/cache" 2> /dev/null)"
+got="$(CLAUDE_AGENT_SESSION_MAX_MB=0 as home1 "${SESSION}" save "${work}/exec.json" 2> /dev/null)"
 [[ "${got}" == saved=false ]] || fail "agent-session: saved a session larger than CLAUDE_AGENT_SESSION_MAX_MB: ${got}"
-got="$(as home1 "${SESSION}" save "${work}/exec.json" "${work}/cache" 2> /dev/null)" ||
-    fail "agent-session: save failed"
-[[ "${got}" == saved=true && -s "${work}/cache/session.enc" ]] || fail "agent-session: didn't save the session: ${got}"
-grep -q SECRET-ISSUE-TEXT "${work}/cache/session.enc" && fail "agent-session: the cached session isn't encrypted"
-[[ "$(jq -r '"\(.session_id) \(.number)"' "${work}/cache/meta.json")" == "${sid} 12" ]] ||
-    fail "agent-session: meta.json: $(cat "${work}/cache/meta.json")"
+got="$(URL='' as home1 "${SESSION}" save "${work}/exec.json" 2> /dev/null)" || fail "agent-session: save failed without a store"
+[[ "${got}" == saved=false ]] || fail "agent-session: saved without a store: ${got}"
+got="$(TOKEN_FILE="${work}/no-token" as home1 "${SESSION}" save "${work}/exec.json" 2> /dev/null)" ||
+    fail "agent-session: save failed without a token"
+[[ "${got}" == saved=false ]] || fail "agent-session: saved without a token: ${got}"
+echo 403 > "${STORE}/status"
+got="$(as home1 "${SESSION}" save "${work}/exec.json" 2> /dev/null)" || fail "agent-session: save failed when the store refused"
+[[ "${got}" == saved=false ]] || fail "agent-session: said it saved when the store refused: ${got}"
+rm -f "${STORE}/status"
+got="$(as home1 "${SESSION}" save "${work}/exec.json" 2> /dev/null)" || fail "agent-session: save failed"
+[[ "${got}" == saved=true ]] || fail "agent-session: didn't save the session: ${got}"
+[[ "$(cat "${STORE}/example/repository/12.id") $(cat "${STORE}/example/repository/12.run")" == "${sid} 7" ]] ||
+    fail "agent-session: the store didn't get the session's and run's ids"
+cmp -s <(gzip -dc < "${STORE}/example/repository/12.gz") "${work}/home1/.claude/projects/${slug}/${sid}.jsonl" ||
+    fail "agent-session: the store didn't get the session"
+grep -q "^PUT /v1/sessions/example/repository/12 Bearer the-runner-token$" "${STORE}/log" ||
+    fail "agent-session: didn't PUT the session with the runner's token: $(tail -1 "${STORE}/log")"
 
-cp -R "${work}/cache" "${work}/cache-copy"
-got="$(as home2 "${SESSION}" restore "${work}/cache" 2> /dev/null)" || fail "agent-session: restore failed"
+reset_stub
+got="$(as home2 "${SESSION}" restore 2> /dev/null)" || fail "agent-session: restore failed"
 [[ "${got}" == $'session-id='"${sid}"$'\nfrom=12' ]] || fail "agent-session: restore printed ${got}"
 cmp -s "${work}/home1/.claude/projects/${slug}/${sid}.jsonl" "${work}/home2/.claude/projects/${slug}/${sid}.jsonl" ||
     fail "agent-session: the restored session isn't the saved one, where Claude Code looks for it"
-[[ -e "${work}/cache/session.jsonl" ]] && fail "agent-session: left the decrypted session in the cache directory"
+logged "gh pr view" && fail "agent-session: looked up closing issues for an issue"
+# A pull request without a session of its own resumes the first of the issues it closes with one
+reset_stub
+echo '{"closingIssuesReferences": [{"number": 9}, {"number": 12}]}' > "${STUB}/pr_view"
+rm -rf "${work}/home2"
+: > "${STORE}/log"
+got="$(NUMBER=30 CLAUDE_AGENT_IS_PR=true as home2 "${SESSION}" restore 2> /dev/null)" ||
+    fail "agent-session: restore failed on a pull request"
+[[ "${got}" == $'session-id='"${sid}"$'\nfrom=12' ]] ||
+    fail "agent-session: a pull request doesn't fall back to the issues it closes: ${got}"
+[[ "$(cut -d' ' -f1,2 "${STORE}/log" | paste -sd,)" == "GET /v1/sessions/example/repository/30,GET /v1/sessions/example/repository/9,GET /v1/sessions/example/repository/12" ]] ||
+    fail "agent-session: a pull request's restore asked for $(cut -d' ' -f2 "${STORE}/log" | paste -sd' ')"
 # restore_none <description> <command...>: agent-session restore must print no session and succeed
 function restore_none() {
     local what="$1" out
@@ -1128,24 +1192,43 @@ function restore_none() {
         fail "agent-session: installed a session with ${what}"
     fi
 }
-restore_none "no cached session" as home3 "${SESSION}" restore "${work}/empty"
-SECRET=another-key restore_none "another key" as home3 "${SESSION}" restore "${work}/cache-copy"
-SECRET='' restore_none "no key" as home3 "${SESSION}" restore "${work}/cache-copy"
-cp -R "${work}/cache-copy" "${work}/cache-bad-id"
-jq '.session_id = "../../etc/passwd"' "${work}/cache-copy/meta.json" > "${work}/cache-bad-id/meta.json"
-restore_none "a session id that isn't one" as home3 "${SESSION}" restore "${work}/cache-bad-id"
-cp -R "${work}/cache-copy" "${work}/cache-other-id"
-jq '.session_id = "ffffffff-4567-89ab-cdef-0123456789ab"' "${work}/cache-copy/meta.json" > "${work}/cache-other-id/meta.json"
-restore_none "another session's id" as home3 "${SESSION}" restore "${work}/cache-other-id"
-mkdir -p "${work}/cache-garbage"
-cp "${work}/cache-copy/meta.json" "${work}/cache-garbage/"
-head -c 300 /dev/urandom > "${work}/cache-garbage/session.enc"
-restore_none "a corrupt session" as home3 "${SESSION}" restore "${work}/cache-garbage"
-CLAUDE_AGENT_SESSION_MAX_MB=0 restore_none "a session larger than the limit" as home3 "${SESSION}" restore "${work}/cache-copy"
-rc=0; as home1 "${SESSION}" restore > /dev/null 2>&1 || rc=$?
-[[ "${rc}" -eq 2 ]] || fail "agent-session: exit ${rc} for restore without a directory, not 2"
-rc=0; CLAUDE_AGENT_NUMBER=x "${SESSION}" keys > /dev/null 2>&1 || rc=$?
+reset_stub
+touch "${STUB}/pr_view_fails"
+NUMBER=31 CLAUDE_AGENT_IS_PR=true restore_none "a pull request whose closing issues can't be read" as home3 "${SESSION}" restore
+NUMBER=13 restore_none "no session for the issue" as home3 "${SESSION}" restore
+URL='' restore_none "no store" as home3 "${SESSION}" restore
+URL='file:///etc/passwd' restore_none "a store URL that isn't http" as home3 "${SESSION}" restore
+TOKEN_FILE='' restore_none "no token" as home3 "${SESSION}" restore
+URL="http://127.0.0.1:1" restore_none "a store that doesn't answer" as home3 "${SESSION}" restore
+echo wrong > "${work}/wrong-token"
+TOKEN_FILE="${work}/wrong-token" restore_none "a token the store refuses" as home3 "${SESSION}" restore
+echo 500 > "${STORE}/status"
+restore_none "a store error" as home3 "${SESSION}" restore
+rm -f "${STORE}/status"
+cp "${STORE}/example/repository/12.gz" "${STORE}/example/repository/12.gz.orig"
+echo '../../etc/passwd' > "${STORE}/example/repository/12.id"
+restore_none "a session id that isn't one" as home3 "${SESSION}" restore
+echo ffffffff-4567-89ab-cdef-0123456789ab > "${STORE}/example/repository/12.id"
+restore_none "another session's id" as home3 "${SESSION}" restore
+echo "${sid}" > "${STORE}/example/repository/12.id"
+head -c 300 /dev/urandom > "${STORE}/example/repository/12.gz"
+restore_none "a corrupt session" as home3 "${SESSION}" restore
+echo 'not json' | gzip -c > "${STORE}/example/repository/12.gz"
+restore_none "a session that isn't JSON" as home3 "${SESSION}" restore
+mv "${STORE}/example/repository/12.gz.orig" "${STORE}/example/repository/12.gz"
+CLAUDE_AGENT_SESSION_MAX_MB=0 restore_none "a session larger than the limit" as home3 "${SESSION}" restore
+grep -v ' Bearer the-runner-token$' "${STORE}/log" | grep -qv ' Bearer wrong$' &&
+    fail "agent-session: sent the store something other than the runner's token"
+kill "${store_pid}" 2> /dev/null || true
+wait "${store_pid}" 2> /dev/null || true
+rc=0; as home1 "${SESSION}" restore extra > /dev/null 2>&1 || rc=$?
+[[ "${rc}" -eq 2 ]] || fail "agent-session: exit ${rc} for restore with an argument, not 2"
+rc=0; as home1 "${SESSION}" save > /dev/null 2>&1 || rc=$?
+[[ "${rc}" -eq 2 ]] || fail "agent-session: exit ${rc} for save without an execution file, not 2"
+rc=0; CLAUDE_AGENT_NUMBER=x "${SESSION}" restore > /dev/null 2>&1 || rc=$?
 [[ "${rc}" -eq 2 ]] || fail "agent-session: exit ${rc} for a number that isn't one, not 2"
+# The token is never in curl's arguments, where other processes can read it
+grep -q 'Bearer \$' "${SESSION}" && fail "agent-session: puts the token in curl's arguments"
 
 if command -v yq > /dev/null; then
     # session_args <session id>: the prompt step's prompt and Claude Code arguments for a comment on labelled issue 7
@@ -1169,13 +1252,17 @@ if command -v yq > /dev/null; then
     [[ "${got}" == *"--resume"* ]] && fail "action.yml: passed a session id that isn't one to Claude Code"
     # The order: the session is put in place before Claude runs and the policy is written, saved after
     order="$(yq -r '[.runs.steps[].id // ""] | join(" ")' "${AGENT}/action.yml")"
-    [[ " ${order} " =~ \ session-keys\ +session\ +policy\ .*\ args\ .*\ claude\ .*\ save-session\  ]] ||
+    [[ " ${order} " =~ \ session\ +policy\ .*\ args\ .*\ claude\ .*\ save-session\  ]] ||
         fail "action.yml: the session steps are out of order: ${order}"
     [[ "$(yq -r '[.runs.steps[] | select(.name | test("session")) | .["continue-on-error"]] | all' "${AGENT}/action.yml")" == true ]] ||
         fail "action.yml: a session step can fail the run"
-    # shellcheck disable=SC2016 # the literal expression in action.yml
-    [[ "$(yq -r '.runs.steps[] | select(.id == "session") | .env.CLAUDE_AGENT_SESSION_SECRET' "${AGENT}/action.yml")" == '${{ inputs.app-private-key }}' ]] ||
-        fail "action.yml: the session isn't decrypted with the App's private key"
+    # Sessions stay in the cluster: no step caches them in GitHub, and no session step gets the App's private key
+    grep -qE 'actions/cache|upload-artifact' "${AGENT}/action.yml" && fail "action.yml: sessions are kept in GitHub"
+    [[ "$(yq -r '[.runs.steps[] | select(.name | test("session")) | .env // {} | to_entries[] | select(.value | test("app-private-key"))] | length' "${AGENT}/action.yml")" == 0 ]] ||
+        fail "action.yml: a session step gets the App's private key"
+    # The Claude reviewer starts each review afresh, with only the pull request
+    grep -rqE 'agent-session|--resume|--continue' "${ROOT_DIR}/.github/actions/claude-reviewer" "${ROOT_DIR}/.github/workflows/claude-reviewer.yaml" &&
+        fail "claude-reviewer: resumes a session"
     # shellcheck disable=SC2016 # the literal expression in claude-agent.yaml
     grep -qF 'resume-sessions: ${{ inputs.resume-sessions }}' "${ROOT_DIR}/.github/workflows/claude-agent.yaml" ||
         fail "claude-agent.yaml: doesn't pass resume-sessions to the action"

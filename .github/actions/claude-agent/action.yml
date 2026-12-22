@@ -54,8 +54,8 @@ inputs:
   resume-sessions:
     description: >-
       Resume the agent's Claude Code session from its last run on the issue or pull request, or on a pull request's
-      first run the session of the issue it closes, see agent-session. The sessions are cached encrypted with a key
-      derived from app-private-key
+      first run the session of the issue it closes, see agent-session. The sessions are kept in the cluster by its
+      session store, on runner scale sets whose sessionStore is enabled, never in GitHub
     required: false
     default: "true"
 
@@ -174,35 +174,17 @@ runs:
       run: bash "${GITHUB_ACTION_PATH}/mint-issue-tokens.sh"
 
     # The agent's Claude Code session from its last run on this issue or pull request, or on a pull request's first run
-    # from the issue it closes, see agent-session. Encrypted, any of the repository's workflow runs can restore its
-    # cache, e.g. a fork's pull request's. Optional: without it the agent starts a new conversation, as it did before
-    - name: Find the agent's earlier session
+    # from the issue it closes, fetched from the cluster's session store, see agent-session. Optional: without it, e.g.
+    # when the runner scale set has no session store, the agent starts a new conversation, as it did before
+    - name: Resume the agent's earlier session
       if: steps.covered.outputs.skip != 'true' && inputs.resume-sessions == 'true'
-      id: session-keys
+      id: session
       continue-on-error: true
       shell: bash
       env:
         GH_TOKEN: ${{ steps.app-token.outputs.token }}
         CLAUDE_AGENT_IS_PR: ${{ github.event.pull_request != null || github.event.issue.pull_request != null }}
-      run: bash "${GITHUB_ACTION_PATH}/agent-session" keys >> "${GITHUB_OUTPUT}"
-
-    - name: Restore the agent's earlier session
-      if: steps.covered.outputs.skip != 'true' && steps.session-keys.outputs.key != ''
-      continue-on-error: true
-      uses: actions/cache/restore@v4
-      with:
-        path: ${{ runner.temp }}/claude-agent/session
-        key: ${{ steps.session-keys.outputs.key }}
-        restore-keys: ${{ steps.session-keys.outputs.restore-keys }}
-
-    - name: Resume the agent's earlier session
-      if: steps.covered.outputs.skip != 'true' && steps.session-keys.outputs.key != ''
-      id: session
-      continue-on-error: true
-      shell: bash
-      env:
-        CLAUDE_AGENT_SESSION_SECRET: ${{ inputs.app-private-key }}
-      run: bash "${GITHUB_ACTION_PATH}/agent-session" restore "${RUNNER_TEMP}/claude-agent/session" >> "${GITHUB_OUTPUT}"
+      run: bash "${GITHUB_ACTION_PATH}/agent-session" restore >> "${GITHUB_OUTPUT}"
 
     # The agent's MCP servers: Grafana's, read only, when the runner scale set's CLAUDE_AGENT_GRAFANA_URL is set, see
     # mcp-config. The URL comes from the configuration repository's apps.yaml, the Viewer token from the runner's
@@ -491,27 +473,16 @@ runs:
         esac
         bash "${GITHUB_ACTION_PATH}/agent-status" finish "${CONCLUSION}" "${EXECUTION_FILE}"
 
-    # The session for the next run on this issue or pull request, see agent-session. Even when the run failed, the next
-    # run can carry on from where it stopped
+    # The session for the next run on this issue or pull request, sent to the cluster's session store, see agent-session.
+    # Even when the run failed, the next run can carry on from where it stopped
     - name: Save the agent's session
-      if: always() && steps.claude.outputs.execution_file != '' && steps.session-keys.outputs.key != ''
+      if: always() && steps.claude.outputs.execution_file != '' && inputs.resume-sessions == 'true'
       id: save-session
       continue-on-error: true
       shell: bash
       env:
         EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
-        CLAUDE_AGENT_SESSION_SECRET: ${{ inputs.app-private-key }}
-      run: |
-        rm -rf "${RUNNER_TEMP}/claude-agent/session"
-        bash "${GITHUB_ACTION_PATH}/agent-session" save "${EXECUTION_FILE}" "${RUNNER_TEMP}/claude-agent/session" >> "${GITHUB_OUTPUT}"
-
-    - name: Cache the agent's session
-      if: always() && steps.claude.outputs.execution_file != '' && steps.save-session.outputs.saved == 'true'
-      continue-on-error: true
-      uses: actions/cache/save@v4
-      with:
-        path: ${{ runner.temp }}/claude-agent/session
-        key: ${{ steps.session-keys.outputs.key }}
+      run: bash "${GITHUB_ACTION_PATH}/agent-session" save "${EXECUTION_FILE}" >> "${GITHUB_OUTPUT}"
 
     # The tool calls Claude Code denied, so a run that did less than asked can be diagnosed from its log. Only the
     # tool and the start of its command or path, never the conversation
