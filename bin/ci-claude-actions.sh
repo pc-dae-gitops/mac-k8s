@@ -917,6 +917,9 @@ rc=0; bash "${TA}" extra > /dev/null 2>&1 || rc=$?
 # shellcheck disable=SC2016 # the line in action.yml
 grep -q 'echo "${target_access}"' "${AGENT}/action.yml" || fail "action.yml: This run doesn't have target-access's lines"
 
+# The checks match Markdown and shell text literally, in single quotes
+# shellcheck disable=SC2016
+{
 echo "--- select-model"
 SELECT="${AGENT}/select-model"
 MODELS_LIST="fable=claude-fable-5-2 opus=claude-opus-5-5, sonnet=claude-sonnet-5-5"
@@ -1026,8 +1029,9 @@ got="$(rm_with "claude-sonnet-5-5")"
 got="$(rm_with "claude-sonnet-5-5 claude-opus-5-5")"
 [[ "${got}" == *"model=claude-fable-5-2"* ]] || fail "reviewer-model: Sonnet and Opus commits didn't get Fable: ${got}"
 got="$(rm_with "claude-sonnet-5-5 claude-opus-5-5 claude-fable-5-2" 2> "${work}/err")"
-[[ "${got}" == *"model=claude-sonnet-5-5"* ]] && grep -q "used every reviewer model" "${work}/err" ||
+if [[ "${got}" != *"model=claude-sonnet-5-5"* ]] || ! grep -q "used every reviewer model" "${work}/err"; then
     fail "reviewer-model: every model used, no fallback to model with a warning: ${got}"
+fi
 got="$(rm_with "claude-sonnet-5-5" "" 2> /dev/null)"
 [[ "${got}" == *"model=claude-sonnet-5-5"* ]] || fail "reviewer-model: with no fallbacks: ${got}"
 got="$(cd "${repo}" && MODEL=claude-sonnet-5-5 bash "${REVIEWER_MODEL}" 0000000 HEAD 2> /dev/null)"
@@ -1059,6 +1063,7 @@ grep -qF 'Model: `claude-fable-5-2`, from the `/model fable` line in the comment
     "${CLAUDE_AGENT_STATE_DIR}/status-start.md" || fail "agent-status: the status comment doesn't give the model"
 grep -qF 'model:gpt' "${CLAUDE_AGENT_STATE_DIR}/status-start.md" ||
     fail "agent-status: the status comment doesn't say a model was ignored"
+}
 
 if [[ "${failures}" -gt 0 ]]; then
     echo "${failures} check(s) failed" >&2
