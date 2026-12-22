@@ -1217,8 +1217,9 @@ echo 'not json' | gzip -c > "${STORE}/example/repository/12.gz"
 restore_none "a session that isn't JSON" as home3 "${SESSION}" restore
 mv "${STORE}/example/repository/12.gz.orig" "${STORE}/example/repository/12.gz"
 CLAUDE_AGENT_SESSION_MAX_MB=0 restore_none "a session larger than the limit" as home3 "${SESSION}" restore
-grep -v ' Bearer the-runner-token$' "${STORE}/log" | grep -qv ' Bearer wrong$' &&
+if grep -vqE ' Bearer (the-runner-token|wrong)$' "${STORE}/log"; then
     fail "agent-session: sent the store something other than the runner's token"
+fi
 kill "${store_pid}" 2> /dev/null || true
 wait "${store_pid}" 2> /dev/null || true
 rc=0; as home1 "${SESSION}" restore extra > /dev/null 2>&1 || rc=$?
