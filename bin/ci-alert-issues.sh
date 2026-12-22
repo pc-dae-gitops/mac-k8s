@@ -14,6 +14,8 @@
 # - checks the Flux Alert sends Kustomizations' "Health check passed" events, which close their issues, and that every
 #   Kustomization that waits gives its health checks at least 2 minutes, so one whose sources are still starting
 #   doesn't raise an error event, see alerts/README.md
+# - checks the alert-issues job's if lets through every Flux event alert_issues.py acts on, and that the script's rule
+#   is still the one the if copies
 # - checks the action keeps the Flux grace period record in the Actions cache, restoring and saving the same path
 # - renders resources/cluster-config.yaml with a8m envsubst, as setup.sh does, and checks it puts the pc-dae-claude-mon
 #   App's IDs, GITHUB_CLAUDE_MON_APP_ID and GITHUB_CLAUDE_MON_APP_INSTALL_ID, in claudeMonAppId and
@@ -21,7 +23,7 @@
 # Needs Python 3, kubectl and yq, installs kubeconform and actionlint with bin/ci-tools.sh and envsubst-a8m with
 # bin/test/install-ci-tools.sh.
 # Usage: bin/ci-alert-issues.sh
-# Version: 1.8
+# Version: 1.9
 
 set -euo pipefail
 
@@ -173,6 +175,26 @@ runs_on="$(yq '.jobs.alert-issues.runs-on' "${ROOT_DIR}/.github/workflows/alert-
 expected="\${{ inputs.runner != '' && inputs.runner || format('{0}{1}-{2}-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}"
 [[ "${runs_on}" == "${expected}" ]] ||
     fail ".github/workflows/alert-issues.yaml runs-on is ${runs_on}, not the runner input or [<RUNNER_PREFIX>-]<owner>-<repository>-runners"
+
+echo "--- Check the alert-issues job only skips the Flux events alert_issues.py ignores"
+# The job's if skips Flux info events alert_issues.py ignores, so they start no runner. It must still let through
+# every event the script acts on: error events, info events whose reason ends Succeeded or Ready or whose message
+# starts "Health check passed", and Grafana's and Alertmanager's payloads, which have no involvedObject
+job_if="$(yq '.jobs.alert-issues.if' "${ROOT_DIR}/.github/workflows/alert-issues.yaml")"
+for condition in "github.event_name == 'repository_dispatch'" \
+    "!github.event.client_payload.involvedObject" \
+    "github.event.client_payload.severity == 'error'" \
+    "endsWith(github.event.client_payload.reason, 'Succeeded')" \
+    "endsWith(github.event.client_payload.reason, 'Ready')" \
+    "startsWith(github.event.client_payload.message, 'Health check passed')"; do
+    [[ "${job_if}" == *"${condition}"* ]] ||
+        fail ".github/workflows/alert-issues.yaml's alert-issues job if doesn't have ${condition}"
+done
+script="${ROOT_DIR}/.github/actions/alert-issues/alert_issues.py"
+if ! grep -qF 'FLUX_RECOVERED = re.compile(r"(Succeeded|Ready)$")' "${script}" ||
+    ! grep -qF 'FLUX_HEALTH_PASSED = re.compile(r"^Health check passed")' "${script}"; then
+    fail "alert_issues.py's Flux recovery rule changed, update the alert-issues job's if to match"
+fi
 
 echo "--- Check cluster-config has the alerts App's IDs"
 # The configuration repositories' grafana app's GitHub contact point needs the pc-dae-claude-mon App's App ID and
