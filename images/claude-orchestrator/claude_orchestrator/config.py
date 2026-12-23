@@ -71,6 +71,10 @@ class Config:
     session_retention_days: int = 30
     github_api: str = "https://api.github.com"
     github_server: str = "https://github.com"
+    # The RUNNER_PREFIX Actions variable value that means this cluster: it acts only on the repositories whose
+    # variable, the repository's, else the organisation's, is this. Unset, "" and local all mean the kind cluster, as
+    # bin/runner-prefix.sh and the workflows' runs-on treat them
+    runner_prefix: str = "local"
 
     def repository(self, repo: str) -> Optional[Repository]:
         for r in self.repositories:
@@ -110,7 +114,17 @@ _KEYS = {
     "sessionRetentionDays": "session_retention_days",
     "githubApi": "github_api",
     "githubServer": "github_server",
+    "runnerPrefix": "runner_prefix",
 }
+
+
+RUNNER_PREFIX = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
+
+
+def runner_prefix(value: Optional[str]) -> str:
+    """A RUNNER_PREFIX value, None when unset, normalised: unset, "" and local all mean the kind cluster, local."""
+    value = (value or "").strip()
+    return value or "local"
 
 
 def parse(data: dict) -> Config:
@@ -143,6 +157,9 @@ def parse(data: dict) -> Config:
     config = Config(repositories=repos, **kwargs)
     if config.trigger_phrase == "":
         raise ValueError("triggerPhrase is empty")
+    config.runner_prefix = runner_prefix(str(config.runner_prefix))
+    if not RUNNER_PREFIX.match(config.runner_prefix):
+        raise ValueError(f"runnerPrefix {config.runner_prefix!r} isn't a runner prefix, e.g. local or aws")
     return config
 
 

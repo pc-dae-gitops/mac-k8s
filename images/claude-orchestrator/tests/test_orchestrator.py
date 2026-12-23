@@ -24,8 +24,22 @@ class Clock:
 def make(fake: FakeGitHub, dry=False, merge=False, **extra):
     config = parse({"repositories": [{"repo": REPO, "namespace": "claude-example-repository", "merge": merge}],
                     "dryRun": dry, **extra})
+    # Neither the repository nor its organisation has RUNNER_PREFIX, unless the test records it: the kind cluster's
+    if (("GET", f"{R}/actions/organization-variables")) not in fake.routes:
+        variables(fake)
     clock = Clock(NOW)
     return Orchestrator(config, lambda repo: fake.client(), State(None), clock), clock
+
+
+def variables(fake: FakeGitHub, repository=None, organisation=None, status=200):
+    """Records the repository's and the organisation's RUNNER_PREFIX, None for unset."""
+    if repository is None:
+        fake.replace("GET", f"{R}/actions/variables/RUNNER_PREFIX", {"message": "Not Found"}, status=404)
+    else:
+        fake.replace("GET", f"{R}/actions/variables/RUNNER_PREFIX", {"name": "RUNNER_PREFIX", "value": repository})
+    org = [] if organisation is None else [{"name": "RUNNER_PREFIX", "value": organisation}]
+    fake.replace("GET", f"{R}/actions/organization-variables",
+                 {"total_count": len(org) + 1, "variables": [{"name": "OTHER", "value": "aws"}] + org}, status=status)
 
 
 def watched(fake: FakeGitHub, comments, runs=(), issues=None, permission="write"):
@@ -441,6 +455,7 @@ def test_state_survives_a_restart(tmp_path):
     approved_pull(fake)
     fake.replace("GET", f"{R}/issues/1/comments", [status(10, 400, "2026-12-22T11:58:00Z")])
     fake.replace("GET", f"{R}/actions/runs/400", run(400, status_="in_progress", conclusion=None))
+    variables(fake)
     config = parse({"repositories": [{"repo": REPO, "namespace": "ns", "merge": True}], "dryRun": False})
     path = str(tmp_path / "state.json")
     Orchestrator(config, lambda r: fake.client(), State(path), Clock(NOW)).poll()
@@ -453,3 +468,154 @@ def test_state_survives_a_restart(tmp_path):
 def test_config_rejects_bad_repositories(bad):
     with pytest.raises(ValueError):
         parse({"repositories": [bad]})
+
+
+# --- where the repository is managed, its RUNNER_PREFIX
+
+
+def unanswered(fake):
+    watched(fake, [status(10, 100, "2026-12-22T09:00:00Z", handled="2026-12-22T09:30:00Z"),
+                   comment(11, "human", "2026-12-22T11:00:00Z", "Please also update the README")],
+            [run(100, created="2026-12-22T09:00:00Z")])
+
+
+@pytest.mark.parametrize("repository, organisation, prefix, acts", [
+    (None, None, "local", True),  # neither set, the kind cluster's
+    ("", None, "local", True),  # empty, the kind cluster's
+    ("local", None, "local", True),
+    (None, "", "local", True),
+    ("aws", None, "local", False),  # the repository's, no organisation's
+    ("aws", None, "aws", True),
+    (None, "aws", "local", False),  # the organisation's
+    (None, "aws", "aws", True),
+    ("local", "aws", "local", True),  # the repository's wins over the organisation's
+    ("local", "aws", "aws", False),
+    (None, None, "aws", False),
+    (None, None, "", True),  # runnerPrefix "" is local too
+])
+def test_acts_only_where_runner_prefix_points(repository, organisation, prefix, acts, caplog):
+    fake = FakeGitHub()
+    unanswered(fake)
+    variables(fake, repository, organisation)
+    o, _ = make(fake, runnerPrefix=prefix)
+    caplog.set_level("INFO")
+    o.poll()
+    assert bool(fake.writes()) == acts
+    if not acts:
+        # Nothing about its issues is even read
+        assert not [r for r in fake.requests if "/issues" in r[1]]
+        assert "managed by the aws cluster's server, not acting" in caplog.text or \
+            "managed by the local cluster's server, not acting" in caplog.text
+
+
+@pytest.mark.parametrize("failure", ["repository", "organisation"])
+def test_an_unreadable_runner_prefix_means_no_action(failure, caplog):
+    fake = FakeGitHub()
+    unanswered(fake)
+    o, _ = make(fake)
+    if failure == "repository":
+        # e.g. the App hasn't been given Variables: read
+        fake.replace("GET", f"{R}/actions/variables/RUNNER_PREFIX",
+                     {"message": "Resource not accessible by integration"}, status=403)
+    else:
+        variables(fake, organisation="local", status=500)
+    o.poll()
+    assert fake.writes() == []
+    assert "couldn't read its RUNNER_PREFIX, not acting" in caplog.text
+
+
+def test_a_switch_between_polls_is_logged_once(caplog):
+    fake = FakeGitHub()
+    watched(fake, [])
+    o, _ = make(fake)
+    caplog.set_level("INFO")
+
+    def moves():
+        return [r.getMessage() for r in caplog.records if "RUNNER_PREFIX is" in r.getMessage()]
+
+    o.poll()
+    o.poll()
+    assert moves() == [f"{REPO}: RUNNER_PREFIX is local, managed by this, the local cluster's server"]
+    variables(fake, organisation="aws")
+    o.poll()
+    o.poll()
+    o.advance_merges()
+    assert moves()[1:] == [f"{REPO}: RUNNER_PREFIX is aws, managed by the aws cluster's server, not acting"]
+    variables(fake, repository="local", organisation="aws")
+    o.poll()
+    o.poll()
+    assert len(moves()) == 3
+
+
+def test_a_switch_before_the_merge_stops_it():
+    fake = FakeGitHub()
+    approved_pull(fake)
+    runs_on(fake, SHA, [run(200, name="CI", event="push", path=".github/workflows/ci.yaml", workflow_id=2)])
+    o, _ = make(fake, merge=True)
+    o.poll()
+    m = o.state.merges[f"{REPO}#5"]
+    assert m["phase"] == "checks" and m["settled"]
+
+    # The checks pass, then, read just before the PUT, RUNNER_PREFIX is aws
+    real = o.manages
+    calls = []
+
+    def switch(gh, repo):
+        calls.append(repo)
+        if len(calls) == 2:
+            variables(fake, organisation="aws")
+        return real(gh, repo)
+
+    o.manages = switch
+    fake.requests.clear()
+    o.advance_merges()
+    assert len(calls) == 2
+    assert fake.writes() == [] and m["phase"] == "merge"
+    # Managed elsewhere, it's left as it is, no merge and no comment
+    o.advance_merges()
+    o.poll()
+    assert fake.writes() == [] and o.state.merges[f"{REPO}#5"] is m and m["phase"] == "merge"
+
+
+def test_a_merge_left_while_managed_elsewhere_starts_again_from_its_approval():
+    fake = FakeGitHub()
+    approved_pull(fake)
+    runs_on(fake, SHA, [])
+    o, _ = make(fake, merge=True)
+    o.poll()
+    old = o.state.merges[f"{REPO}#5"]
+    variables(fake, organisation="aws")
+    o.poll()
+    assert o.state.merges[f"{REPO}#5"] is old
+    # Back again: the other server may have merged it since, the merge is started again from GitHub's approval
+    variables(fake)
+    o.poll()
+    new = o.state.merges[f"{REPO}#5"]
+    assert new is not old and new["phase"] in ("agent", "checks")
+
+
+def test_a_merge_watched_after_merging_is_still_watched_after_a_round_trip():
+    fake = FakeGitHub()
+    approved_pull(fake)
+    runs_on(fake, SHA, [])
+    fake.replace("PUT", f"{R}/pulls/5/merge", {"sha": MERGE_SHA, "merged": True})
+    runs_on(fake, MERGE_SHA, [run(300, status_="in_progress", conclusion=None, name="CD", event="push")])
+    o, _ = make(fake, merge=True)
+    o.poll()
+    m = o.state.merges[f"{REPO}#5"]
+    for _ in range(6):
+        o.advance_merges()
+    assert m["phase"] == "watch"
+    variables(fake, organisation="aws")
+    o.poll()
+    variables(fake)
+    o.poll()
+    assert o.state.merges[f"{REPO}#5"] is m
+
+
+def test_runner_prefix_config():
+    assert parse({"repositories": []}).runner_prefix == "local"
+    assert parse({"repositories": [], "runnerPrefix": ""}).runner_prefix == "local"
+    assert parse({"repositories": [], "runnerPrefix": "aws"}).runner_prefix == "aws"
+    with pytest.raises(ValueError):
+        parse({"repositories": [], "runnerPrefix": "not a prefix"})

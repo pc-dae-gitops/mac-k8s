@@ -7,7 +7,7 @@
 # Docker Hub when it merges.
 image: ""
 imageRepository: paulcarltondae/claude-orchestrator
-imageTag: 0.1.0
+imageTag: 0.2.0
 # Optional pull secret. If empty, global.corp.imagePullSecretName is used when supplied by the parent release.
 imagePullSecretName: ""
 
@@ -42,6 +42,12 @@ networkPolicy:
 config:
   # Logs what it would do, without commenting, rerunning or merging. Run it like this first, and read its log
   dryRun: true
+  # The RUNNER_PREFIX Actions variable value that means this cluster. The server acts only on the repositories whose
+  # RUNNER_PREFIX, the repository's variable, else the organisation's, is this, so a server in each cluster never both
+  # nudge or merge. "" and local both mean the kind cluster, as bin/runner-prefix.sh and the workflows' runs-on treat
+  # them. The EKS cluster's server sets aws. pc-dae-gitops/aws-eks-voters's bin/ci-apps.sh checks this chart declares
+  # it before it deploys a server to the EKS cluster
+  runnerPrefix: local
   agentBot: pc-dae-claude-agent[bot]
   orchestratorBot: pc-dae-claude-orchestrator[bot]
   triggerPhrase: "@claude"
