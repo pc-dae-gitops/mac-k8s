@@ -1,0 +1,27 @@
+# TokenReviews only: the session store checks each runner's projected token, and its audience, with one. The server
+# reads nothing else in the cluster
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Release.Namespace }}-{{ include "claude-orchestrator.name" . }}-token-review
+  labels:
+    {{- include "claude-orchestrator.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Release.Namespace }}-{{ include "claude-orchestrator.name" . }}-token-review
+  labels:
+    {{- include "claude-orchestrator.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ .Release.Namespace }}-{{ include "claude-orchestrator.name" . }}-token-review
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "claude-orchestrator.name" . }}
+    namespace: {{ .Release.Namespace }}

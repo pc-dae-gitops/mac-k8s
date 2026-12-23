@@ -44,6 +44,10 @@ on:
         description: The Claude agent GitHub App's slug, its bot's issues start the agent, its comments don't
         type: string
         default: pc-dae-claude-agent
+      orchestrator-app-slug:
+        description: The orchestration server's GitHub App's slug, issue #118. Its issues and its comments that mention the trigger phrase, its nudges, start the agent, its other comments, notices, don't start a runner. Empty for none
+        type: string
+        default: pc-dae-claude-orchestrator
       cross-repo-targets:
         description: owner/repo repositories the agent can raise issues on
         type: string
@@ -66,7 +70,7 @@ on:
         type: boolean
         default: false
       merge-on-approval:
-        description: Merge the agent's pull requests once a human with write access approves them
+        description: Merge the agent's pull requests once a human with write access approves them. false once the orchestration server merges them for the repository, see the README's orchestration server switch-over, so the two never both merge
         type: boolean
         default: true
       merge-wait-minutes:
@@ -121,7 +125,9 @@ jobs:
   # membership is private. On the Claude runner, like the other jobs: it only asks the API, it checks nothing out. The
   # agents' App's comments don't start the agent, except reports, which start with a <!-- claude-agent-report marker:
   # another repository's agent reporting the outcome of an issue raised from this one, see report-origin, or the merge
-  # job reporting failed runs on the agent's pull request, see wait-pr-checks
+  # job reporting failed runs on the agent's pull request, see wait-pr-checks. The orchestration server's App's issues,
+  # and its comments that mention the trigger phrase, its nudges, start the agent too, issue #118. Its other comments,
+  # notices, never mention it, so they don't start a runner
   authorise:
     if: >-
       (
@@ -134,12 +140,16 @@ jobs:
           (github.event.action == 'opened' &&
             (inputs.auto-respond ||
               github.event.sender.login == format('{0}[bot]', inputs.app-slug) ||
+              (inputs.orchestrator-app-slug != '' && github.event.sender.login == format('{0}[bot]', inputs.orchestrator-app-slug)) ||
               contains(format('{0} {1}', github.event.issue.title, github.event.issue.body), inputs.trigger-phrase))) ||
           (github.event.action == 'labeled' && github.event.label.name == inputs.label-trigger)
         )
       ) || (
         (github.event_name == 'issue_comment' || github.event_name == 'pull_request_review_comment') &&
         github.event.comment.user.login != format('{0}[bot]', inputs.app-slug) &&
+        (inputs.orchestrator-app-slug == '' ||
+          github.event.comment.user.login != format('{0}[bot]', inputs.orchestrator-app-slug) ||
+          contains(github.event.comment.body, inputs.trigger-phrase)) &&
         (
           contains(github.event.comment.body, inputs.trigger-phrase) ||
           (github.event_name == 'issue_comment' && contains(github.event.issue.labels.*.name, inputs.label-trigger)) ||
@@ -166,6 +176,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ACTOR: ${{ github.triggering_actor }}
           AGENT_BOT: ${{ format('{0}[bot]', inputs.app-slug) }}
+          ORCHESTRATOR_BOT: ${{ inputs.orchestrator-app-slug != '' && format('{0}[bot]', inputs.orchestrator-app-slug) || '' }}
+          TRIGGER: ${{ inputs.trigger-phrase }}
           EVENT: ${{ github.event_name }}
           ACTION: ${{ github.event.action }}
           REVIEW_BODY: ${{ github.event.review.body }}
@@ -182,6 +194,15 @@ jobs:
             else
               allowed=false
             fi
+          elif [[ -n "${ORCHESTRATOR_BOT:-}" && "${ACTOR}" == "${ORCHESTRATOR_BOT}" ]]; then
+            # The orchestration server's issues, and its nudges, comments that mention the trigger phrase, not its
+            # notices, nor its label on the issues it raises, the issue being opened started the agent
+            if [[ "${EVENT}" == "issues" && "${ACTION}" == "opened" ]] ||
+               [[ "${EVENT}" == "issue_comment" && -n "${TRIGGER:-}" && "${COMMENT_BODY}" == *"${TRIGGER}"* ]]; then
+              allowed=true
+            else
+              allowed=false
+            fi
           elif permission="$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${ACTOR}/permission" --jq .permission)"; then
             case "${permission}" in
               admin|maintain|write) allowed=true ;;
@@ -191,7 +212,7 @@ jobs:
             echo "::warning::Could not get ${ACTOR}'s permission on ${GITHUB_REPOSITORY}"
             allowed=false
           fi
-          echo "${ACTOR}: ${permission:-agent bot}, allowed: ${allowed}"
+          echo "${ACTOR}: ${permission:-an agent bot}, allowed: ${allowed}"
           echo "allowed=${allowed}" >> "${GITHUB_OUTPUT}"
 
   agent:
@@ -224,6 +245,7 @@ jobs:
           max-turns: ${{ inputs.max-turns }}
           extra-allowed-tools: ${{ inputs.extra-allowed-tools }}
           resume-sessions: ${{ inputs.resume-sessions }}
+          orchestrator-app-slug: ${{ inputs.orchestrator-app-slug }}
 
   # Not Claude, merges the agent's pull request once a human with write access approves it and every workflow run on the
   # approved commit has passed, see wait-pr-checks, the ruleset's required approval and checks still apply. Then watches

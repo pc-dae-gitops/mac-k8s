@@ -37,6 +37,7 @@ jobs:
       commit_status: ${{ steps.changes.outputs.commit_status }}
       helm_release_wait: ${{ steps.changes.outputs.helm_release_wait }}
       core_charts: ${{ steps.changes.outputs.core_charts }}
+      claude_orchestrator: ${{ steps.changes.outputs.claude_orchestrator }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -168,6 +169,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: bin/ci-core-charts.sh
+
+  # The Claude agent's orchestration server and session store, its image and chart, see bin/ci-claude-orchestrator.sh
+  claude-orchestrator:
+    needs: changes
+    if: needs.changes.outputs.claude_orchestrator == 'true'
+    runs-on: ${{ format('{0}pc-dae-gitops-mac-k8s-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '') }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: bin/ci-claude-orchestrator.sh "${BASE}" "${GITHUB_SHA}"
 
   # The Terraform modules tofu-controller applies, e.g. the EKS target cluster's, see bin/ci-terraform.sh
   terraform:

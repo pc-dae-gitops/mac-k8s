@@ -5,8 +5,9 @@
 # - push (to main): the release, <version>, which is also tagged latest.
 # - Otherwise, a pull request: a pre-release, <version>-<branch>-<yymmdd-hhmmss>, the time in UTC, with the branch made
 #   Docker tag safe, characters other than A-Za-z0-9._- become -, and cut to 60 characters. Not tagged latest.
+# VERSION_FILE tags another image the same way, e.g. images/claude-orchestrator/VERSION.
 # Usage: bin/ci-arc-runner-tag.sh <event> <branch>
-# Version: 1.0
+# Version: 1.1
 
 set -euo pipefail
 
@@ -18,9 +19,10 @@ ROOT_DIR="${ROOT_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." &>/dev/null
 # A Docker tag: up to 128 characters, starting with a letter, digit or _
 TAG_REGEX='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'
 
-version="$(tr -d '[:space:]' < "${ROOT_DIR}/images/arc-runner/VERSION")"
+VERSION_FILE="${VERSION_FILE:-images/arc-runner/VERSION}"
+version="$(tr -d '[:space:]' < "${ROOT_DIR}/${VERSION_FILE}")"
 if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    echo "images/arc-runner/VERSION isn't a version, x.y.z: ${version}" >&2
+    echo "${VERSION_FILE} isn't a version, x.y.z: ${version}" >&2
     exit 1
 fi
 

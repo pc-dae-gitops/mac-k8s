@@ -4,3 +4,5 @@ local-cluster/core/charts/**/Chart.lock
 .tmp
 .codegraph
 __pycache__/
+.pytest_cache/
+.venv/

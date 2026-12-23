@@ -287,6 +287,7 @@ what a change touches and CI runs the checks for it:
 | `terraform`, `local-cluster/targets/eks/infra`, `resources/eks-config.yaml` | `bin/ci-terraform.sh`: `tofu fmt -check`, `tofu init -backend=false` and `tofu validate` on each module, and checks the Claude agent's role in `terraform/aws/eks/claude-agent.tf` only describes, lists and gets, denies the Terraform state and secret values, and has EKS's view policy, and that `terraform/aws/eks/main.tf` installs the `snapshot-controller` add-on, not `before_compute`, with the EBS CSI driver |
 | `.github/actions/alert-issues`, `.github/workflows/alert-issues.yaml`, `alerts` | `bin/ci-alert-issues.sh`: tests `alert_issues.py` against a stub GitHub API and on Grafana's rendered payloads in its `testdata`, `kubeconform` on the Flux `Provider` and `Alert` and a check that its address comes from `cluster-config`, and `actionlint` on the configuration repositories' alerts workflow |
 | `local-cluster/bases/flux/alerts.yaml`, `local-cluster/templates/namespace`, `local-cluster/resourcesets/apps.yaml`, `bin/secrets.sh`, `bin/lib.sh`, `bin/test/eso-template` | `bin/ci-commit-status.sh`: builds Flux's `github` commit status Providers and their ExternalSecrets, the apps ResourceSet with `flux-operator build rset`, `kubeconform` on them, checks each Provider's secret comes from an ExternalSecret of its own, and renders its template, as External Secrets Operator does, with only the token, and with the commit status App, checking it gives the token or the App with the Provider's repository's owner, never both, see Flux commit statuses |
+| `images/claude-orchestrator`, `local-cluster/apps/claude-orchestrator`, `.github/actions/claude-agent/agent-session` | `bin/ci-claude-orchestrator.sh`: the orchestration server's pytest tests, `hadolint`, `helm lint`, `helm template` and `kubeconform` on its chart, checks the `config.json` the chart renders loads, its NetworkPolicy, image and RBAC, runs the agent's `agent-session` against its session store, and `bin/ci-arc-runner-version.sh` checks `images/claude-orchestrator/VERSION` is the chart's `imageTag` and raised when the image changes |
 | `bin/ci-*.sh`, `ci.yaml` | all of the above, `shellcheck`, `bin/ci-changes-test.sh` and `bin/ci-arc-runner-version-test.sh` |
 
 ### CD
@@ -310,6 +311,11 @@ scale set, which has `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN` and the BuildKit si
 `pc-dae-gitops-mac-k8s-runners`. A kind cluster with the `mirror` extra can use `paulcarltondae/arc-runner:<version>`
 rather than `localhost:5001/arc-runner:<version>`, it pulls it through its Docker Hub cache, with no `make kind-push`.
 
+CD builds the Claude orchestration server's image, `images/claude-orchestrator`, the same way, as
+`docker.io/paulcarltondae/claude-orchestrator`, when it or `cd.yaml` changes. Its version is
+`images/claude-orchestrator/VERSION`, which must match its chart's `imageTag`, see
+[Claude orchestration server](#claude-orchestration-server).
+
 ## Claude agent
 
 A repository's Claude agent answers its issues and makes the changes they ask for, with pull requests that a human
@@ -324,6 +330,7 @@ runner in the cluster, so it can diagnose the cluster's problems.
 | `local-cluster/apps/arc-runners` | The `claude-<owner>-<repository>` runner scale sets, with `clusterReader`, `runner.envFromSecrets` and `runner.serviceAccountName: claude-runner-sa` |
 | `images/arc-runner` | The runner image, with kubectl, flux, helm, gh, openssl, mcp-grafana and the docker CLI and buildx, and JDK 21, Maven, Go, Node.js and a C compiler to build and test changes. and `sudo`, which works only on the Claude runners, so the agent installs other tools it needs |
 | `bin/claude-agent-github.sh` | Adds the GitHub App's secrets, the default branch ruleset and the pull request restrictions to the repositories |
+| `images/claude-orchestrator`, `local-cluster/apps/claude-orchestrator` | The orchestration server, see [Claude orchestration server](#claude-orchestration-server): nudges the agent about comments it hasn't answered and runs that ended early, can merge approved pull requests instead of the `merge` job, and is the agent's session store |
 
 How it works:
 
@@ -421,6 +428,21 @@ How it works:
   run. For a permanent fix it raises an issue on the configuration repository, `CLAUDE_AGENT_CONFIG_REPO`, the
   cluster-config's `GitHubOrg`/`GitHubRepo`, e.g. `pc-dae-gitops/aws-eks-voters`. That repository's agent opens the pull
   request, and once it is merged, Flux deploys it, so the agents can test changes by deploying them.
+
+### Claude orchestration server
+
+The orchestration server, `images/claude-orchestrator`, issue #118, runs in the kind cluster with its own GitHub App,
+`pc-dae-claude-orchestrator`. It polls the repositories' open issues labelled `claude` and the agent's pull requests:
+
+- When a human's comment has had no answer for 15 minutes and no agent run is queued for it, it posts a nudge, a
+  comment that mentions `@claude`.
+- When an agent run ended before it finished, it reruns it, then nudges.
+- For the repositories it is told to merge for, it does what the `merge` job does, without holding a runner.
+
+It is also the agent's session store, see `agent-session`. Its other comments, notices, never mention `@claude`.
+`authorise` only lets the orchestrator App's comments that mention it, and its issues, start the agent, see
+`orchestrator-app-slug` in `claude-agent.yaml`. Its README has the API, the App's permissions, how to deploy it, and
+how to switch a repository's merges from the `merge` job to the server with `merge-on-approval: false`, and back.
 
 ### Claude reviewer
 

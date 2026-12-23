@@ -1,0 +1,72 @@
+# The Claude agent's orchestration server and session store, issue #118, see images/claude-orchestrator/README.md.
+
+# The image. If set it is used as is, e.g. a kind-local localhost:5001/claude-orchestrator:0.1.0. Otherwise it is
+# <registry>/<imageRepository>:<imageTag>, where <registry> is global.corp.registry (CORP_REGISTRY), else
+# global.corp.mirrorRegistry (CORP_MIRROR), else none, i.e. Docker Hub. Keep the tag in step with
+# images/claude-orchestrator/VERSION, bin/ci-claude-orchestrator.sh checks it. The CD workflow pushes each version to
+# Docker Hub when it merges.
+image: ""
+imageRepository: paulcarltondae/claude-orchestrator
+imageTag: 0.1.0
+# Optional pull secret. If empty, global.corp.imagePullSecretName is used when supplied by the parent release.
+imagePullSecretName: ""
+
+# The orchestrator GitHub App's ID and private key, in the github_app_id and github_app_private_key keys. The apps
+# ResourceSet creates it from Vault, apps/<app>/claude-orchestrator-github-app, which deploy-apps.sh writes from
+# GITHUB_CLAUDE_ORCHESTRATOR_APP_ID and GITHUB_CLAUDE_ORCHESTRATOR_APP_PRIVATE_KEY. Without it only the session store
+# runs. No installation IDs, the server looks each repository's up
+githubAppSecret: claude-orchestrator-github-app
+
+# The volume for the sessions and the merges in progress
+storageClass: ""
+storageSize: 2Gi
+
+resources:
+  requests:
+    cpu: 10m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+
+# Extra environment, e.g. HTTPS_PROXY and NO_PROXY behind a corporate proxy, or LOG_LEVEL: DEBUG
+extraEnv: []
+
+service:
+  port: 8080
+
+# Only the repositories' Claude agent runner namespaces can reach the session store
+networkPolicy:
+  enabled: true
+
+# The server's configuration, see images/claude-orchestrator/claude_orchestrator/config.py
+config:
+  # Logs what it would do, without commenting, rerunning or merging. Run it like this first, and read its log
+  dryRun: true
+  agentBot: pc-dae-claude-agent[bot]
+  orchestratorBot: pc-dae-claude-orchestrator[bot]
+  triggerPhrase: "@claude"
+  label: claude
+  branchPrefix: claude/
+  # The repositories' workflow that calls claude-agent.yaml
+  agentWorkflow: claude.yaml
+  pollSeconds: 300
+  mergePollSeconds: 60
+  nudgeAfterMinutes: 15
+  lookbackHours: 72
+  maxReruns: 2
+  mergeWaitMinutes: 60
+  mergeWatchMinutes: 60
+  sessionAudience: claude-session-store
+  # The arc-runners chart's agent-session sends sessions of up to 50MB uncompressed, CLAUDE_AGENT_SESSION_MAX_MB
+  maxSessionMB: 64
+  sessionRetentionDays: 30
+  # The repositories it watches, each with its Claude agent runner scale set's namespace, whose claude-runner-sa may
+  # use its sessions. merge: true only once the repository's claude.yaml passes merge-on-approval: false, so the merge
+  # job and the server never both merge, see the README's switch-over. For example:
+  #   - repo: pc-dae-gitops/mac-k8s
+  #     namespace: claude-pc-dae-gitops-mac-k8s
+  #     merge: false
+  repositories: []
+
+# Values automatically supplied by the shared GitRepository HelmRelease path.
+global: {}

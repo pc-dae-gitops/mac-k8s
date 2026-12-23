@@ -58,6 +58,13 @@ inputs:
       session store, on runner scale sets whose sessionStore is enabled, never in GitHub
     required: false
     default: "false"
+  orchestrator-app-slug:
+    description: >-
+      The orchestration server's GitHub App's slug, issue #118. Its comments that mention the trigger phrase, nudges
+      about comments the agent hasn't answered, runs that ended early, failed runs on an approved pull request and
+      reports of merges, and the issues it raises, start the agent, see authorise in claude-agent.yaml. Empty for none
+    required: false
+    default: ""
 
 outputs:
   conclusion:
@@ -312,6 +319,7 @@ runs:
         REVIEW_BODY: ${{ github.event.review.body }}
         SESSION_ID: ${{ steps.session.outputs.session-id }}
         SESSION_FROM: ${{ steps.session.outputs.from }}
+        ORCHESTRATOR_BOT: ${{ inputs.orchestrator-app-slug != '' && format('{0}[bot]', inputs.orchestrator-app-slug) || '' }}
       run: |
         # A new issue that doesn't mention the trigger phrase or have the label, the action's tag mode handles the rest,
         # comments, reviews, labels and assignments, and starts with a tracking comment. An issue the agent's own App
@@ -319,10 +327,15 @@ runs:
         # App's labeled event, so the action's label trigger never runs for it. An issue another agent raised is
         # implemented without asking first, unless the right solution is clearly ambiguous, issue #83
         prompt=""
+        # The orchestration server's issues, e.g. for runs that failed after a merge, are agents' issues too
+        agent_sender=false
+        if [[ "${SENDER}" == "${AGENT_BOT}" || ( -n "${ORCHESTRATOR_BOT}" && "${SENDER}" == "${ORCHESTRATOR_BOT}" ) ]]; then
+          agent_sender=true
+        fi
         if [[ "${GITHUB_EVENT_NAME}" == "issues" && "$(jq -r .action "${GITHUB_EVENT_PATH}")" == "opened" &&
-              ( "${AUTO_RESPOND}" == "true" || "${SENDER}" == "${AGENT_BOT}" ) &&
+              ( "${AUTO_RESPOND}" == "true" || "${agent_sender}" == "true" ) &&
               "${ISSUE_TITLE}${ISSUE_BODY}" != *"${TRIGGER}"* &&
-              ( ",${ISSUE_LABELS}," != *",${LABEL},"* || "${SENDER}" == "${AGENT_BOT}" ) ]]; then
+              ( ",${ISSUE_LABELS}," != *",${LABEL},"* || "${agent_sender}" == "true" ) ]]; then
           prompt="A new issue, #${ISSUE_NUMBER}, has been opened in ${GITHUB_REPOSITORY}. Read it, and its comments, with
         gh issue view ${ISSUE_NUMBER} --comments. Follow the policy in your user instructions.
         If it is a question, or needs no change, answer it with gh issue comment ${ISSUE_NUMBER}.
@@ -330,15 +343,25 @@ runs:
         push it, open a pull request with gh pr create that says Closes #${ISSUE_NUMBER}, then comment on the issue with its link.
         If it needs a change to another repository, raise an issue there with raise-issue and comment with its link.
         If it is unclear, comment with the questions you need answered, a human replies mentioning ${TRIGGER}."
-          if [[ "${SENDER}" == "${AGENT_BOT}" ]]; then
+          if [[ "${agent_sender}" == "true" ]]; then
             prompt="${prompt}
-        This issue was raised by an agent, another repository's, this repository's or the merge job, so it is a request to act:
+        This issue was raised by an agent, another repository's, this repository's, the merge job or the orchestration server, so it is a request to act:
         make the change and open the pull request without asking first, unless the right solution is clearly ambiguous, e.g.
         it could be met in ways with different consequences that a human must choose between, then comment with the specific
         question and the option you recommend. If it names the issue it was raised from, a claude-origin marker, report the
         outcome there with report-origin ${ISSUE_NUMBER} <body file>: the pull request's link and that a human must review and
         approve it, your questions, or the steps and commands a human must take, copied in full, or why it can't be done."
           fi
+        elif [[ "${GITHUB_EVENT_NAME}" == "issue_comment" && -n "${ORCHESTRATOR_BOT}" && "${SENDER}" == "${ORCHESTRATOR_BOT}" ]]; then
+          # A nudge from the orchestration server, issue #118. authorise only lets its comments through when they mention
+          # the trigger phrase, its other notices don't
+          prompt="The orchestration server, which watches for what the agent hasn't done, has posted a comment on #${ISSUE_NUMBER} in ${GITHUB_REPOSITORY}:
+        a human's comment with no reply, a run of yours that ended before it finished, failed workflow runs on your approved pull
+        request, or a report that a pull request closing an issue raised from this one has merged. Read it, and the conversation,
+        with gh issue view ${ISSUE_NUMBER} --comments, or gh pr view ${ISSUE_NUMBER} --comments and pr-review-comments ${ISSUE_NUMBER}
+        for a pull request. Follow the policy in your user instructions. Answer the comments from humans since your last reply,
+        carry on with what an earlier run didn't finish, fix the cause of failed runs on the pull request's branch, or carry on
+        with the work that waited on a merge, and say what you did in a comment, or a pull request if it needs a change."
         elif [[ "${GITHUB_EVENT_NAME}" == "issue_comment" && "${SENDER}" == "${AGENT_BOT}" &&
                 "${COMMENT_BODY}" == "<!-- claude-agent-report"* ]]; then
           # A report posted by the agents' App, on an issue another agent's issue was raised from, see report-origin,
@@ -443,7 +466,8 @@ runs:
         bot_name: ${{ steps.bot.outputs.login }}
         bot_id: ${{ steps.bot.outputs.id }}
         # Issues raised by the agents of the other repositories, the reusable workflow ignores the agent's own comments
-        allowed_bots: ${{ steps.bot.outputs.login }}
+        # The orchestration server's App too, its nudges start the agent, authorise checks them
+        allowed_bots: ${{ inputs.orchestrator-app-slug != '' && format('{0},{1}[bot]', steps.bot.outputs.login, inputs.orchestrator-app-slug) || steps.bot.outputs.login }}
         prompt: ${{ steps.args.outputs.prompt }}
         claude_args: ${{ steps.args.outputs.claude-args }}
         settings: ${{ steps.args.outputs.settings }}

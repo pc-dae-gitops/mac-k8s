@@ -704,7 +704,7 @@ if command -v yq > /dev/null; then
         env -i PATH="${PATH}" HOME="${work}" GITHUB_EVENT_NAME=issues GITHUB_EVENT_PATH="${work}/${1}.json" \
             GITHUB_OUTPUT="${work}/args.out" GITHUB_REPOSITORY=example/repository AUTO_RESPOND="${5}" \
             TRIGGER=@claude LABEL=claude BRANCH_PREFIX=claude/ MAX_TURNS=10 ISSUE_NUMBER=7 ISSUE_TITLE="Alert" \
-            ISSUE_BODY="${4}" ISSUE_LABELS="${3}" SENDER="${2}" AGENT_BOT="agent[bot]" \
+            ISSUE_BODY="${4}" ISSUE_LABELS="${3}" SENDER="${2}" AGENT_BOT="agent[bot]" ORCHESTRATOR_BOT="orch[bot]" \
             bash "${work}/args.sh" > /dev/null || return 1
         sed -n '/^prompt<<CLAUDE_AGENT_EOF$/,/^CLAUDE_AGENT_EOF$/p' "${work}/args.out" | sed '1d;$d'
     }
@@ -726,7 +726,12 @@ opened|someone|claude|A request|true|none
 opened|someone||A request|true|prompt
 opened|someone||A request|false|none
 labeled|agent[bot]|claude|An alert is firing|false|none
+opened|orch[bot]||CD failed after merging #5|false|prompt
+opened|orch[bot]|claude|CD failed after merging #5|false|prompt
+labeled|orch[bot]|claude|CD failed after merging #5|false|none
 CASES
+    [[ "$(prompt_for opened 'orch[bot]' claude 'CD failed after merging #5' false)" == *"without asking first"* ]] ||
+        fail "action.yml: the orchestration server's issue isn't to be implemented without asking"
     [[ "$(prompt_for opened 'agent[bot]' claude 'Raised by the agent' false)" == *"without asking first"*"report-origin 7"* ]] ||
         fail "action.yml: an agent's issue isn't to be implemented without asking, and reported with report-origin"
     [[ "$(prompt_for opened someone '' 'A request' true)" == *"without asking first"* ]] &&
@@ -738,7 +743,7 @@ CASES
             GITHUB_OUTPUT="${work}/args.out" GITHUB_REPOSITORY=example/repository AUTO_RESPOND=false \
             TRIGGER=@claude LABEL=claude BRANCH_PREFIX=claude/ MAX_TURNS=10 ISSUE_NUMBER=7 ISSUE_TITLE="Alert" \
             ISSUE_LABELS="${2}" COMMENT_BODY="${3}" SENDER="${1}" AGENT_BOT="agent[bot]" ISSUE_IS_PR=false \
-            bash "${work}/args.sh" > /dev/null || return 1
+            ORCHESTRATOR_BOT="${ORCH-orch[bot]}" bash "${work}/args.sh" > /dev/null || return 1
         sed -n '/^prompt<<CLAUDE_AGENT_EOF$/,/^CLAUDE_AGENT_EOF$/p' "${work}/args.out" | sed '1d;$d'
     }
     report=$'<!-- claude-agent-report: other/repository#3 -->\nMerged'
@@ -750,6 +755,17 @@ CASES
         fail "action.yml: a report prompt for a human's comment with the marker"
     [[ "$(comment_prompt 'agent[bot]' claude "Quoting <!-- claude-agent-report: x/y#1 -->")" == "A report has been posted"* ]] &&
         fail "action.yml: a report prompt for an agent's comment that doesn't start with the marker"
+    # The orchestration server's nudges, issue #118
+    nudge=$'<!-- claude-orchestrator: nudge comment-1 -->\n@claude, this comment has had no reply'
+    [[ "$(comment_prompt 'orch[bot]' '' "${nudge}")" == "The orchestration server, which watches"* ]] ||
+        fail "action.yml: no orchestrator prompt for its nudge"
+    [[ "$(comment_prompt human claude "${nudge}")" == "The orchestration server"* ]] &&
+        fail "action.yml: an orchestrator prompt for a human's comment"
+    [[ "$(ORCH='' comment_prompt 'orch[bot]' claude "${nudge}")" == "The orchestration server"* ]] &&
+        fail "action.yml: an orchestrator prompt without an orchestrator App"
+    # shellcheck disable=SC2016 # the literal expression in action.yml
+    grep -qF "format('{0},{1}[bot]', steps.bot.outputs.login, inputs.orchestrator-app-slug)" "${AGENT}/action.yml" ||
+        fail "action.yml: claude-code-action's allowed_bots doesn't include the orchestrator's App"
 fi
 
 echo "--- claude-agent.yaml: authorise"
@@ -764,7 +780,8 @@ if command -v yq > /dev/null; then
         jq -n --arg p "${permission}" '{permission: $p}' > "${STUB}/api"
         : > "${work}/authorise.out"
         env -i PATH="${PATH}" STUB="${STUB}" GH_TOKEN=t GITHUB_REPOSITORY=example/repository \
-            GITHUB_OUTPUT="${work}/authorise.out" ACTOR="${actor}" AGENT_BOT='agent[bot]' EVENT="${event}" \
+            GITHUB_OUTPUT="${work}/authorise.out" ACTOR="${actor}" AGENT_BOT='agent[bot]' ORCHESTRATOR_BOT='orch[bot]' \
+            TRIGGER=@claude EVENT="${event}" \
             ACTION="${action}" REVIEW_BODY="" COMMENT_BODY="${body//\\n/$'\n'}" bash "${work}/authorise.sh" > /dev/null 2>&1 ||
             { fail "authorise: failed for ${actor} ${event}"; continue; }
         got="$(sed -n 's/^allowed=//p' "${work}/authorise.out")"
@@ -777,7 +794,24 @@ agent[bot]|issues|opened||Raised by the agent|true
 agent[bot]|issues|labeled||Raised by the agent|false
 human|issue_comment|created|write|@claude fix it|true
 human|issue_comment|created|read|<!-- claude-agent-report: x/y#1 -->|false
+orch[bot]|issue_comment|created||<!-- claude-orchestrator: nudge comment-1 -->\n@claude, this comment has had no reply|true
+orch[bot]|issue_comment|created||<!-- claude-orchestrator: notice -->\nThe Claude agent has a run queued|false
+orch[bot]|issue_comment|created||<!-- claude-orchestrator: merge -->\nMerged after @human's approval|false
+orch[bot]|issue_comment|created||<!-- claude-agent-report: x/y#1 -->\nMerged|false
+orch[bot]|issues|opened||CD failed after merging #5|true
+orch[bot]|issues|labeled||CD failed after merging #5|false
 CASES
+    # The orchestration server's notices don't even start a runner: authorise's if only lets its comments through when
+    # they mention the trigger phrase, issue #118
+    authorise_if="$(yq '.jobs.authorise.if' "${WORKFLOW}")"
+    grep -qF "github.event.comment.user.login != format('{0}[bot]', inputs.orchestrator-app-slug) ||
+          contains(github.event.comment.body, inputs.trigger-phrase))" <<< "${authorise_if}" ||
+        fail "claude-agent.yaml: authorise's if lets the orchestration server's notices start a runner"
+    grep -qF "github.event.sender.login == format('{0}[bot]', inputs.orchestrator-app-slug)" <<< "${authorise_if}" ||
+        fail "claude-agent.yaml: authorise's if doesn't let the orchestration server's issues through"
+    # shellcheck disable=SC2016 # the literal expression in claude-agent.yaml
+    grep -qF 'orchestrator-app-slug: ${{ inputs.orchestrator-app-slug }}' "${WORKFLOW}" ||
+        fail "claude-agent.yaml: doesn't pass orchestrator-app-slug to the action"
     grep -qF "startsWith(github.event.comment.body, '<!-- claude-agent-report')" <<< "$(yq '.jobs.authorise.if' "${WORKFLOW}")" ||
         fail "claude-agent.yaml: authorise's if doesn't let the agents' reports through, only when they start with the marker"
     # shellcheck disable=SC2016 # the literal command in the workflow

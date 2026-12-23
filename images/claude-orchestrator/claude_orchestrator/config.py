@@ -1,0 +1,151 @@
+"""The server's configuration, a JSON file the chart renders from its values, see the chart's values.yaml."""
+
+import json
+import re
+from dataclasses import dataclass
+from typing import List, Optional
+
+REPO_PART = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
+NAMESPACE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
+
+
+def valid_repo_part(part: str) -> bool:
+    """An owner or repository name, as GitHub allows them, never . or .., so it is safe as a path part."""
+    return bool(REPO_PART.match(part)) and part not in (".", "..")
+
+
+@dataclass
+class Repository:
+    """A repository the server watches, and the runner namespace whose agent works on it."""
+
+    repo: str
+    namespace: str
+    service_account: str = "claude-runner-sa"
+    # Nudge the agent about unanswered comments and failed runs
+    watch: bool = True
+    # Merge the agent's approved pull requests, only once the repository's claude.yaml passes merge-on-approval: false
+    merge: bool = False
+
+    @property
+    def owner(self) -> str:
+        return self.repo.split("/", 1)[0]
+
+    @property
+    def name(self) -> str:
+        return self.repo.split("/", 1)[1]
+
+
+@dataclass
+class Config:
+    repositories: List[Repository]
+    agent_bot: str = "pc-dae-claude-agent[bot]"
+    orchestrator_bot: str = "pc-dae-claude-orchestrator[bot]"
+    trigger_phrase: str = "@claude"
+    label: str = "claude"
+    branch_prefix: str = "claude/"
+    # The repositories' workflow that calls claude-agent.yaml
+    agent_workflow: str = "claude.yaml"
+    poll_seconds: int = 300
+    merge_poll_seconds: int = 60
+    # Log what it would do, without commenting, rerunning or merging
+    dry_run: bool = True
+    # How long a human's comment can go unanswered, with no agent run for it, before the agent is nudged
+    nudge_after_minutes: int = 15
+    # Comments older than this are left alone, so a first poll doesn't nudge about old conversations
+    lookback_hours: int = 72
+    max_reruns: int = 2
+    merge_wait_minutes: int = 60
+    merge_watch_minutes: int = 60
+    settle_polls: int = 4
+    transient_pattern: str = (
+        r"runner has received a shutdown signal|lost communication with the server|runner .*(lost|went offline)|"
+        r"the operation was canceled|connection reset by peer|connection timed out|i/o timeout|"
+        r"tls handshake timeout|temporary failure in name resolution|could not resolve host|no such host|"
+        r"econnreset|etimedout|eai_again|socket hang up|502 bad gateway|503 service unavailable|"
+        r"504 gateway time-?out|toomanyrequests|too many requests|rate limit exceeded|net/http: request canceled"
+    )
+    data_dir: str = "/data"
+    listen_port: int = 8080
+    session_audience: str = "claude-session-store"
+    max_session_mb: int = 64
+    session_retention_days: int = 30
+    github_api: str = "https://api.github.com"
+    github_server: str = "https://github.com"
+
+    def repository(self, repo: str) -> Optional[Repository]:
+        for r in self.repositories:
+            if r.repo.lower() == repo.lower():
+                return r
+        return None
+
+    def repository_for(self, namespace: str, service_account: str) -> Optional[Repository]:
+        """The repository a runner's namespace and ServiceAccount serve, from configuration, not the name."""
+        for r in self.repositories:
+            if r.namespace == namespace and r.service_account == service_account:
+                return r
+        return None
+
+
+_KEYS = {
+    "agentBot": "agent_bot",
+    "orchestratorBot": "orchestrator_bot",
+    "triggerPhrase": "trigger_phrase",
+    "label": "label",
+    "branchPrefix": "branch_prefix",
+    "agentWorkflow": "agent_workflow",
+    "pollSeconds": "poll_seconds",
+    "mergePollSeconds": "merge_poll_seconds",
+    "dryRun": "dry_run",
+    "nudgeAfterMinutes": "nudge_after_minutes",
+    "lookbackHours": "lookback_hours",
+    "maxReruns": "max_reruns",
+    "mergeWaitMinutes": "merge_wait_minutes",
+    "mergeWatchMinutes": "merge_watch_minutes",
+    "settlePolls": "settle_polls",
+    "transientPattern": "transient_pattern",
+    "dataDir": "data_dir",
+    "listenPort": "listen_port",
+    "sessionAudience": "session_audience",
+    "maxSessionMB": "max_session_mb",
+    "sessionRetentionDays": "session_retention_days",
+    "githubApi": "github_api",
+    "githubServer": "github_server",
+}
+
+
+def parse(data: dict) -> Config:
+    repos = []
+    seen = set()
+    for item in data.get("repositories") or []:
+        repo = item.get("repo", "")
+        parts = repo.split("/")
+        if len(parts) != 2 or not all(valid_repo_part(p) for p in parts):
+            raise ValueError(f"repository {repo!r} isn't owner/name")
+        namespace = item.get("namespace", "")
+        if not NAMESPACE.match(namespace):
+            raise ValueError(f"repository {repo}'s namespace {namespace!r} isn't a namespace name")
+        if repo.lower() in seen:
+            raise ValueError(f"repository {repo} is listed twice")
+        seen.add(repo.lower())
+        repos.append(
+            Repository(
+                repo=repo,
+                namespace=namespace,
+                service_account=item.get("serviceAccount", "claude-runner-sa"),
+                watch=bool(item.get("watch", True)),
+                merge=bool(item.get("merge", False)),
+            )
+        )
+    kwargs = {}
+    for key, attr in _KEYS.items():
+        if key in data and data[key] is not None:
+            kwargs[attr] = data[key]
+    config = Config(repositories=repos, **kwargs)
+    if config.trigger_phrase == "":
+        raise ValueError("triggerPhrase is empty")
+    return config
+
+
+def load(path: str) -> Config:
+    with open(path, encoding="utf-8") as f:
+        return parse(json.load(f))

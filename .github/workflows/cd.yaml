@@ -1,5 +1,7 @@
 # CD: builds the arc-runner image, images/arc-runner, for amd64 and arm64, and pushes it to Docker Hub,
-# docker.io/paulcarltondae/arc-runner, when images/arc-runner or this workflow changes.
+# docker.io/paulcarltondae/arc-runner, when images/arc-runner or this workflow changes. Builds the Claude agent's
+# orchestration server, images/claude-orchestrator, the same way, as docker.io/paulcarltondae/claude-orchestrator, its
+# version images/claude-orchestrator/VERSION, which CI checks with bin/ci-claude-orchestrator.sh.
 # - A push to main or a pull request from this repository: runs CI, ci.yaml, first, and builds the image only if it
 #   passes. A fork's pull request runs neither, it mustn't run on the cluster's runners.
 #   - A pull request pushes a pre-release, <version>-<branch>-<yymmdd-hhmmss>, e.g. 0.5.0-claude-issue-45-261215-171500,
@@ -47,6 +49,8 @@ jobs:
       build: ${{ steps.changes.outputs.arc_runner_build }}
       tag: ${{ steps.tag.outputs.tag }}
       release: ${{ steps.tag.outputs.release }}
+      orchestrator_build: ${{ steps.changes.outputs.claude_orchestrator_build }}
+      orchestrator_tag: ${{ steps.orchestrator-tag.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -59,6 +63,12 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: bin/ci-arc-runner-tag.sh "${EVENT}" "${BRANCH}" >> "${GITHUB_OUTPUT}"
+      - id: orchestrator-tag
+        env:
+          EVENT: ${{ github.event_name }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+          VERSION_FILE: images/claude-orchestrator/VERSION
         run: bin/ci-arc-runner-tag.sh "${EVENT}" "${BRANCH}" >> "${GITHUB_OUTPUT}"
 
   arc-runner-image:
@@ -114,6 +124,59 @@ jobs:
           for platform in linux/amd64 linux/arm64; do
             if ! grep -Eq "Platform:[[:space:]]*${platform}(/|$)" <<<"${manifest}"; then
               echo "::error::${REGISTRY}/${IMAGE_REPO}:${TAG} has no ${platform} image"
+              exit 1
+            fi
+          done
+
+  # The Claude agent's orchestration server, as the arc-runner image, but small, its release isn't overwritten either
+  claude-orchestrator-image:
+    needs: [ci, changes]
+    if: >-
+      !cancelled() && needs.ci.result == 'success' && needs.changes.result == 'success' &&
+      needs.changes.outputs.orchestrator_build == 'true'
+    runs-on: ${{ format('{0}cd-pc-dae-gitops-mac-k8s', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '') }}
+    env:
+      TAG: ${{ needs.changes.outputs.orchestrator_tag }}
+      RELEASE: ${{ needs.changes.outputs.release }}
+      ORCHESTRATOR_REPO: paulcarltondae/claude-orchestrator
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use the runner's BuildKit
+        run: |
+          if [[ -z "${BUILDKIT_HOST:-}" ]]; then
+            echo "::error::BUILDKIT_HOST isn't set in the runner's environment, the runner has no BuildKit sidecar"
+            exit 1
+          fi
+          docker buildx create --name buildkit --driver remote "${BUILDKIT_HOST}" --use
+      - name: Log in to Docker Hub with the runner's credentials
+        run: |
+          if [[ -z "${DOCKERHUB_USERNAME:-}" || -z "${DOCKERHUB_TOKEN:-}" ]]; then
+            echo "::error::DOCKERHUB_USERNAME and DOCKERHUB_TOKEN aren't set in the runner's environment"
+            exit 1
+          fi
+          docker login "${REGISTRY}" --username "${DOCKERHUB_USERNAME}" --password-stdin <<< "${DOCKERHUB_TOKEN}"
+      - name: Is the release already on Docker Hub?
+        id: exists
+        run: |
+          if [[ "${RELEASE}" == "true" ]] && docker buildx imagetools inspect "${REGISTRY}/${ORCHESTRATOR_REPO}:${TAG}" >/dev/null 2>&1; then
+            echo "::notice::${REGISTRY}/${ORCHESTRATOR_REPO}:${TAG} is already on Docker Hub, not overwriting it. Raise images/claude-orchestrator/VERSION to release a new version"
+            echo "exists=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "exists=false" >> "${GITHUB_OUTPUT}"
+          fi
+      - name: Build and push claude-orchestrator:${{ needs.changes.outputs.orchestrator_tag }}
+        if: steps.exists.outputs.exists != 'true'
+        run: >-
+          make -C images/claude-orchestrator push IMAGE="${REGISTRY}/${ORCHESTRATOR_REPO}" TAG="${TAG}"
+          LATEST="${RELEASE}" BUILDER=buildkit PLATFORMS=linux/amd64,linux/arm64
+      - name: Check both platforms were pushed
+        if: steps.exists.outputs.exists != 'true'
+        run: |
+          manifest="$(docker buildx imagetools inspect "${REGISTRY}/${ORCHESTRATOR_REPO}:${TAG}")"
+          echo "${manifest}"
+          for platform in linux/amd64 linux/arm64; do
+            if ! grep -Eq "Platform:[[:space:]]*${platform}(/|$)" <<<"${manifest}"; then
+              echo "::error::${REGISTRY}/${ORCHESTRATOR_REPO}:${TAG} has no ${platform} image"
               exit 1
             fi
           done

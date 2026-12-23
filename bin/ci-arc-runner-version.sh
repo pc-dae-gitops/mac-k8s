@@ -6,8 +6,10 @@
 # raises it by one semantic version step, a patch (x.y.z+1), minor (x.y+1.0) or major (x+1.0.0) release, so the CD
 # workflow's release on main doesn't reuse a version already on Docker Hub, see Image versions in
 # .github/actions/claude-agent/agent-policy.md.
+# IMAGE_DIR, VALUES and VALUES_KEY check another image the same way, e.g. bin/ci-claude-orchestrator.sh's
+# images/claude-orchestrator, whose chart's imageTag is its version.
 # Usage: bin/ci-arc-runner-version.sh [<base commit> [<head commit>]]
-# Version: 1.1
+# Version: 1.2
 
 set -euo pipefail
 
@@ -15,8 +17,10 @@ BASE="${1:-}"
 HEAD="${2:-HEAD}"
 
 ROOT_DIR="${ROOT_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." &>/dev/null && pwd)}"
-VERSION_FILE=images/arc-runner/VERSION
-VALUES=local-cluster/apps/arc-runners/chart/values.yaml
+IMAGE_DIR="${IMAGE_DIR:-images/arc-runner}"
+VERSION_FILE="${IMAGE_DIR}/VERSION"
+VALUES="${VALUES:-local-cluster/apps/arc-runners/chart/values.yaml}"
+VALUES_KEY="${VALUES_KEY:-runnerImageTag}"
 
 cd "${ROOT_DIR}"
 
@@ -29,10 +33,10 @@ version="$(tr -d '[:space:]' < "${VERSION_FILE}")"
 [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "${VERSION_FILE} isn't a version, x.y.z: ${version}"
 echo "ok ${VERSION_FILE} is ${version}"
 
-chart_tag="$(sed -n 's/^runnerImageTag:[[:space:]]*//p' "${VALUES}" | tr -d "\"'[:space:]")"
+chart_tag="$(sed -n "s/^${VALUES_KEY}:[[:space:]]*//p" "${VALUES}" | tr -d "\"'[:space:]")"
 [[ "${chart_tag}" == "${version}" ]] ||
-    fail "${VALUES}'s runnerImageTag, ${chart_tag}, isn't ${VERSION_FILE}'s ${version}"
-echo "ok ${VALUES}'s runnerImageTag is ${version}"
+    fail "${VALUES}'s ${VALUES_KEY}, ${chart_tag}, isn't ${VERSION_FILE}'s ${version}"
+echo "ok ${VALUES}'s ${VALUES_KEY} is ${version}"
 
 # No base, or a new branch's push, with an all zero base or one that isn't in the clone: nothing to compare with
 if [[ -z "${BASE}" || "${BASE}" =~ ^0+$ ]] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
@@ -40,8 +44,9 @@ if [[ -z "${BASE}" || "${BASE}" =~ ^0+$ ]] || ! git cat-file -e "${BASE}^{commit
     exit 0
 fi
 
-image_changes="$(git diff --name-only "${BASE}" "${HEAD}" -- images/arc-runner |
-    grep -Ev '^images/arc-runner/(Makefile|VERSION|.*\.md)$' || true)"
+# Not the tests either, they aren't in the image, see its .dockerignore
+image_changes="$(git diff --name-only "${BASE}" "${HEAD}" -- "${IMAGE_DIR}" |
+    grep -Ev "^${IMAGE_DIR}/(Makefile|VERSION|.*\.md|tests/.*|requirements-test\.txt|pyproject\.toml|\.dockerignore)$" || true)"
 if [[ -z "${image_changes}" ]]; then
     echo "ok the image didn't change"
     exit 0
