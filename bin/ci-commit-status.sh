@@ -3,7 +3,7 @@
 # Checks Flux's github commit status Providers' credentials, see local-cluster/bases/flux/alerts.yaml:
 # - builds the Providers and their ExternalSecrets, in local-cluster/bases/flux/alerts.yaml, the namespace template,
 #   local-cluster/templates/namespace, and the apps ResourceSet, local-cluster/resourcesets/apps.yaml, with sample apps,
-#   one whose source repository has an owner of its own, substitutes the cluster-config variables and validates them
+#   one whose source repository has an owner of its own and one made only of infra, substitutes the cluster-config variables and validates them
 #   with kubeconform against the CRD schemas
 # - checks every github Provider's secret comes from an ExternalSecret of its own, from github-repo-write-token in Vault,
 #   not the token's Secret, github-repo-write-token
@@ -44,6 +44,14 @@ cat >"${work}/inputs.yaml" <<'EOF'
       source:
         sourceGitHubOrg: source-org
         sourceGitHubRepo: source-repo
+        sourcePath: deploy
+      infra:
+        path: infra
+    - name: infra-only
+      namespace: infra-only
+      source:
+        sourceGitHubOrg: source-org
+        sourceGitHubRepo: source-repo
       infra:
         path: infra
     - name: same-owner
@@ -78,6 +86,7 @@ example-ns/github-status global-org
 example-ns/github-status-cluster cluster-org
 other-owner/other-owner-source-status source-org
 flux-system/other-owner-source-status source-org
+flux-system/infra-only-source-status source-org
 same-owner/same-owner-source-status global-org"
 actual="$(jq -r '"\(.metadata.namespace)/\(.metadata.name) \(.spec.address | split("/")[3])"' "${work}/providers.json")"
 [[ "$(sort <<<"${expected}")" == "$(sort <<<"${actual}")" ]] ||

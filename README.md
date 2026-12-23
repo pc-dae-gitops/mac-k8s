@@ -9,7 +9,7 @@ This directory contains the mac-k8s configuration for Kubernetes clusters and Ku
 
 ## Observability apps
 
-Apps are described in `local-cluster/apps/inputs/apps.yaml` in the cluster repository, the ResourceSet in `local-cluster/resourcesets/apps.yaml` deploys them, see the comments in both. An app's `releases` deploy charts from its `source` repository, a `sourcePath` deploys manifests. `mac-k8s-template/local-cluster/apps/inputs/apps.yaml` has examples for the charts in the [observability](https://github.com/pc-dae/observability) repository:
+Apps are described in `local-cluster/apps/inputs/apps.yaml` in the cluster repository, the ResourceSet in `local-cluster/resourcesets/apps.yaml` deploys them, see the comments in both. An app's `releases` deploy charts from its `source` repository, a `sourcePath` deploys manifests, and `infra` deploys its infrastructure, see App infrastructure. An app with none of them deploys the manifests at `apps/<app>` in its source repository. `mac-k8s-template/local-cluster/apps/inputs/apps.yaml` has examples for the charts in the [observability](https://github.com/pc-dae/observability) repository:
 
 | App | Namespace | Chart |
 | --- | --- | --- |
@@ -44,7 +44,25 @@ An app's `infra` deploys its infrastructure, e.g. `Terraform` objects applied by
             db_password: ${VOTERS_PGPASSWORD}
 ```
 
-The ResourceSet creates the `<app>` GitRepository in `flux-system`, which the `Terraform` objects' `sourceRef` uses, and the `<app>-infra` Kustomization, which applies the manifests at `infra.path`, with `postBuild` substitution of `appName`, `nameSpace`, `sourceBranch`, and the `cluster-config` and `tf-config` ConfigMaps' settings. The repository must be public. The app's `tf-vars` secret is readable by the `flux-system` SecretStore, at `apps/<app>/tf-vars`, so the manifests can have an ExternalSecret for the `Terraform` objects' `varsFrom`. Removing the app or its `infra` doesn't delete the `<app>-infra` Kustomization, as pruning its `Terraform` objects destroys the infrastructure, suspend it and delete the `Terraform` objects, then delete it.
+The ResourceSet creates the `<app>` GitRepository in `flux-system`, which the `Terraform` objects' `sourceRef` uses, and the `<app>-infra` Kustomization, which applies the manifests at `infra.path`, with `postBuild` substitution of `appName`, `nameSpace`, `sourceBranch`, and the `cluster-config` and `tf-config` ConfigMaps' settings. The repository must be public. The app's `tf-vars` secret is readable by the `flux-system` SecretStore, at `apps/<app>/tf-vars`, so the manifests can have an ExternalSecret for the `Terraform` objects' `varsFrom`. An app can be made of only `infra`, with no `releases` or `sourcePath`, e.g. New Relic dashboards and alerts that are Terraform. It then gets only the `<app>-infra` Kustomization, not an `app-<app>` one for `apps/<app>`, so its source repository needn't have that directory:
+
+```yaml
+      - name: newrelic
+        namespace: newrelic
+        source:
+          sourceGitHubOrg: pc-dae
+          sourceGitHubRepo: observability
+          sourceBranch: main
+        infra:
+          path: newrelic/flux
+          dependsOn:
+            - tofu-controller
+        secrets:
+          tf-vars:
+            api_key: ${NEWRELIC_API_KEY}
+```
+
+Removing the app or its `infra` doesn't delete the `<app>-infra` Kustomization, as pruning its `Terraform` objects destroys the infrastructure, suspend it and delete the `Terraform` objects, then delete it.
 
 ### Corporate environments
 
