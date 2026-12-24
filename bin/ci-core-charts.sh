@@ -5,7 +5,9 @@
 # kubelet-csr-approver chart, issue #109, checks it renders only on a kind cluster whose kubelet serving certificates are
 # signed by the cluster CA, kindCluster true and kubeletInsecureTLS false, its image with and without a mirror, that the
 # node name regex and IP prefixes it gives the approver accept the kind nodes' requests and nothing else, and renders the
-# upstream chart with those values. Validates everything with kubeconform against the Kubernetes and CRD schemas. Needs
+# upstream chart with those values. For kube-state-metrics, issue #126, checks it exports Flux's gotk_resource_info, with
+# the labels the Flux readiness alerts need, for every Flux kind, and that the upstream chart renders the config, its
+# argument and the ClusterRole rules for those kinds. Validates everything with kubeconform against the Kubernetes and CRD schemas. Needs
 # helm, yq and python3, installs kubeconform with bin/ci-tools.sh.
 # Usage: bin/ci-core-charts.sh
 # Version: 1.0
@@ -139,6 +141,52 @@ if helm template kubelet-csr-approver kubelet-csr-approver --repo "${repository}
     done
 else
     fail "kubelet-csr-approver: helm template of the upstream chart ${repository} ${version}"
+fi
+
+# kube-state-metrics' Flux gotk_resource_info, issue #126
+ksm="${CHARTS}/k8s/kube-state-metrics"
+helm template addon "${ksm}" "${kind_values[@]}" | yq 'select(.kind == "HelmRelease")' > "${work}/ksm-release.yaml"
+yq '.spec.values' "${work}/ksm-release.yaml" > "${work}/ksm-values.yaml"
+[[ "$(yq '.customResourceState.enabled' "${work}/ksm-values.yaml")" == "true" ]] ||
+    fail "kube-state-metrics: customResourceState isn't enabled"
+for kind in GitRepository OCIRepository HelmRepository HelmChart Bucket Kustomization HelmRelease Alert Provider Receiver \
+    ImageRepository ImagePolicy ImageUpdateAutomation; do
+    resource="$(KIND="${kind}" yq '.customResourceState.config.spec.resources[] |
+        select(.groupVersionKind.kind == strenv(KIND))' "${work}/ksm-values.yaml")"
+    [[ -n "${resource}" ]] || { fail "kube-state-metrics: no custom resource state for ${kind}"; continue; }
+    group="$(yq '.groupVersionKind.group' <<<"${resource}")"
+    [[ "${group}" == *.toolkit.fluxcd.io ]] || fail "kube-state-metrics ${kind}: group ${group}"
+    [[ "$(yq '.metricNamePrefix + "_" + .metrics[0].name' <<<"${resource}")" == "gotk_resource_info" ]] ||
+        fail "kube-state-metrics ${kind}: metric isn't gotk_resource_info"
+    [[ "$(yq '.metrics[0].each.type' <<<"${resource}")" == "Info" ]] || fail "kube-state-metrics ${kind}: not an Info metric"
+    labels="$(yq -o json -I0 '[.metrics[0].each.info.labelsFromPath, .metrics[0].labelsFromPath] | .[0] * .[1]' \
+        <<<"${resource}")"
+    expected='{"name":["metadata","name"],"exported_namespace":["metadata","namespace"],"ready":["status","conditions","[type=Ready]","status"],"suspended":["spec","suspend"]}'
+    [[ "$(jq -cS . <<<"${labels}")" == "$(jq -cS . <<<"${expected}")" ]] ||
+        fail "kube-state-metrics ${kind}: labels ${labels}, expected ${expected}"
+    plural="$(KIND="${kind}" yq '.fluxResources[] | select(.kind == strenv(KIND)) | .plural' "${ksm}/values.yaml")"
+    GROUP="${group}" PLURAL="${plural}" yq -e '.rbac.extraRules[] | select((.apiGroups[] == strenv(GROUP)) and
+        (.resources[] == strenv(PLURAL)) and (.verbs | contains(["list", "watch"])))' "${work}/ksm-values.yaml" \
+        >/dev/null 2>&1 || fail "kube-state-metrics ${kind}: no ClusterRole rule to list and watch ${plural}.${group}"
+done
+
+# The upstream chart, with the values the HelmRelease gives it, at the version it pins
+repository="$(helm template addon "${ksm}" "${kind_values[@]}" | yq 'select(.kind == "HelmRepository") | .spec.url')"
+version="$(yq '.spec.chart.spec.version' "${work}/ksm-release.yaml")"
+if helm template kube-state-metrics kube-state-metrics --repo "${repository}" --version "${version}" \
+    --namespace kube-system -f "${work}/ksm-values.yaml" > "${work}/ksm-upstream.yaml"; then
+    kubeconform_check "${work}/ksm-upstream.yaml" || fail "kube-state-metrics upstream chart: kubeconform"
+    args="$(yq 'select(.kind == "Deployment") | .spec.template.spec.containers[0].args[]' "${work}/ksm-upstream.yaml")"
+    grep -q '^--custom-resource-state-config-file=' <<<"${args}" ||
+        fail "kube-state-metrics upstream chart: no --custom-resource-state-config-file argument"
+    yq 'select(.kind == "ConfigMap") | .data["config.yaml"]' "${work}/ksm-upstream.yaml" > "${work}/ksm-crs.yaml"
+    [[ "$(yq '[.spec.resources[] | select(.metricNamePrefix == "gotk")] | length' "${work}/ksm-crs.yaml")" -eq \
+        "$(yq '.fluxResources | length' "${ksm}/values.yaml")" ]] ||
+        fail "kube-state-metrics upstream chart: the ConfigMap doesn't hold a resource for every Flux kind"
+    yq -e 'select(.kind == "ClusterRole") | .rules[] | select(.apiGroups[] == "kustomize.toolkit.fluxcd.io")' \
+        "${work}/ksm-upstream.yaml" >/dev/null 2>&1 || fail "kube-state-metrics upstream chart: no Flux ClusterRole rule"
+else
+    fail "kube-state-metrics: helm template of the upstream chart ${repository} ${version}"
 fi
 
 if [[ "${failures}" -gt 0 ]]; then
