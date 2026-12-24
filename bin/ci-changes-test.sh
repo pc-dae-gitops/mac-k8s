@@ -2,7 +2,7 @@
 
 # Tests bin/ci-changes.sh on commits in a scratch git repository, checking its output for each kind of change.
 # Usage: bin/ci-changes-test.sh
-# Version: 1.15
+# Version: 1.16
 
 set -euo pipefail
 
@@ -169,10 +169,15 @@ for file in local-cluster/templates/helm-release/helm-release.yaml local-cluster
 done
 
 # Flux's github commit status Providers and their ExternalSecrets, issue #86
-for file in local-cluster/bases/flux/alerts.yaml local-cluster/templates/namespace/alerts.yaml; do
+base="${head}"
+head="$(commit local-cluster/bases/flux/alerts.yaml)"
+expect "${base}" "${head}" "$(outputs false false false false false false false false false true)"
+
+# The namespace template, which has the namespace's alert issues Alert too, issue #124
+for file in local-cluster/templates/namespace/alerts.yaml local-cluster/templates/namespace/flux-alerts.yaml; do
     base="${head}"
     head="$(commit "${file}")"
-    expect "${base}" "${head}" "$(outputs false false false false false false false false false true)"
+    expect "${base}" "${head}" "$(outputs false false false false false false true false false true)"
 done
 
 # The ExternalSecret template renderer, in bin/test, which the kind job's changes include

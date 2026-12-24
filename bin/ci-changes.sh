@@ -8,7 +8,8 @@
 # (.github/workflows, .github/actions, .github/actionlint.yaml and bin/ci-runs-on, the runs-on test), claude_actions (.github/actions and
 # .github/workflows/claude-agent.yaml, whose authorise step it tests) and
 # ci_scripts (bin/ci-*.sh) and alert_issues (the alert issues action and workflow, alerts/, and
-# the files that apply alerts/flux and its secret, bin/secrets.sh, bin/lib.sh and local-cluster/release.yaml,
+# the files that apply alerts/flux and its secret, the namespace template's per-namespace Flux Alert,
+# local-cluster/templates/namespace, bin/secrets.sh, bin/lib.sh and local-cluster/release.yaml,
 # resources/cluster-config.yaml, which has the variables alerts/flux uses and the alerts App's IDs, and the
 # Kustomizations whose health check timeouts it checks, resources/flux.yaml, resources/*-ks.yaml,
 # local-cluster/resourcesets/apps.yaml and local-cluster/core/charts/crc/release.yaml). A change to the CI
@@ -29,7 +30,7 @@
 # arc_runner_build is for the CD workflow, .github/workflows/cd.yaml, which builds and pushes the arc-runner image when
 # images/arc-runner or cd.yaml changes, but not for a change to the CI scripts, which doesn't change the image.
 # Usage: bin/ci-changes.sh <base commit> [<head commit>]
-# Version: 1.17
+# Version: 1.18
 
 set -euo pipefail
 
@@ -58,7 +59,7 @@ echo "kind=$(check '^(bin/kind-cluster\.sh|bin/setup\.sh|bin/envs\.sh|bin/lib\.s
 echo "workflows=$(check '^(\.github/(workflows/|actions/|actionlint\.yaml$)|bin/ci-runs-on/)')"
 echo "claude_actions=$(check '^(\.github/actions/|\.github/workflows/claude-agent\.yaml$)')"
 echo "ci_scripts=${ci}"
-echo "alert_issues=$(check '^(\.github/actions/alert-issues/|\.github/workflows/alert-issues\.yaml$|alerts/|bin/secrets\.sh$|bin/lib\.sh$|local-cluster/release\.yaml$|resources/cluster-config\.yaml$|resources/flux\.yaml$|resources/[^/]*-ks\.yaml$|local-cluster/resourcesets/apps\.yaml$|local-cluster/core/charts/crc/release\.yaml$)')"
+echo "alert_issues=$(check '^(\.github/actions/alert-issues/|local-cluster/templates/namespace/|\.github/workflows/alert-issues\.yaml$|alerts/|bin/secrets\.sh$|bin/lib\.sh$|local-cluster/release\.yaml$|resources/cluster-config\.yaml$|resources/flux\.yaml$|resources/[^/]*-ks\.yaml$|local-cluster/resourcesets/apps\.yaml$|local-cluster/core/charts/crc/release\.yaml$)')"
 echo "terraform=$(check '^(terraform/|local-cluster/targets/eks/infra/|resources/eks-config\.yaml$)')"
 echo "arc_runner_build=$(changed '^(images/arc-runner/|\.github/workflows/cd\.yaml$)')"
 echo "commit_status=$(check '^(local-cluster/bases/flux/alerts\.yaml$|local-cluster/templates/namespace/|local-cluster/resourcesets/apps\.yaml$|bin/secrets\.sh$|bin/lib\.sh$|bin/test/eso-template/)')"
