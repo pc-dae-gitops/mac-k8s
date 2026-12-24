@@ -1,5 +1,5 @@
 **Classification:** Internal
-**Document Status:** Draft v0.1
+**Document Status:** Draft v0.2
 **Review Status:** Unreviewed AI output
 
 # Claude orchestration server
@@ -24,6 +24,35 @@ It runs no Claude itself. It uses its own GitHub App, `pc-dae-claude-orchestrato
 | `claude_orchestrator/config.py` | Its configuration, the `config.json` the chart renders from its values |
 | `tests` | pytest tests, against recorded GitHub API responses (`tests/fake.py`) and a local session store |
 | `local-cluster/apps/claude-orchestrator/chart` | Its Helm chart: a StatefulSet with one replica and a PVC, a ClusterIP Service, a NetworkPolicy and the RBAC for TokenReviews |
+
+## Where it runs: RUNNER_PREFIX
+
+A server can run in the kind cluster and another in the EKS target cluster at the same time. Each acts only on the
+repositories whose `RUNNER_PREFIX` Actions variable points at its own cluster, the same variable that picks where the
+repositories' runners run, see "Where the runners run" in the top-level README and `bin/runner-prefix.sh`:
+
+- Its `config.runnerPrefix` is the value that means "this cluster": `local`, the default, for the kind cluster's
+  server, and `aws` for the EKS cluster's.
+- Each poll, it reads each repository's effective `RUNNER_PREFIX`: the repository's variable, else the organisation's
+  variable shared with the repository, the one its workflows see, else unset. Unset, `""` and `local` all mean `local`.
+- When that isn't its `runnerPrefix`, it does nothing for the repository: no comments, notices, reruns or merges. It
+  logs once when a repository moves in or out, e.g. `pc-dae-voters/voters: RUNNER_PREFIX is aws, managed by the aws
+  cluster's server, not acting`.
+- **It fails safe.** When it can't read the variable, e.g. an API error, or the App hasn't been given the Variables
+  permission, it does nothing for the repository that poll and logs a warning. Two servers acting is worse than none
+  acting for a few minutes.
+- It reads the variable again just before each merge, so a switch made after a merge began stops this server merging.
+  A merge in progress for a repository managed elsewhere is left as it is, with no merge and no comment, and the other
+  server picks the pull request up from its approval, as after a restart. Its merge state doesn't move between the
+  servers. If the repository later comes back, the merges this server hadn't finished are started again from their
+  approvals, as the other server may have merged them meanwhile. A merge this server made and is still watching stays
+  watched.
+- **The session store keeps serving** whatever the variable is. Only runners in its own cluster reach it, through its
+  NetworkPolicy and a TokenReview against its own cluster. The two clusters' stores are separate, so the first agent
+  run on an issue after a switch starts a new conversation.
+
+`setup.sh --target eks` and `eks-teardown.sh` switch every repository between the two by setting or removing the
+organisation variable, and a repository's own variable wins. The kind cluster's server can stay running.
 
 ## What it does each poll
 
@@ -101,6 +130,7 @@ The chart's `config` values become `/etc/claude-orchestrator/config.json`. The m
 | Value | Default | What it does |
 | --- | --- | --- |
 | `dryRun` | `true` | Logs what it would do, without commenting, rerunning or merging. The session store works either way |
+| `runnerPrefix` | `local` | The `RUNNER_PREFIX` value that means this cluster, `local` for the kind cluster, `aws` for the EKS cluster's server. `""` is `local` too |
 | `repositories` | `[]` | `{repo, namespace, serviceAccount: claude-runner-sa, watch: true, merge: false}` for each repository. `namespace` is its Claude agent runner scale set's |
 | `pollSeconds`, `mergePollSeconds` | `300`, `60` | How often it polls, and how often it moves merges in progress on |
 | `nudgeAfterMinutes`, `lookbackHours` | `15`, `72` | How long a comment can go unanswered, and how far back it looks |
@@ -118,7 +148,12 @@ App's JWT. Without the Secret, only the session store runs.
    - Pull requests: read and write, to merge and comment
    - Issues: read and write, to comment and raise issues for failed runs
    - Checks: read, for the failed jobs' annotations
+   - Variables: read, for the repository's and organisation's `RUNNER_PREFIX`, see "Where it runs"
    - Metadata: read
+
+   An installation made before Variables: read was added must accept the new permission, in the organisation's
+   Settings, GitHub Apps, `pc-dae-claude-orchestrator`, Review request. Until it does, the server can't read
+   `RUNNER_PREFIX`, so it does nothing for the repositories, only the session store works.
 
    Install it on the repositories it watches, and on those whose issues it reports merges to. Generate a private key.
 2. **Add its credentials** to `~/.bash_creds.sh`:
@@ -190,19 +225,21 @@ make test                      # pytest in a virtual environment
 | AI Model | Claude Opus 5.5 (`claude-opus-5-5`) |
 | AI Platform | Claude Code, through claude-code-action in GitHub Actions |
 | Human Accountable | Paul Carlton |
-| Date of Generation | 22 December 2026 |
-| Document Status | Draft v0.1 |
+| Date of Generation | 22 December 2026, updated 23 December 2026 |
+| Document Status | Draft v0.2 |
 | Review Status | Unreviewed AI output |
 | Classification | Internal |
 | Intended Audience and Distribution Scope | The maintainers of pc-dae-gitops/mac-k8s and its configuration repositories |
 | Personal Data | No |
-| Known Limitations | Tested with recorded GitHub API responses, a local session store, and a read-only dry run against pc-dae-gitops/mac-k8s. Not yet run in the cluster or with the orchestrator GitHub App, which doesn't exist yet |
+| Known Limitations | Tested with recorded GitHub API responses, a local session store, and a read-only dry run against pc-dae-gitops/mac-k8s. Not yet run in the cluster or with the orchestrator GitHub App, which doesn't exist yet. The RUNNER_PREFIX checks are tested with recorded API responses, not with servers running in both clusters |
 
 ## Input Document Register
 
 | Ref | Title | Type | Author/Source | Date | Classification | How Used |
 | --- | --- | --- | --- | --- | --- | --- |
 | IDR-001 | Issue #118, Orchestration server that nudges the Claude agent and merges approved pull requests, and its comments | Conversation | pc-dae-gitops/mac-k8s, Paul Carlton and the Claude agent | 22 December 2026 | Internal | The requirements, the session store API and the decision to use a separate GitHub App |
+| IDR-006 | Issue #120, Let the Claude orchestrator run in both the kind and EKS clusters, managing each repository where RUNNER_PREFIX points | Conversation | pc-dae-gitops/mac-k8s, the Claude agent, for pc-dae-gitops/aws-eks-voters#153 | 23 December 2026 | Internal | The RUNNER_PREFIX rules, the fail-safe behaviour and the Variables permission |
+| IDR-007 | `bin/runner-prefix.sh` and the top-level README's "Where the runners run" | Source code | pc-dae-gitops/mac-k8s | 23 December 2026 | Internal | How `RUNNER_PREFIX` is set and how `""` and `local` are treated |
 | IDR-002 | `.github/workflows/claude-agent.yaml` and `.github/actions/claude-agent` | Source code | pc-dae-gitops/mac-k8s | 22 December 2026 | Internal | The merge job's behaviour, the status comment markers and the session client, which the server reimplements or serves |
 | IDR-003 | `local-cluster/apps/arc-runners/chart`, `local-cluster/resourcesets/apps.yaml`, `bin/deploy-apps.sh` | Source code | pc-dae-gitops/mac-k8s | 22 December 2026 | Internal | How apps, their secrets and the runners' session store tokens are deployed |
 | IDR-004 | `local-cluster/apps/inputs/apps.yaml` | Configuration | pc-dae-gitops/aws-eks-voters | 22 December 2026 | Internal | The Claude agent apps' entries, for the deployment example |

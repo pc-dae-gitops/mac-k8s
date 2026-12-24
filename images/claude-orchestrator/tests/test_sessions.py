@@ -208,3 +208,28 @@ def test_sessions_of_issues_closed_long_ago_are_removed(store):
 def test_healthz(store):
     port, *_ = store
     assert request(port, "GET", "/healthz", token=None)[0] == 200
+
+
+def test_store_serves_whatever_the_runner_prefix(tmp_path):
+    """The session store doesn't read RUNNER_PREFIX: a server whose repositories are managed by the other cluster's
+    server still serves its own cluster's runners, its NetworkPolicy and TokenReview keep the others out."""
+    config = parse({"repositories": [{"repo": "example/repository", "namespace": "claude-example-repository"}],
+                    "runnerPrefix": "aws"})
+    fake = FakeGitHub()  # every GitHub read fails, as when RUNNER_PREFIX can't be read
+    o = Orchestrator(config, lambda repo: fake.client(), State(None))
+    o.poll()
+    assert fake.writes() == []
+
+    def api(body):
+        return {"status": TOKENS.get(body["spec"]["token"], {"authenticated": False})}
+
+    server = serve(config, SessionStore(str(tmp_path / "sessions")), TokenReviewer(AUDIENCE, api), port=0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        port = server.server_address[1]
+        body = session('{"n":1}\n')
+        assert put(port, "/v1/sessions/example/repository/12", body)[0] == 204
+        status, _, data = request(port, "GET", "/v1/sessions/example/repository/12")
+        assert (status, data) == (200, body)
+    finally:
+        server.shutdown()

@@ -27,7 +27,7 @@ import time
 from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional
 
-from .config import Config, Repository
+from .config import Config, Repository, runner_prefix
 from .github import GitHub, GitHubError
 
 log = logging.getLogger(__name__)
@@ -98,6 +98,8 @@ class Orchestrator:
         self.actions: List[str] = []  # what it did, or would do in dry-run mode, for the tests and the log
         self._permissions: Dict[str, str] = {}
         self._logged: set = set()
+        # Each repository's RUNNER_PREFIX when last read, so a change is logged once
+        self._where: Dict[str, str] = {}
 
     # --- acting, or in dry-run mode only logging
 
@@ -192,15 +194,67 @@ class Orchestrator:
         bots = (self.config.agent_bot, self.config.orchestrator_bot)
         return [c for c in found if c["at"] and (c["by"] or {}).get("type") != "Bot" and c["by"]["login"] not in bots]
 
+    # --- where each repository is managed, by its RUNNER_PREFIX Actions variable, as its runners are chosen
+
+    def runner_prefix(self, gh: GitHub, repo: str) -> str:
+        """The repository's RUNNER_PREFIX variable, else the organisation's its workflows see, normalised, local when
+        neither is set. Raises GitHubError when it can't be read."""
+        try:
+            return runner_prefix((gh.get(f"/repos/{repo}/actions/variables/RUNNER_PREFIX") or {}).get("value"))
+        except GitHubError as e:
+            if e.status != 404:  # 404, the repository has no RUNNER_PREFIX
+                raise
+        # Only the organisation's variables shared with this repository, those its workflows see
+        for v in gh.paginate(f"/repos/{repo}/actions/organization-variables", key="variables"):
+            if v.get("name") == "RUNNER_PREFIX":
+                return runner_prefix(v.get("value"))
+        return "local"
+
+    def manages(self, gh: GitHub, repo: str) -> bool:
+        """Whether this server acts on the repository, its RUNNER_PREFIX read afresh. Fails safe: when the variable
+        can't be read, no, as two servers acting is worse than none for a poll."""
+        try:
+            prefix = self.runner_prefix(gh, repo)
+        except Exception as e:  # noqa: BLE001
+            log.warning("%s: couldn't read its RUNNER_PREFIX, not acting on it until it can be read: %s", repo, e)
+            return False
+        mine = prefix == self.config.runner_prefix
+        previous = self._where.get(repo.lower())
+        if previous != prefix:
+            if mine:
+                log.info("%s: RUNNER_PREFIX is %s, managed by this, the %s cluster's server", repo, prefix, prefix)
+            else:
+                log.info("%s: RUNNER_PREFIX is %s, managed by the %s cluster's server, not acting", repo, prefix,
+                         prefix)
+            if mine and previous is not None:
+                self.forget_merges(repo)
+            self._where[repo.lower()] = prefix
+        return mine
+
+    def forget_merges(self, repo: str) -> None:
+        """A repository managed elsewhere for a while is back: its merges this server hadn't finished are forgotten, as
+        the other server may have merged them since. check_approval starts them again from their approvals, as after a
+        restart. A merge this server made and was watching is still watched."""
+        for key in [k for k, m in self.state.merges.items()
+                    if m["repo"].lower() == repo.lower() and m["phase"] in ("agent", "checks", "merge")]:
+            log.info("%s: managed here again, starting the merge of %s again from its approval", repo, key)
+            del self.state.merges[key]
+        self.state.save()
+
     # --- the poll
 
     def poll(self) -> None:
+        managed: Dict[str, bool] = {}
         for repository in self.config.repositories:
             try:
-                self.poll_repository(repository)
+                gh = self.client(repository.repo)
+                managed[repository.repo.lower()] = self.manages(gh, repository.repo)
+                if managed[repository.repo.lower()]:
+                    self.poll_repository(repository)
             except Exception:  # noqa: BLE001 - one repository's failure mustn't stop the others
+                managed.setdefault(repository.repo.lower(), False)
                 log.exception("polling %s failed", repository.repo)
-        self.advance_merges()
+        self.advance_merges(managed)
 
     def poll_repository(self, repository: Repository) -> None:
         repo = repository.repo
@@ -375,8 +429,13 @@ class Orchestrator:
             log.warning("couldn't read the issues %s#%s closes: %s", repo, number, e)
             return []
 
-    def advance_merges(self) -> None:
+    def advance_merges(self, managed: Optional[Dict[str, bool]] = None) -> None:
+        """Advances the merges in progress of the repositories this server manages, managed being what this poll
+        found, else read afresh, once per repository. A merge of a repository managed elsewhere is left as it is."""
+        managed = dict(managed or {})
         for key in list(self.state.merges):
+            if key not in self.state.merges:  # forgotten by manages, below
+                continue
             m = self.state.merges[key]
             if m["phase"] in ("done", "failed"):
                 # Kept so the same approval isn't merged again, forgotten after a week
@@ -388,7 +447,12 @@ class Orchestrator:
             if not repository or not repository.merge:
                 continue
             try:
-                self.advance(self.client(m["repo"]), m)
+                gh = self.client(m["repo"])
+                if m["repo"].lower() not in managed:
+                    managed[m["repo"].lower()] = self.manages(gh, m["repo"])
+                if not managed[m["repo"].lower()] or key not in self.state.merges:
+                    continue
+                self.advance(gh, m)
             except Exception:  # noqa: BLE001
                 log.exception("advancing the merge of %s failed", key)
             self.state.save()
@@ -540,6 +604,10 @@ class Orchestrator:
 
     def merge(self, gh: GitHub, m: Dict) -> None:
         repo, number, sha = m["repo"], m["number"], m["sha"]
+        # Read again, so a switch made since the merge began stops this server merging, the other picks it up
+        if not self.manages(gh, repo):
+            log.info("%s: not merging #%s, it is managed by another cluster's server now", repo, number)
+            return
         try:
             # sha: only the approved commit is merged, as gh pr merge --match-head-commit
             result = self._act(f"merge {repo}#{number} at {sha}", gh.send, "PUT",

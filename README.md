@@ -577,6 +577,12 @@ the configuration repository's `target-cluster/apps/inputs/apps.yaml`, and the `
 `aws-cd-<owner>-<repository>` ones, with the same secrets and cluster access as the kind cluster's. An organisation
 variable reaches private repositories only on a paid plan, GitHub Free organisations' variables only reach public ones.
 
+The Claude orchestration server, `images/claude-orchestrator`, follows the same variable: each cluster's server acts
+only on the repositories whose `RUNNER_PREFIX` matches its chart's `config.runnerPrefix`, `local` for the kind
+cluster's, `aws` for the EKS cluster's, so both can run at once and never both nudge or merge. Its session stores are
+separate, so the first agent run on an issue after a switch starts a new conversation, see its README's "Where it
+runs".
+
 To run a repository's agent on one particular scale set, whatever `RUNNER_PREFIX` says, set the repository's
 `CLAUDE_AGENT_RUNNER` Actions variable to the scale set's name, `gh variable set CLAUDE_AGENT_RUNNER --body <name>`, or
 pass the workflows' `runner` input, which wins over both. The reusable workflows' jobs, the agent's and the
