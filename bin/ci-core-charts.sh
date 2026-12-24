@@ -176,8 +176,8 @@ version="$(yq '.spec.chart.spec.version' "${work}/ksm-release.yaml")"
 if helm template kube-state-metrics kube-state-metrics --repo "${repository}" --version "${version}" \
     --namespace kube-system -f "${work}/ksm-values.yaml" > "${work}/ksm-upstream.yaml"; then
     kubeconform_check "${work}/ksm-upstream.yaml" || fail "kube-state-metrics upstream chart: kubeconform"
-    yq 'select(.kind == "Deployment") | .spec.template.spec.containers[0].args[]' "${work}/ksm-upstream.yaml" |
-        grep -q '^--custom-resource-state-config-file=' ||
+    args="$(yq 'select(.kind == "Deployment") | .spec.template.spec.containers[0].args[]' "${work}/ksm-upstream.yaml")"
+    grep -q '^--custom-resource-state-config-file=' <<<"${args}" ||
         fail "kube-state-metrics upstream chart: no --custom-resource-state-config-file argument"
     yq 'select(.kind == "ConfigMap") | .data["config.yaml"]' "${work}/ksm-upstream.yaml" > "${work}/ksm-crs.yaml"
     [[ "$(yq '[.spec.resources[] | select(.metricNamePrefix == "gotk")] | length' "${work}/ksm-crs.yaml")" -eq \
