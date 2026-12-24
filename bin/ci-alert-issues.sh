@@ -8,6 +8,10 @@
 #   cluster-config
 # - checks local-cluster/release.yaml's flux-alerts Kustomization applies alerts/flux in every cluster without waiting,
 #   bin/secrets.sh writes the alerts App's github-alerts secret to Vault, and Flux's Vault policy in bin/lib.sh reads it
+# - builds the namespace template, local-cluster/templates/namespace and its -external overlay, and checks it makes an
+#   Alert in flux-system, for the github-alerts Provider, with the same kinds, severity, exclusionList and
+#   eventMetadata as alerts/flux's, for the namespace's own objects, and builds the apps ResourceSet with sample apps
+#   and checks every namespace it makes Flux objects in has a namespace Kustomization applying the template, issue #124
 # - lints the configuration repositories' alerts workflow, alerts/config-repo-workflow.yaml, with actionlint, and checks
 #   it accepts Grafana's, Alertmanager's and Flux's events, and matches the example in alert-issues.yaml
 # - checks the alert workflows run on self-hosted runners, not GitHub-hosted ones
@@ -20,17 +24,17 @@
 # - renders resources/cluster-config.yaml with a8m envsubst, as setup.sh does, and checks it puts the pc-dae-claude-mon
 #   App's IDs, GITHUB_CLAUDE_MON_APP_ID and GITHUB_CLAUDE_MON_APP_INSTALL_ID, in claudeMonAppId and
 #   claudeMonAppInstallId, empty when they aren't set, for the configuration repositories' grafana app
-# Needs Python 3, kubectl and yq, installs kubeconform and actionlint with bin/ci-tools.sh and envsubst-a8m with
+# Needs Python 3, kubectl and yq, installs kubeconform, actionlint, shellcheck and flux-operator with bin/ci-tools.sh and envsubst-a8m with
 # bin/test/install-ci-tools.sh.
 # Usage: bin/ci-alert-issues.sh
-# Version: 1.9
+# Version: 1.10
 
 set -euo pipefail
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." &>/dev/null && pwd)"
 CRD_SCHEMAS='https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
 
-"${ROOT_DIR}/bin/ci-tools.sh" kubeconform actionlint shellcheck
+"${ROOT_DIR}/bin/ci-tools.sh" kubeconform actionlint shellcheck flux-operator
 PATH="${HOME}/.local/bin:${PATH}"
 command -v envsubst-a8m >/dev/null || "${ROOT_DIR}/bin/test/install-ci-tools.sh" envsubst-a8m
 
@@ -88,6 +92,81 @@ release="${ROOT_DIR}/local-cluster/release.yaml"
     fail "local-cluster/release.yaml's flux-alerts Kustomization has health checks, it must not"
 [[ "$(yq "${ks} | .spec.postBuild.substituteFrom[0].name" "${release}")" == cluster-config ]] ||
     fail "local-cluster/release.yaml's flux-alerts Kustomization doesn't substitute from cluster-config"
+
+echo "--- Check every namespace's Flux objects raise alert issues"
+# An Alert's event source without a namespace only matches its own namespace's objects, so alerts/flux's Alert only
+# covers flux-system. The namespace template, local-cluster/templates/namespace, adds an Alert in flux-system for the
+# namespace's own objects, see local-cluster/templates/namespace/flux-alerts.yaml
+flux_alert="$(yq -o json -I 0 'select(.kind == "Alert") | .spec' "${work}/flux/alerts.yaml")"
+for template in namespace namespace-external; do
+    # shellcheck disable=SC2016
+    kubectl kustomize "${ROOT_DIR}/local-cluster/templates/${template}" |
+        sed -e 's/\${nameSpace}/example-ns/g' -e 's/\${clusterName}/example-cluster/g' |
+        yq 'select(.kind == "Alert" and .metadata.name == "github-alerts-example-ns")' \
+            >"${work}/namespace-alert.yaml" || fail "kustomize build local-cluster/templates/${template}"
+    if [[ ! -s "${work}/namespace-alert.yaml" ]]; then
+        fail "local-cluster/templates/${template} has no github-alerts-\${nameSpace} Alert"
+        continue
+    fi
+    kubeconform -strict -summary -schema-location default -schema-location "${CRD_SCHEMAS}" \
+        "${work}/namespace-alert.yaml" || fail "kubeconform local-cluster/templates/${template}'s Alert"
+    alert="$(yq -o json -I 0 '.' "${work}/namespace-alert.yaml")"
+    [[ "$(jq -r .metadata.namespace <<<"${alert}")" == flux-system ]] ||
+        fail "local-cluster/templates/${template}'s Alert isn't in flux-system, where the github-alerts Provider is"
+    [[ "$(jq -r .spec.providerRef.name <<<"${alert}")" == github-alerts ]] ||
+        fail "local-cluster/templates/${template}'s Alert doesn't send to the github-alerts Provider"
+    for field in eventSeverity exclusionList eventMetadata; do
+        [[ "$(jq -c ".spec.${field}" <<<"${alert}")" == "$(jq -c ".${field}" <<<"${flux_alert}")" ]] ||
+            fail "local-cluster/templates/${template}'s Alert's ${field} isn't alerts/flux/provider.yaml's"
+    done
+    [[ "$(jq -c '[.eventSources[] | .kind] | sort' <<<"${flux_alert}")" == \
+        "$(jq -c '[.spec.eventSources[] | .kind] | sort' <<<"${alert}")" ]] ||
+        fail "local-cluster/templates/${template}'s Alert's kinds aren't alerts/flux/provider.yaml's"
+    for kind in GitRepository OCIRepository HelmChart Kustomization HelmRelease; do
+        jq -e --arg kind "${kind}" 'any(.spec.eventSources[]; .kind == $kind)' <<<"${alert}" >/dev/null ||
+            fail "local-cluster/templates/${template}'s Alert doesn't cover ${kind}"
+    done
+    jq -e 'all(.spec.eventSources[]; .name == "*" and .namespace == "example-ns" and .matchLabels == null)' \
+        <<<"${alert}" >/dev/null ||
+        fail "local-cluster/templates/${template}'s Alert doesn't match every object in the namespace"
+done
+# Every namespace the apps ResourceSet makes Flux objects in, other than flux-system, must have a namespace
+# Kustomization applying the template, with its nameSpace
+cat >"${work}/apps-inputs.yaml" <<'INPUTS'
+- apps:
+    - name: with-releases
+      namespace: with-releases
+      clusterConfig: true
+      releases:
+        - name: example
+          chart: charts/example
+        - name: example-oci
+          chart: example
+          chartSource:
+            url: oci://example.com/charts
+            version: 1.0.0
+    - name: with-source
+      namespace: with-source
+      infra:
+        path: infra
+INPUTS
+flux-operator build rset -f "${ROOT_DIR}/local-cluster/resourcesets/apps.yaml" --inputs-from "${work}/apps-inputs.yaml" \
+    >"${work}/apps.yaml" || fail "flux-operator build local-cluster/resourcesets/apps.yaml"
+namespaces="$(yq '[.] | .[] | select(.kind == "GitRepository" or .kind == "OCIRepository" or .kind == "HelmRepository" or
+    .kind == "HelmChart" or .kind == "Kustomization" or .kind == "HelmRelease") | .metadata.namespace' "${work}/apps.yaml" |
+    grep -vx -e flux-system -e '---' | sort -u)"
+[[ "$(echo "${namespaces}" | tr '\n' ' ')" == "with-releases with-source " ]] ||
+    fail "the apps ResourceSet's sample apps make Flux objects in ${namespaces//$'\n'/ }, not with-releases and with-source"
+for ns in ${namespaces}; do
+    ks="$(yq -o json -I 0 "select(.kind == \"Kustomization\" and .metadata.name == \"namespace-${ns}\")" \
+        "${work}/apps.yaml")"
+    [[ "$(jq -r '.spec.path' <<<"${ks}")" == ./local-cluster/templates/namespace* &&
+        "$(jq -r '.spec.postBuild.substitute.nameSpace' <<<"${ks}")" == "${ns}" &&
+        "$(jq -r '.spec.postBuild.substituteFrom[0].name' <<<"${ks}")" == cluster-config ]] ||
+        fail "the apps ResourceSet makes Flux objects in ${ns} without a namespace-${ns} Kustomization applying the namespace template, so they raise no alert issues"
+done
+[[ "$(yq '.spec.path' "${ROOT_DIR}/resources/namespace-ks.yaml")" == ./local-cluster/templates/namespace ]] ||
+    fail "resources/namespace-ks.yaml doesn't apply the namespace template"
 
 echo "--- Check secrets.sh writes the alerts App's secret and Flux's Vault policy reads it"
 # SC2034: its argument parsing sets variables the other setup scripts use, which this one doesn't

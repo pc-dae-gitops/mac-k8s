@@ -1,0 +1,42 @@
+# Alert issues for the namespace's own Flux objects, e.g. an app's app-source-<app>, app-<app> and release-<release>
+# Kustomizations, its GitRepositories, OCIRepositories and HelmCharts, and its HelmReleases. The github-alerts Alert in
+# alerts/flux/provider.yaml only matches objects in flux-system: an event source without a namespace matches the Alert's
+# own namespace, and notification-controller has no namespace wildcard. So each namespace gets an Alert of its own, in
+# flux-system, whose event sources name the namespace, and which sends to the github-alerts Provider there, see
+# alerts/README.md. That needs no Provider, secret or Vault policy in the namespace, and when the alerts App isn't set
+# up the Provider isn't Ready and nothing is sent, as for flux-system's own Alert. It relies on notification-controller
+# running without --no-cross-namespace-refs. Keep eventSeverity, the kinds, exclusionList and eventMetadata the same as
+# alerts/flux/provider.yaml's Alert, bin/ci-alert-issues.sh checks them
+apiVersion: notification.toolkit.fluxcd.io/v1beta3
+kind: Alert
+metadata:
+  name: github-alerts-${nameSpace}
+  namespace: flux-system
+spec:
+  providerRef:
+    name: github-alerts
+  eventSeverity: info
+  eventSources:
+    - kind: GitRepository
+      name: "*"
+      namespace: ${nameSpace}
+    - kind: OCIRepository
+      name: "*"
+      namespace: ${nameSpace}
+    - kind: HelmRepository
+      name: "*"
+      namespace: ${nameSpace}
+    - kind: HelmChart
+      name: "*"
+      namespace: ${nameSpace}
+    - kind: Kustomization
+      name: "*"
+      namespace: ${nameSpace}
+    - kind: HelmRelease
+      name: "*"
+      namespace: ${nameSpace}
+  exclusionList:
+    - "stored artifact"
+    - "no changes since last reconcil"
+  eventMetadata:
+    cluster: ${clusterName}

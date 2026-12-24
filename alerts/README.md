@@ -74,9 +74,29 @@ annotation, which the kubernetes-mixin rules set, is linked as its runbook, for 
 | [`flux/secrets.yaml`](flux/secrets.yaml) | The ExternalSecret that makes the `github-alerts` secret from Vault's `${vaultSecretsPrefix}github-alerts` |
 | [`flux/kustomization.yaml`](flux/kustomization.yaml) | The two, applied in every cluster by the `flux-alerts` Kustomization in `../local-cluster/release.yaml` |
 | [`flux/provider.yaml`](flux/provider.yaml) | A Flux `githubdispatch` `Provider` and `Alert` for the sources, Kustomizations and HelmReleases. It sends to the cluster's own configuration repository, `https://${GitHubServer}/${GitHubOrg}/${GitHubRepo}`, substituted from `cluster-config` |
+| [`../local-cluster/templates/namespace/flux-alerts.yaml`](../local-cluster/templates/namespace/flux-alerts.yaml) | An `Alert` in `flux-system` for each namespace's own sources, Kustomizations and HelmReleases, e.g. an app's `app-source-<app>` and `release-<release>` Kustomizations and HelmReleases, sending to the same `Provider`, see Every namespace's objects |
 | [`config-repo-workflow.yaml`](config-repo-workflow.yaml) | A configuration repository's alerts workflow, `.github/workflows/alerts.yaml` there |
 | [`../.github/workflows/alert-issues.yaml`](../.github/workflows/alert-issues.yaml) | The reusable workflow a configuration repository's alerts workflow calls |
 | [`../.github/actions/alert-issues`](../.github/actions/alert-issues) | Its action, `alert_issues.py`, the script's tests and the Grafana payloads in `testdata` |
+
+## Every namespace's objects
+
+An `Alert`'s event source without a `namespace` only matches objects in the `Alert`'s own namespace, and
+notification-controller has no namespace wildcard, so the `Alert` in [`flux/provider.yaml`](flux/provider.yaml) only
+covers `flux-system`, e.g. the `namespace-<namespace>` and `<app>-infra` Kustomizations. Each app's own objects are in
+its namespace: the `app-source-<app>`, `app-config-<app>`, `app-<app>` and `release-<release>` Kustomizations, their
+GitRepositories, OCIRepositories and HelmCharts, and the HelmReleases. So the namespace template,
+`local-cluster/templates/namespace`, which every namespace's `namespace-<namespace>` Kustomization applies, also makes
+an `Alert` named `github-alerts-<namespace>` in `flux-system`, with the same kinds, severity, `exclusionList` and
+`eventMetadata`, whose event sources name the namespace, and which sends to the same `github-alerts` `Provider`. It
+needs no `Provider`, secret or Vault policy in the namespace, and relies on notification-controller running without
+`--no-cross-namespace-refs`, as it does here. `bin/ci-alert-issues.sh` checks the two `Alert`s match, and that every
+namespace the apps ResourceSet makes Flux objects in has a namespace Kustomization applying the template. To check it
+on a cluster:
+
+```bash
+kubectl get alerts.notification.toolkit.fluxcd.io -n flux-system
+```
 
 ## What happens to an alert
 
@@ -234,10 +254,10 @@ bin/ci-alert-issues.sh
 tests `alert_issues.py` against a stub GitHub API, with Grafana, Alertmanager and Flux events, and on the Grafana
 payloads in its `testdata`. It also builds
 `flux/` with kustomize and checks the result with `kubeconform`, after substituting the `cluster-config` variables,
-checks that the `Provider`'s address comes from `cluster-config`, that the `flux-alerts` Kustomization applies `flux/`
+checks that the `Provider`'s address comes from `cluster-config`, that the namespace template's `Alert` matches it and every app namespace gets one, that the `flux-alerts` Kustomization applies `flux/`
 without waiting, and that `bin/secrets.sh` writes the secret and the `flux-system` Vault policy reads it. It lints the configuration repositories' alerts workflow with `actionlint`, and checks it accepts Grafana's,
 Alertmanager's and Flux's events. It checks the `Alert` doesn't exclude `Health check passed`, that every Kustomization
 that waits gives its health checks at least 2 minutes, and that the action restores and saves the grace period record
 at the path the script writes it to. CI runs it when any of these files change, or `bin/secrets.sh`, `bin/lib.sh`,
 `local-cluster/release.yaml`, `local-cluster/resourcesets/apps.yaml`, `local-cluster/core/charts/crc/release.yaml`,
-`resources/flux.yaml` or `resources/*-ks.yaml`.
+`resources/flux.yaml`, `resources/*-ks.yaml` or `local-cluster/templates/namespace`.
