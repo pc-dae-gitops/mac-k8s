@@ -142,6 +142,8 @@ The nr-agent and nr-otel apps send to the same New Relic account as the otel app
 
 On Kind and Docker Desktop clusters, `local-cluster/core/charts/k8s/node-exporter` deploys node-exporter in `kube-system`, alongside kube-state-metrics. otel-node scrapes it for the Grafana node dashboards.
 
+kube-state-metrics, `local-cluster/core/charts/k8s/kube-state-metrics`, also exports Flux's `gotk_resource_info` for every Flux object, from a custom resource state config, as in [Flux's monitoring example](https://fluxcd.io/flux/monitoring/metrics/). Each series has the labels `name`, `exported_namespace`, `customresource_kind`, `ready`, the status of the object's Ready condition, and `suspended`, when the object sets `spec.suspend`. The Grafana alert rules `FluxReconciliationFailure` and `FluxReconciliationStuck` in pc-dae/observability fire on `ready="False"` and `ready="Unknown"`. The kinds are listed in the chart's `values.yaml`, `fluxResources`, with the API version each CRD serves. Check it with `kubectl -n kube-system port-forward svc/kube-state-metrics 8080` and `curl -s localhost:8080/metrics | grep gotk_resource_info`.
+
 ## Kind extras
 
 `bin/kind-cluster.sh` creates the kind cluster from `resources/kind.yaml` and the extras in `KIND_EXTRAS`, default

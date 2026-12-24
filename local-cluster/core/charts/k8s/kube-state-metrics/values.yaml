@@ -4,3 +4,24 @@ mirrorRegistry: ""
 imagePullSecretName: ""
 proxy: false
 certs: false
+
+# The Flux kinds kube-state-metrics exports gotk_resource_info for, from its custom resource state config, issue #126.
+# Flux's monitoring example, https://fluxcd.io/flux/monitoring/metrics/, labels each object's series with name,
+# exported_namespace, ready, the status of its Ready condition, and suspended. The Grafana alert rules
+# FluxReconciliationFailure and FluxReconciliationStuck in pc-dae/observability fire on ready="False" and "Unknown".
+# kube-state-metrics watches the CustomResourceDefinitions and only collects a kind once its CRD is installed, so a
+# cluster without Flux's image automation controllers is fine. Each kind's version must be one its CRD serves.
+fluxResources:
+  - {group: source.toolkit.fluxcd.io, version: v1, kind: GitRepository, plural: gitrepositories}
+  - {group: source.toolkit.fluxcd.io, version: v1, kind: OCIRepository, plural: ocirepositories}
+  - {group: source.toolkit.fluxcd.io, version: v1, kind: HelmRepository, plural: helmrepositories}
+  - {group: source.toolkit.fluxcd.io, version: v1, kind: HelmChart, plural: helmcharts}
+  - {group: source.toolkit.fluxcd.io, version: v1, kind: Bucket, plural: buckets}
+  - {group: kustomize.toolkit.fluxcd.io, version: v1, kind: Kustomization, plural: kustomizations}
+  - {group: helm.toolkit.fluxcd.io, version: v2, kind: HelmRelease, plural: helmreleases}
+  - {group: notification.toolkit.fluxcd.io, version: v1beta3, kind: Alert, plural: alerts}
+  - {group: notification.toolkit.fluxcd.io, version: v1beta3, kind: Provider, plural: providers}
+  - {group: notification.toolkit.fluxcd.io, version: v1, kind: Receiver, plural: receivers}
+  - {group: image.toolkit.fluxcd.io, version: v1, kind: ImageRepository, plural: imagerepositories}
+  - {group: image.toolkit.fluxcd.io, version: v1, kind: ImagePolicy, plural: imagepolicies}
+  - {group: image.toolkit.fluxcd.io, version: v1, kind: ImageUpdateAutomation, plural: imageupdateautomations}

@@ -1,7 +1,7 @@
 apiVersion: v2
 name: kube-state-metrics
 description: Kube State Metrics
-version: 0.2.0
+version: 0.3.0
 appVersion: "0.1.0"
 dependencies:
   - name: addon-lib

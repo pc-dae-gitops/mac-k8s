@@ -27,3 +27,39 @@ spec:
       imageRegistry: {{ .Values.mirrorRegistry }}
       {{- end }}
       imagePullSecrets: {{- include "addon.imagePullSecrets" . | nindent 8 }}
+    # Flux's gotk_resource_info, see fluxResources in values.yaml
+    {{- $groups := list }}
+    {{- $plurals := list }}
+    {{- range .Values.fluxResources }}
+    {{- $groups = append $groups .group }}
+    {{- $plurals = append $plurals .plural }}
+    {{- end }}
+    rbac:
+      extraRules:
+        - apiGroups: {{- $groups | uniq | sortAlpha | toYaml | nindent 12 }}
+          resources: {{- $plurals | uniq | sortAlpha | toYaml | nindent 12 }}
+          verbs: [list, watch]
+    customResourceState:
+      enabled: true
+      config:
+        spec:
+          resources:
+          {{- range .Values.fluxResources }}
+            - groupVersionKind:
+                group: {{ .group }}
+                version: {{ .version }}
+                kind: {{ .kind }}
+              metricNamePrefix: gotk
+              metrics:
+                - name: resource_info
+                  help: The current state of a Flux {{ .kind }}.
+                  each:
+                    type: Info
+                    info:
+                      labelsFromPath:
+                        name: [metadata, name]
+                  labelsFromPath:
+                    exported_namespace: [metadata, namespace]
+                    ready: [status, conditions, "[type=Ready]", status]
+                    suspended: [spec, suspend]
+          {{- end }}
