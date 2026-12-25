@@ -3,12 +3,12 @@
 # Checks the Claude agent's orchestration server and session store, issue #118: its pytest tests, in a virtual
 # environment, its Dockerfile with hadolint, its chart, local-cluster/apps/claude-orchestrator/chart, with helm lint,
 # helm template and kubeconform, that the config.json the chart renders is one the server loads, with its runnerPrefix,
-# local by default and aws when set, and its NetworkPolicy and image. Runs the agent's own session client, .github/actions/claude-agent/agent-session, against the server's
+# and queuedRerunMinutes, local by default and aws when set, and its NetworkPolicy and image. Runs the agent's own session client, .github/actions/claude-agent/agent-session, against the server's
 # session store, so the two agree on the API. Checks the image's version, images/claude-orchestrator/VERSION, is the
 # chart's imageTag and appVersion, and, given a base commit, that a change to the image raises it, with
 # bin/ci-arc-runner-version.sh. Installs hadolint and kubeconform with bin/ci-tools.sh. Needs python3, helm, yq and jq.
 # Usage: bin/ci-claude-orchestrator.sh [<base commit> [<head commit>]]
-# Version: 1.1
+# Version: 1.2
 
 set -euo pipefail
 
@@ -78,6 +78,7 @@ c = config.load(sys.argv[1])
 assert c.dry_run is True, "the chart must default to a dry run"
 assert c.data_dir == "/data" and c.listen_port == 8080
 assert c.runner_prefix == "local", "the chart must default to the kind cluster, runnerPrefix: local"
+assert c.queued_rerun_minutes == 10, "the chart must set queuedRerunMinutes, 10, issue #128"
 assert [(r.repo, r.namespace, r.merge) for r in c.repositories] == [
     ("pc-dae-gitops/mac-k8s", "claude-pc-dae-gitops-mac-k8s", True),
     ("pc-dae-voters/voters", "claude-pc-dae-voters-voters", False)], c.repositories

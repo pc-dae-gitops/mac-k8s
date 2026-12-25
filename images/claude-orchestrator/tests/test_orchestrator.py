@@ -28,7 +28,7 @@ def make(fake: FakeGitHub, dry=False, merge=False, **extra):
     if (("GET", f"{R}/actions/organization-variables")) not in fake.routes:
         variables(fake)
     clock = Clock(NOW)
-    return Orchestrator(config, lambda repo: fake.client(), State(None), clock), clock
+    return Orchestrator(config, lambda repo: fake.client(), State(None), clock, sleep=lambda seconds: None), clock
 
 
 def variables(fake: FakeGitHub, repository=None, organisation=None, status=200):
@@ -169,6 +169,135 @@ def test_a_run_its_status_comment_says_is_going_needs_no_notice():
     o, _ = make(fake)
     o.poll()
     assert fake.writes() == []
+
+
+# --- a run whose job GitHub leaves queued, issue #128
+
+
+def job(jid: int, name: str, status_: str = "queued", conclusion=None, created: str = "2026-12-22T11:00:10Z") -> dict:
+    return {"id": jid, "name": name, "status": status_, "conclusion": conclusion, "created_at": created}
+
+
+AUTHORISED = job(1, "claude / authorise", "completed", "success")
+HANDLED = status(10, 100, "2026-12-22T09:00:00Z", handled="2026-12-22T09:30:00Z")
+HUMAN = comment(11, "human", "2026-12-22T11:00:00Z", "Please")
+
+
+def held_back(fake, jobs, attempt=1, status_="queued", others=(), comments=()):
+    """A human's comment an hour ago, and its run 101 with these jobs."""
+    queued = run(101, status_=status_, conclusion=None, created="2026-12-22T11:00:05Z", attempt=attempt)
+    watched(fake, [HANDLED, HUMAN, *comments], [queued, *others])
+    fake.replace("GET", f"{R}/actions/runs/101/jobs", {"total_count": len(jobs), "jobs": list(jobs)})
+    return queued
+
+
+def test_a_run_queued_too_long_is_cancelled_and_rerun():
+    fake = FakeGitHub()
+    held_back(fake, [AUTHORISED, job(2, "claude / agent")])
+    fake.replace("GET", f"{R}/actions/runs/101", run(101, conclusion="cancelled", created="2026-12-22T11:00:05Z"))
+    o, _ = make(fake)
+    o.poll()
+    assert fake.writes() == [("POST", f"{R}/actions/runs/101/cancel", None),
+                             ("POST", f"{R}/actions/runs/101/rerun-failed-jobs", None)]
+
+    # The rerun, attempt 2, is queued afresh: under the limit, the notice says so, it isn't rerun again
+    fake.requests.clear()
+    held_back(fake, [AUTHORISED, job(3, "claude / agent", created="2026-12-22T11:55:00Z")], attempt=2)
+    o.poll()
+    [(method, path, body)] = fake.writes()
+    assert (method, path) == ("POST", f"{R}/issues/1/comments")
+    assert body["body"].startswith(NOTICE + "\n") and "queued, attempt 2" in body["body"]
+
+
+def test_a_run_still_cancelling_is_rerun_on_a_later_poll_not_nudged():
+    fake = FakeGitHub()
+    held_back(fake, [AUTHORISED, job(2, "claude / agent")])
+    cancelling = run(101, status_="in_progress", conclusion=None, created="2026-12-22T11:00:05Z")
+    fake.replace("GET", f"{R}/actions/runs/101", cancelling)
+    o, _ = make(fake)
+    o.poll()
+    assert fake.writes() == [("POST", f"{R}/actions/runs/101/cancel", None)]
+
+    # Listed as cancelled now, but rerun, not nudged
+    fake.requests.clear()
+    cancelled = run(101, conclusion="cancelled", created="2026-12-22T11:00:05Z")
+    watched(fake, [HANDLED, HUMAN], [cancelled])
+    fake.replace("GET", f"{R}/actions/runs/101", cancelled)
+    o.poll()
+    assert fake.writes() == [("POST", f"{R}/actions/runs/101/rerun-failed-jobs", None)]
+
+
+def test_a_queued_authorise_is_cancelled_and_the_agent_nudged_instead():
+    """A rerun of authorise would check the orchestrator's App, not the comment's author."""
+    fake = FakeGitHub()
+    held_back(fake, [job(1, "claude / authorise")])
+    cancelled = run(101, conclusion="cancelled", created="2026-12-22T11:00:05Z")
+    fake.replace("GET", f"{R}/actions/runs/101", cancelled)
+    o, _ = make(fake)
+    o.poll()
+    assert fake.writes() == [("POST", f"{R}/actions/runs/101/cancel", None)]
+
+    fake.requests.clear()
+    watched(fake, [HANDLED, HUMAN], [cancelled])
+    o.poll()
+    [body] = fake.comments()
+    assert body.startswith("<!-- claude-orchestrator: nudge comment-11 -->\n@claude, ")
+    assert not any(path.endswith("/rerun-failed-jobs") for _, path, _ in fake.writes())
+
+
+def test_a_run_rerun_max_reruns_times_gets_the_notice_saying_so():
+    fake = FakeGitHub()
+    held_back(fake, [AUTHORISED, job(2, "claude / agent")], attempt=3)
+    o, _ = make(fake)
+    o.poll()
+    [(method, path, body)] = fake.writes()
+    assert (method, path) == ("POST", f"{R}/issues/1/comments")
+    assert "queued, attempt 3" in body["body"]
+    assert "has been queued since 2026-12-22T11:00:10Z, in attempt 3" in body["body"]
+    assert "won't again" in body["body"] and "runner scale set" in body["body"]
+
+
+@pytest.mark.parametrize("jobs, status_, others", [
+    # Under the limit
+    ([AUTHORISED, job(2, "claude / agent", created="2026-12-22T11:55:00Z")], "queued", ()),
+    # The run in progress
+    ([AUTHORISED, job(2, "claude / agent", "in_progress")], "in_progress", ()),
+    # A job in progress, another queued, the run listed as queued
+    ([job(1, "claude / authorise", "in_progress"), job(2, "claude / agent")], "queued", ()),
+    # A job waiting for its concurrency group, another queued
+    ([AUTHORISED, job(2, "claude / agent", "pending"), job(3, "claude / other")], "queued", ()),
+    # Another run going for the item, in the same concurrency group, a rerun could cancel it
+    ([AUTHORISED, job(2, "claude / agent")], "queued",
+     (run(99, status_="in_progress", conclusion=None, created="2026-12-22T10:00:00Z"),)),
+])
+def test_a_run_not_held_back_is_left_alone(jobs, status_, others):
+    fake = FakeGitHub()
+    held_back(fake, jobs, status_=status_, others=others)
+    o, _ = make(fake)
+    o.poll()
+    [(method, path, body)] = fake.writes()
+    assert (method, path) == ("POST", f"{R}/issues/1/comments")
+    assert body["body"].startswith(NOTICE + "\n") and "won't again" not in body["body"]
+
+
+def test_queued_rerun_minutes_0_turns_it_off():
+    fake = FakeGitHub()
+    held_back(fake, [AUTHORISED, job(2, "claude / agent")])
+    o, _ = make(fake, queuedRerunMinutes=0)
+    o.poll()
+    assert [path for _, path, _ in fake.writes()] == [f"{R}/issues/1/comments"]
+
+
+def test_a_queued_run_in_a_dry_run_is_only_logged(caplog):
+    fake = FakeGitHub()
+    held_back(fake, [AUTHORISED, job(2, "claude / agent")])
+    o, _ = make(fake, dry=True)
+    with caplog.at_level("INFO"):
+        o.poll()
+        o.poll()
+    assert fake.writes() == []
+    lines = [m for m in caplog.messages if m.startswith("dry run, would cancel and rerun queued run 101 ")]
+    assert len(lines) == 1, caplog.messages
 
 
 # --- a failed run

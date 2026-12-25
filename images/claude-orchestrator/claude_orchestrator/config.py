@@ -54,6 +54,9 @@ class Config:
     # Comments older than this are left alone, so a first poll doesn't nudge about old conversations
     lookback_hours: int = 72
     max_reruns: int = 2
+    # How long an agent run's job can stay queued, with none of its jobs in progress, before it is cancelled and rerun,
+    # up to max_reruns attempts, e.g. when GitHub holds a job back from a runner scale set. 0 turns it off
+    queued_rerun_minutes: int = 10
     merge_wait_minutes: int = 60
     merge_watch_minutes: int = 60
     settle_polls: int = 4
@@ -103,6 +106,7 @@ _KEYS = {
     "nudgeAfterMinutes": "nudge_after_minutes",
     "lookbackHours": "lookback_hours",
     "maxReruns": "max_reruns",
+    "queuedRerunMinutes": "queued_rerun_minutes",
     "mergeWaitMinutes": "merge_wait_minutes",
     "mergeWatchMinutes": "merge_watch_minutes",
     "settlePolls": "settle_polls",
