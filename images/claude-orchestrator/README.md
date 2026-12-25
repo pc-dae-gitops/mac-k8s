@@ -66,6 +66,19 @@ open pull requests the agent opened:
    - When the agent's status comment says a run is going, there is nothing to do.
    - When a run of `claude.yaml` for it is queued, matched by its `display_title` and time, e.g. waiting for a runner,
      it posts one notice saying so, and edits that notice as things change rather than posting another.
+   - When that run has had a job queued for longer than `queuedRerunMinutes` (10 by default), with none of its jobs in
+     progress and no other run going for the issue or pull request, it cancels the run. Once it has cancelled, it
+     reruns the run's cancelled jobs, up to `maxReruns` attempts. GitHub sometimes holds a job back from a runner scale
+     set until another job arrives for it, see pc-dae-gitops/aws-eks-voters#156.
+     - `authorise` passed, so it isn't rerun and keeps its outputs. The rerun answers the same comment, authorised as
+       before.
+     - When `authorise` itself is the job queued, a rerun would authorise the orchestrator's App, not the comment's
+       author. So it only cancels the run, and the next poll nudges the agent, which starts a new run.
+     - It only acts when the run is the only one going for the issue or pull request, so the rerun can't replace a
+       newer run waiting in the agent job's `concurrency` group.
+     - After `maxReruns` attempts, the notice says the job is still queued, for a human to check the runner scale set.
+     - As it acts on a comment with no answer, it waits for `nudgeAfterMinutes` too. In a dry run, it logs
+       `dry run, would cancel and rerun queued run <id> ...`.
    - When there is no run, it posts a **nudge**: a comment that mentions `@claude`, which starts the agent. It nudges
      once per comment. After that, a human takes it from there.
 2. **A run that ended early.** The agent's status comment says it is working, but its workflow run failed, timed out
@@ -134,7 +147,8 @@ The chart's `config` values become `/etc/claude-orchestrator/config.json`. The m
 | `repositories` | `[]` | `{repo, namespace, serviceAccount: claude-runner-sa, watch: true, merge: false}` for each repository. `namespace` is its Claude agent runner scale set's |
 | `pollSeconds`, `mergePollSeconds` | `300`, `60` | How often it polls, and how often it moves merges in progress on |
 | `nudgeAfterMinutes`, `lookbackHours` | `15`, `72` | How long a comment can go unanswered, and how far back it looks |
-| `maxReruns`, `mergeWaitMinutes`, `mergeWatchMinutes` | `2`, `60`, `60` | As the merge job's inputs |
+| `maxReruns`, `mergeWaitMinutes`, `mergeWatchMinutes` | `2`, `60`, `60` | As the merge job's inputs. `maxReruns` also caps the reruns of a queued run |
+| `queuedRerunMinutes` | `10` | How long the agent's run for an unanswered comment can have a job queued before it is cancelled and rerun. `0` turns it off |
 
 The App's ID and private key come from the `claude-orchestrator-github-app` Secret, in its `github_app_id` and
 `github_app_private_key` keys. It needs no installation IDs, as it looks each repository's installation up with the

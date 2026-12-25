@@ -7,7 +7,7 @@
 # Docker Hub when it merges.
 image: ""
 imageRepository: paulcarltondae/claude-orchestrator
-imageTag: 0.2.0
+imageTag: 0.3.0
 # Optional pull secret. If empty, global.corp.imagePullSecretName is used when supplied by the parent release.
 imagePullSecretName: ""
 
@@ -60,6 +60,11 @@ config:
   nudgeAfterMinutes: 15
   lookbackHours: 72
   maxReruns: 2
+  # How long the agent's run for an unanswered comment can have a job queued, with none in progress and no other run
+  # going for the issue or pull request, before the server cancels it and reruns its cancelled jobs, up to maxReruns
+  # attempts. GitHub sometimes holds a job back from a runner scale set until another job arrives for it, issue #128.
+  # When authorise is the job queued, it cancels the run and nudges the agent instead. 0 turns it off
+  queuedRerunMinutes: 10
   mergeWaitMinutes: 60
   mergeWatchMinutes: 60
   sessionAudience: claude-session-store

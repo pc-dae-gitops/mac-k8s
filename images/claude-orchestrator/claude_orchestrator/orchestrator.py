@@ -4,7 +4,9 @@ Each poll, for every open issue with the agent's label and every open pull reque
 
 - a human's comment newer than the agent's last status comment's handled-through time, older than nudge_after_minutes:
   when an agent run for it is queued or running, one notice says so, edited, not reposted. When there's none, a nudge,
-  a comment mentioning the trigger phrase, starts the agent, once per comment
+  a comment mentioning the trigger phrase, starts the agent, once per comment. When that run's job has been queued
+  longer than queued_rerun_minutes, and it is the item's only run going, it is cancelled and its cancelled jobs rerun,
+  up to max_reruns, as GitHub sometimes holds a job back from a runner scale set until another job arrives for it
 - a run whose status comment says the agent is working, but whose workflow run failed or was cancelled: rerun its
   failed jobs, up to max_reruns, then a nudge
 - for a repository with merge on, a pull request from the agent's branches approved by a human with write access:
@@ -89,11 +91,15 @@ class State:
 
 class Orchestrator:
     def __init__(self, config: Config, client: Callable[[str], GitHub], state: State,
-                 clock: Callable[[], float] = time.time):
+                 clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep):
         self.config = config
         self.client = client
         self.state = state
         self.clock = clock
+        self.sleep = sleep
+        # The queued runs it cancelled, by repo#number, {run id: (attempt, rerun)}, to rerun once they finish
+        # cancelling, see rerun_queued
+        self._cancelled: Dict[str, Dict[int, tuple]] = {}
         self.transient = re.compile(config.transient_pattern, re.IGNORECASE)
         self.actions: List[str] = []  # what it did, or would do in dry-run mode, for the tests and the log
         self._permissions: Dict[str, str] = {}
@@ -290,6 +296,10 @@ class Orchestrator:
                 and (c.get("body") or "").startswith(MARKER)]
         now = self.clock()
         self.check_failed_runs(gh, repo, number, statuses, runs, mine)
+        if self.rerun_cancelled(gh, repo, number):
+            # A queued run it cancelled is still cancelling, or was just rerun, which the runs listed before don't show.
+            # It is rerun, not nudged
+            return
 
         handled = max((s["handled"] for s in statuses if s["handled"]), default="")
         since = max(handled, iso(now - self.config.lookback_hours * 3600))
@@ -310,9 +320,20 @@ class Orchestrator:
             return
         active = self.active_runs(gh, repo, item, runs, first["at"])
         if active:
-            links = ", ".join(f"[{r.get('status', 'running').replace('_', ' ')}]({r['html_url']})" for r in active)
+            stuck = self.queued_too_long(gh, repo, item, active, runs)
+            if stuck and self.rerun_queued(gh, repo, number, stuck):
+                return
+            links = ", ".join(self.run_link(r) for r in active)
             text = (f"The Claude agent has a run for the comments since {handled or 'the start'}: {links}. "
                     f"It answers them when that run gets to them.")
+            if stuck:
+                attempt = int(stuck["run"].get("run_attempt") or 1)
+                why = (f"in attempt {attempt}, after the orchestration server cancelled and reran it, so it won't "
+                       f"again" if attempt > self.config.max_reruns else "and the orchestration server couldn't "
+                       f"cancel it")
+                text += (f" Its job {stuck['job'].get('name', '')} has been queued since "
+                         f"{stuck['job'].get('created_at')}, {why}. A human may need to check the runner scale set, "
+                         f"or cancel the run and mention the agent again.")
             self.edit_notice(gh, repo, number, notice, text)
             return
         key = f"nudge {first['id']}"
@@ -355,6 +376,103 @@ class Orchestrator:
                     and parse_time(r.get("created_at")) >= since_ts):
                 active[r["id"]] = r
         return [active[k] for k in sorted(active)]
+
+    @staticmethod
+    def run_link(r: Dict) -> str:
+        attempt = int(r.get("run_attempt") or 1)
+        label = r.get("status", "running").replace("_", " ") + (f", attempt {attempt}" if attempt > 1 else "")
+        return f"[{label}]({r['html_url']})"
+
+    # --- a run whose job GitHub leaves queued, issue #128
+
+    def queued_too_long(self, gh, repo, item, active: List[Dict], runs) -> Optional[Dict]:
+        """The item's one run going, when a job of it has been queued longer than queued_rerun_minutes and none is in
+        progress, as {run, job}. None when there is another run going for the item, as rerunning the one in its
+        concurrency group could cancel the newer one, or a job is in progress, waiting or pending, e.g. for its
+        concurrency group or an environment, or when the run's jobs can't be read."""
+        if self.config.queued_rerun_minutes <= 0 or len(active) != 1:
+            return None
+        r = active[0]
+        if r.get("status") != "queued":
+            return None
+        # Any of the agent's runs going for the item, not only those since the comment
+        if any(o["id"] != r["id"] and o.get("status") != "completed" and o.get("display_title") == item.get("title")
+               for o in runs.values()):
+            return None
+        try:
+            jobs = gh.paginate(f"/repos/{repo}/actions/runs/{r['id']}/jobs", {"filter": "latest"}, key="jobs")
+        except GitHubError as e:
+            log.warning("couldn't read run %s's jobs on %s: %s", r["id"], repo, e)
+            return None
+        if any(j.get("status") not in ("queued", "completed") for j in jobs):
+            return None
+        limit = self.clock() - self.config.queued_rerun_minutes * 60
+        queued = [j for j in jobs if j.get("status") == "queued" and 0 < parse_time(j.get("created_at")) <= limit]
+        if not queued:
+            return None
+        return {"run": r, "job": min(queued, key=lambda j: j.get("created_at") or ""), "jobs": jobs}
+
+    def rerun_queued(self, gh, repo, number, stuck: Dict) -> bool:
+        """Cancels a run GitHub has left queued and reruns its cancelled jobs. The jobs that passed, authorise, keep
+        their outputs, so the rerun is the same run, for the same comment, authorised as before. When no job has passed,
+        e.g. authorise is the one queued, a rerun would authorise the orchestrator's App, not the comment's author, so
+        it is only cancelled, and the next poll nudges the agent, which starts a new run. False when it has been rerun
+        max_reruns times already, or can't be cancelled."""
+        r, job = stuck["run"], stuck["job"]
+        attempt = int(r.get("run_attempt") or 1)
+        if attempt > self.config.max_reruns:
+            return False
+        rerun = any(j.get("conclusion") == "success" for j in stuck["jobs"])
+        what = "cancel and rerun" if rerun else "cancel, for a nudge to replace,"
+        try:
+            self._act(f"{what} queued run {r['id']} on {repo}#{number}, attempt {attempt}, its job "
+                      f"{job.get('name', '')} queued since {job.get('created_at')}",
+                      gh.send, "POST", f"/repos/{repo}/actions/runs/{r['id']}/cancel")
+        except GitHubError as e:
+            log.warning("couldn't cancel %s's queued run %s: %s", repo, r["id"], e)
+            return False
+        if self.config.dry_run:
+            return True
+        self._cancelled.setdefault(f"{repo}#{number}".lower(), {})[r["id"]] = (attempt, rerun)
+        # Cancelling a run with no runner takes seconds, rerun it now if it has, else on a later poll
+        for _ in range(6):
+            self.sleep(5)
+            if self.rerun_cancelled(gh, repo, number) != "cancelling":
+                break
+        return True
+
+    def rerun_cancelled(self, gh, repo, number) -> str:
+        """Reruns the item's runs it cancelled, once they have finished cancelling: "cancelling" while one still is,
+        "reran" when it reran one, else "". A restart forgets them, the comment is nudged instead, which starts a new
+        run."""
+        key = f"{repo}#{number}".lower()
+        cancelling = False
+        reran = False
+        for run_id, (attempt, rerun) in list(self._cancelled.get(key, {}).items()):
+            try:
+                r = gh.get(f"/repos/{repo}/actions/runs/{run_id}")
+            except GitHubError as e:
+                log.warning("couldn't read %s's cancelled run %s: %s", repo, run_id, e)
+                cancelling = True
+                continue
+            if int(r.get("run_attempt") or 1) != attempt:
+                del self._cancelled[key][run_id]  # rerun already, e.g. by a human
+                continue
+            if r.get("status") != "completed":
+                cancelling = True
+                continue
+            del self._cancelled[key][run_id]
+            if not rerun:
+                continue
+            try:
+                self._act(f"rerun {repo}'s cancelled queued run {run_id}, after attempt {attempt}",
+                          gh.send, "POST", f"/repos/{repo}/actions/runs/{run_id}/rerun-failed-jobs")
+                reran = True
+            except GitHubError as e:
+                log.warning("couldn't rerun %s's cancelled run %s, the comment is nudged instead: %s", repo, run_id, e)
+        if not self._cancelled.get(key):
+            self._cancelled.pop(key, None)
+        return "cancelling" if cancelling else "reran" if reran else ""
 
     def check_failed_runs(self, gh, repo, number, statuses, runs, mine) -> None:
         """A status comment with no handled-through time, whose run failed: its finish step never ran."""
