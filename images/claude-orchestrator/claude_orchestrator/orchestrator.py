@@ -521,7 +521,8 @@ class Orchestrator:
 
     def check_conflict(self, gh: GitHub, repo: str, pull: Dict, runs: Dict[int, Dict]) -> None:
         """Nudges the agent to rebase a pull request from its branches that conflicts with its base branch, once per
-        head and base commit pair, when no agent run is going for it. GitHub reports mergeable null while it works it
+        head and base commit pair, when no agent run is going for it, and not again for a new base commit while the
+        agent's answer to an earlier nudge for the same head waits on a human, see waiting_on_human. GitHub reports mergeable null while it works it
         out, the next poll looks again. Stops a merge in progress for it, as the rebase changes its head, so the
         approval no longer matches it."""
         number = pull["number"]
@@ -553,7 +554,11 @@ class Orchestrator:
                         and merge.get("dry", False) == self.config.dry_run)
         key = f"nudge conflict {head_sha[:12]}-{base_sha[:12]}"
         nudged = any(c["body"].startswith(f"{MARKER}: {key} -->") for c in mine)
-        if not nudged and not self.agent_busy(gh, repo, pull, comments, runs):
+        waiting = not nudged and self.waiting_on_human(gh, repo, pull, head_sha, comments, mine)
+        if waiting:
+            log.debug("%s#%s: the agent answered the conflict nudge for head %s and no human has replied since, "
+                      "not nudging again", repo, number, head_sha[:12])
+        if not nudged and not waiting and not self.agent_busy(gh, repo, pull, comments, runs):
             text = (f"#{number} conflicts with `{base_ref}`, its head {head_sha[:12]} with `{base_ref}` at "
                     f"{base_sha[:12]}, and no agent run is queued for it. Fetch, rebase the branch on "
                     f"`origin/{base_ref}`, resolve the conflicts keeping both sides' intent, build and test again, "
@@ -572,6 +577,26 @@ class Orchestrator:
                          f"once it has.")
             merge["phase"] = "failed"
             self.state.save()
+
+    def waiting_on_human(self, gh: GitHub, repo: str, pull: Dict, head_sha: str, comments: List[Dict],
+                         mine: List[Dict]) -> bool:
+        """Whether a conflicting pull request waits on a human, issue #139: the orchestrator nudged the agent about a
+        conflict on this head, the agent commented after the last such nudge, e.g. to ask a human to decide, and no
+        human has commented or reviewed since. A new base commit alone then doesn't nudge it again, the run could only
+        repeat its answer. A human's reply, or a new head, does."""
+        prefix = f"{MARKER}: nudge conflict {head_sha[:12]}-"
+        earlier = [c["created_at"] for c in mine if c["body"].startswith(prefix) and c.get("created_at")]
+        if not earlier:
+            return False
+        last_nudge = max(earlier)
+        replies = [c["created_at"] for c in comments
+                   if c["user"]["login"] == self.config.agent_bot and (c.get("created_at") or "") > last_nudge
+                   and not (c.get("body") or "").startswith(STATUS_MARKER)]
+        if not replies:
+            return False
+        last_reply = max(replies)
+        item = {"number": pull["number"], "pull_request": pull.get("html_url") or True}
+        return not any(c["at"] > last_reply for c in self.human_comments(gh, repo, item, comments))
 
     def agent_busy(self, gh: GitHub, repo: str, pull: Dict, comments: List[Dict], runs: Dict[int, Dict]) -> bool:
         """Whether an agent run is going or queued for the pull request, by its status comments or its title."""
