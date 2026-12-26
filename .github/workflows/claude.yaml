@@ -1,6 +1,9 @@
 # The Claude agent, see the Claude agent section of pc-dae-gitops/mac-k8s's README. Mention @claude in an issue or pull
 # request comment, or open an issue, and the agent answers with a comment or makes the change with a pull request. A
-# human reviews and approves its pull requests, it can't merge them itself
+# human reviews and approves its pull requests, it can't merge them itself. The Claude orchestration server, the
+# claude-orchestrator app in pc-dae-gitops/aws-eks-voters, merges them once approved, not the agent's merge job, so
+# merge-on-approval is false: the two must never both merge, see images/claude-orchestrator/README.md, "Switching a
+# repository's merges over"
 name: Claude agent
 
 on:
@@ -19,6 +22,8 @@ permissions:
 jobs:
   claude:
     uses: pc-dae-gitops/mac-k8s/.github/workflows/claude-agent.yaml@main
+    with:
+      merge-on-approval: false
     # Explicitly, secrets: inherit only passes secrets to a reusable workflow in the caller's organisation
     secrets:
       CLAUDE_AGENT_APP_ID: ${{ secrets.CLAUDE_AGENT_APP_ID }}
