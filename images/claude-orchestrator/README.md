@@ -105,7 +105,11 @@ open pull requests the agent opened:
    - When no agent run is going or queued for it, by its status comments or a `claude.yaml` run with its title, it
      nudges the agent to rebase on the base branch and resolve the conflicts.
    - It nudges once per head and base commit pair, its marker `nudge conflict <head>-<base>`, so it doesn't repeat
-     each poll. When the base branch moves on and it conflicts again, it nudges again.
+     each poll. When the base branch moves on and it conflicts again, it nudges again, unless the agent has already
+     answered a nudge for the same head: a comment of the agent's, not its status comment or a report between agents,
+     after the latest `nudge conflict <head>-` comment. The agent answered without rebasing, e.g. as a human must
+     decide what happens to the pull request, and a new base commit doesn't change that, so it nudges again only when
+     the head changes, issue #140. A merge in progress for it is still stopped, with a nudge, as it was approved since.
    - When it was approved, the nudge asks the agent to say a human must approve it again, as the rebase changes its
      head. A merge in progress for it is stopped with a notice, rather than waiting for checks it can't merge after.
    - In a dry run, it logs `dry run, would nudge <repo>#<number> to resolve conflicts with <base> at <sha>`.

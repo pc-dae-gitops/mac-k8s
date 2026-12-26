@@ -15,8 +15,9 @@ Each poll, for every open issue with the agent's label and every open pull reque
   the runs on the default branch, raising an issue for the agent when one fails, and report the merge on the issues the
   closed issues were raised from
 - a pull request from the agent's branches that conflicts with its base branch, and has no agent run going for it: a
-  nudge asking the agent to rebase and resolve the conflicts, once per head and base commit pair, issue #135. A merge
-  in progress for its approval is stopped, as the rebase needs a new approval
+  nudge asking the agent to rebase and resolve the conflicts, once per head and base commit pair, issue #135, and not
+  again for a new base once the agent has answered a nudge for the same head, issue #140. A merge in progress for its
+  approval is stopped, as the rebase needs a new approval
 
 Every comment it posts starts with a <!-- claude-orchestrator marker. Only nudges mention the trigger phrase, so
 claude-agent.yaml's authorise ignores every other comment of the orchestrator's App. Most state is GitHub's markers,
@@ -521,7 +522,8 @@ class Orchestrator:
 
     def check_conflict(self, gh: GitHub, repo: str, pull: Dict, runs: Dict[int, Dict]) -> None:
         """Nudges the agent to rebase a pull request from its branches that conflicts with its base branch, once per
-        head and base commit pair, when no agent run is going for it. GitHub reports mergeable null while it works it
+        head and base commit pair, when no agent run is going for it, and not again for a new base once the agent has
+        answered a nudge for the same head, issue #140. GitHub reports mergeable null while it works it
         out, the next poll looks again. Stops a merge in progress for it, as the rebase changes its head, so the
         approval no longer matches it."""
         number = pull["number"]
@@ -553,6 +555,13 @@ class Orchestrator:
                         and merge.get("dry", False) == self.config.dry_run)
         key = f"nudge conflict {head_sha[:12]}-{base_sha[:12]}"
         nudged = any(c["body"].startswith(f"{MARKER}: {key} -->") for c in mine)
+        if not nudged and not stopping and self.conflict_answered(comments, mine, head_sha):
+            # The agent answered a nudge for this head without rebasing it, e.g. as a human must decide what happens
+            # to it, issue #140. A new base commit doesn't change that answer, a new head nudges again. A merge in
+            # progress is still stopped, with a nudge, as a human has approved it since
+            log.debug("%s#%s: the agent answered the conflict nudge for head %s, not nudging again for %s",
+                      repo, number, head_sha[:12], base_sha[:12])
+            return
         if not nudged and not self.agent_busy(gh, repo, pull, comments, runs):
             text = (f"#{number} conflicts with `{base_ref}`, its head {head_sha[:12]} with `{base_ref}` at "
                     f"{base_sha[:12]}, and no agent run is queued for it. Fetch, rebase the branch on "
@@ -572,6 +581,18 @@ class Orchestrator:
                          f"once it has.")
             merge["phase"] = "failed"
             self.state.save()
+
+    def conflict_answered(self, comments: List[Dict], mine: List[Dict], head_sha: str) -> bool:
+        """Whether the agent has commented since the latest conflict nudge for the head, whatever its base, issue #140.
+        Its status comments and reports between agents aren't answers."""
+        prefix = f"{MARKER}: nudge conflict {head_sha[:12]}-"
+        nudges = [c for c in mine if c["body"].startswith(prefix)]
+        if not nudges:
+            return False
+        last = max(nudges, key=lambda c: c["id"])
+        return any(c["id"] > last["id"] and c["user"]["login"] == self.config.agent_bot
+                   and not (c.get("body") or "").startswith((STATUS_MARKER, "<!-- claude-agent-report"))
+                   for c in comments)
 
     def agent_busy(self, gh: GitHub, repo: str, pull: Dict, comments: List[Dict], runs: Dict[int, Dict]) -> bool:
         """Whether an agent run is going or queued for the pull request, by its status comments or its title."""

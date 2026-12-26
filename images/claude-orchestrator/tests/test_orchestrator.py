@@ -351,9 +351,9 @@ def test_a_running_or_finished_run_isnt_rerun():
 BASE_SHA = "c" * 40
 
 
-def conflicting_pull(fake: FakeGitHub, mergeable=False, base=BASE_SHA, comments=(), runs=(), reviews=()):
+def conflicting_pull(fake: FakeGitHub, mergeable=False, base=BASE_SHA, comments=(), runs=(), reviews=(), head=SHA):
     pull = {"number": 5, "title": "Fix", "user": user(AGENT, "Bot"), "state": "open", "merged": False,
-            "head": {"ref": "claude/issue-1-fix", "sha": SHA, "repo": {"full_name": REPO}},
+            "head": {"ref": "claude/issue-1-fix", "sha": head, "repo": {"full_name": REPO}},
             "base": {"ref": "main", "sha": "d" * 40}, "html_url": f"https://github.com/{REPO}/pull/5"}
     full = dict(pull, mergeable=mergeable,
                 mergeable_state={False: "dirty", True: "clean", None: "unknown"}[mergeable])
@@ -391,6 +391,46 @@ def test_a_conflicting_pull_request_gets_one_nudge_per_head_and_base():
     o.poll()
     [again] = fake.comments()
     assert again.startswith(f"<!-- claude-orchestrator: nudge conflict {SHA[:12]}-{'e' * 12} -->\n@claude, ")
+
+
+def test_a_conflict_the_agent_answered_isnt_nudged_again_until_the_head_changes():
+    # Issue #140: the agent answered the nudge for head H with base B1 without rebasing, e.g. a human must close it
+    fake = FakeGitHub()
+    conflicting_pull(fake)
+    o, _ = make(fake)
+    o.poll()
+    [body] = fake.comments()
+    nudge = comment(20, ORCHESTRATOR, "2026-12-22T12:00:00Z", body, "Bot")
+    started = status(21, 100, "2026-12-22T12:01:00Z", handled="2026-12-22T12:05:00Z")
+    report = comment(22, AGENT, "2026-12-22T12:02:00Z", "<!-- claude-agent-report -->\nmerged", "Bot")
+
+    # Only its status comment and a report since the nudge: not an answer, B2 is nudged
+    fake.requests.clear()
+    conflicting_pull(fake, base="e" * 40, comments=[nudge, started, report])
+    o.poll()
+    [again] = fake.comments()
+    assert again.startswith(f"<!-- claude-orchestrator: nudge conflict {SHA[:12]}-{'e' * 12} -->")
+
+    # The agent answered the nudge: B2 with the same head isn't nudged
+    answer = comment(23, AGENT, "2026-12-22T12:03:00Z", "A human must close this pull request.", "Bot")
+    fake.requests.clear()
+    conflicting_pull(fake, base="e" * 40, comments=[nudge, started, answer])
+    o.poll()
+    assert fake.writes() == []
+
+    # A human's comment isn't the agent's answer
+    human = comment(23, "human", "2026-12-22T12:03:00Z", "Why?")
+    conflicting_pull(fake, base="e" * 40, comments=[nudge, started, human])
+    o.poll()
+    assert len(fake.comments()) == 1
+    fake.requests.clear()
+
+    # A new head H2 with B2 is nudged
+    head2 = "f" * 40
+    conflicting_pull(fake, base="e" * 40, comments=[nudge, started, answer], head=head2)
+    o.poll()
+    [h2] = fake.comments()
+    assert h2.startswith(f"<!-- claude-orchestrator: nudge conflict {head2[:12]}-{'e' * 12} -->\n@claude, ")
 
 
 def test_a_pull_request_that_doesnt_conflict_isnt_nudged():
