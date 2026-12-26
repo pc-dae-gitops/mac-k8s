@@ -7,7 +7,7 @@
 # Docker Hub when it merges.
 image: ""
 imageRepository: paulcarltondae/claude-orchestrator
-imageTag: 0.3.0
+imageTag: 0.4.0
 # Optional pull secret. If empty, global.corp.imagePullSecretName is used when supplied by the parent release.
 imagePullSecretName: ""
 

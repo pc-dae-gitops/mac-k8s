@@ -93,6 +93,16 @@ open pull requests the agent opened:
    - watches the runs on the default branch and, when one fails, raises an issue labelled `claude` for the agent
    - reports the merge on the issue each closed issue was raised from, its `<!-- claude-origin -->` marker
    When a check still fails after reruns, it nudges the agent on the pull request.
+4. **A pull request with merge conflicts, for a repository with `watch` on.** This is a pull request from the agent's
+   `claude/` branches, approved or not, that GitHub reports `mergeable: false` for, i.e. `CONFLICTING`.
+   - When GitHub is still working it out, `mergeable: null`, i.e. `UNKNOWN`, it looks again on the next poll.
+   - When no agent run is going or queued for it, by its status comments or a `claude.yaml` run with its title, it
+     nudges the agent to rebase on the base branch and resolve the conflicts.
+   - It nudges once per head and base commit pair, its marker `nudge conflict <head>-<base>`, so it doesn't repeat
+     each poll. When the base branch moves on and it conflicts again, it nudges again.
+   - When it was approved, the nudge asks the agent to say a human must approve it again, as the rebase changes its
+     head. A merge in progress for it is stopped with a notice, rather than waiting for checks it can't merge after.
+   - In a dry run, it logs `dry run, would nudge <repo>#<number> to resolve conflicts with <base> at <sha>`.
 
 The merges in progress are kept in `/data/state.json`, so a restart carries on. Everything else comes from GitHub's
 markers each poll. The GET requests are conditional on their last ETag, so the repeated polls barely touch the rate
