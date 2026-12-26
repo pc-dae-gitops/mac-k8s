@@ -106,6 +106,9 @@ open pull requests the agent opened:
      nudges the agent to rebase on the base branch and resolve the conflicts.
    - It nudges once per head and base commit pair, its marker `nudge conflict <head>-<base>`, so it doesn't repeat
      each poll. When the base branch moves on and it conflicts again, it nudges again.
+   - But when the agent answered an earlier conflict nudge for the same head, e.g. to ask a human to decide, and no
+     human has commented or reviewed since, the pull request is waiting on a human, so a new base commit alone doesn't
+     nudge it again, issue #139. A human's reply, or a new head commit, does. Its status comment alone isn't an answer.
    - When it was approved, the nudge asks the agent to say a human must approve it again, as the rebase changes its
      head. A merge in progress for it is stopped with a notice, rather than waiting for checks it can't merge after.
    - In a dry run, it logs `dry run, would nudge <repo>#<number> to resolve conflicts with <base> at <sha>`.

@@ -351,9 +351,9 @@ def test_a_running_or_finished_run_isnt_rerun():
 BASE_SHA = "c" * 40
 
 
-def conflicting_pull(fake: FakeGitHub, mergeable=False, base=BASE_SHA, comments=(), runs=(), reviews=()):
+def conflicting_pull(fake: FakeGitHub, mergeable=False, base=BASE_SHA, comments=(), runs=(), reviews=(), head=SHA):
     pull = {"number": 5, "title": "Fix", "user": user(AGENT, "Bot"), "state": "open", "merged": False,
-            "head": {"ref": "claude/issue-1-fix", "sha": SHA, "repo": {"full_name": REPO}},
+            "head": {"ref": "claude/issue-1-fix", "sha": head, "repo": {"full_name": REPO}},
             "base": {"ref": "main", "sha": "d" * 40}, "html_url": f"https://github.com/{REPO}/pull/5"}
     full = dict(pull, mergeable=mergeable,
                 mergeable_state={False: "dirty", True: "clean", None: "unknown"}[mergeable])
@@ -391,6 +391,72 @@ def test_a_conflicting_pull_request_gets_one_nudge_per_head_and_base():
     o.poll()
     [again] = fake.comments()
     assert again.startswith(f"<!-- claude-orchestrator: nudge conflict {SHA[:12]}-{'e' * 12} -->\n@claude, ")
+
+
+def waiting_comments(human_after_reply=False, human_before_reply=False):
+    """A conflict nudge for SHA at BASE_SHA, the agent's status comment and its answer asking a human to decide, issue
+    #139, and optionally a human's comment before or after that answer."""
+    body = (f"<!-- claude-orchestrator: nudge conflict {SHA[:12]}-{BASE_SHA[:12]} -->\n@claude, #5 conflicts with "
+            f"`main`.")
+    found = [comment(20, ORCHESTRATOR, "2026-12-22T10:00:00Z", body, "Bot"),
+             status(21, 100, "2026-12-22T10:01:00Z", handled="2026-12-22T10:20:00Z")]
+    if human_before_reply:
+        found.append(comment(22, "human", "2026-12-22T10:05:00Z", "Why does it conflict?"))
+    found.append(comment(23, AGENT, "2026-12-22T10:10:00Z", "@human, both sides set the Loki resources, should I "
+                                                            "close this pull request?", "Bot"))
+    if human_after_reply:
+        found.append(comment(24, "human", "2026-12-22T11:00:00Z", "Keep both, rebase it"))
+    return found
+
+
+@pytest.mark.parametrize("human_after_reply, human_before_reply, review, nudged", [
+    # The agent answered the nudge, no human since: a new base alone doesn't nudge again
+    (False, False, None, False),
+    # A human commented before the agent's answer, which answered it: still waiting
+    (False, True, None, False),
+    # A human replied after the agent's answer: nudged
+    (True, False, None, True),
+    # A human's review asking for changes after the agent's answer: nudged
+    (False, False, "CHANGES_REQUESTED", True),
+])
+def test_a_conflict_waiting_on_a_human_isnt_nudged_for_a_new_base(human_after_reply, human_before_reply, review,
+                                                                   nudged):
+    fake = FakeGitHub()
+    reviews = []
+    if review:
+        reviews = [{"id": 71, "user": user("human"), "state": review, "commit_id": SHA, "body": "Keep both sides",
+                    "submitted_at": "2026-12-22T11:00:00Z", "html_url": "r71"}]
+    conflicting_pull(fake, base="e" * 40, comments=waiting_comments(human_after_reply, human_before_reply),
+                     runs=[run(100, created="2026-12-22T10:01:00Z")], reviews=reviews)
+    o, _ = make(fake)
+    o.poll()
+    if nudged:
+        [body] = fake.comments()
+        assert body.startswith(f"<!-- claude-orchestrator: nudge conflict {SHA[:12]}-{'e' * 12} -->\n@claude, ")
+    else:
+        assert fake.writes() == []
+
+
+def test_a_conflict_on_a_new_head_is_nudged_though_the_old_head_waited_on_a_human():
+    fake = FakeGitHub()
+    new_head = "f" * 40
+    conflicting_pull(fake, comments=waiting_comments(), runs=[run(100, created="2026-12-22T10:01:00Z")],
+                     head=new_head)
+    o, _ = make(fake)
+    o.poll()
+    [body] = fake.comments()
+    assert body.startswith(f"<!-- claude-orchestrator: nudge conflict {new_head[:12]}-{BASE_SHA[:12]} -->\n@claude, ")
+
+
+def test_a_conflict_nudge_the_agent_didnt_answer_is_repeated_for_a_new_base():
+    fake = FakeGitHub()
+    # Only the run's status comment, no answer, e.g. the run failed: a new base nudges again, as before
+    found = [c for c in waiting_comments() if c["id"] != 23]
+    conflicting_pull(fake, base="e" * 40, comments=found, runs=[run(100, created="2026-12-22T10:01:00Z")])
+    o, _ = make(fake)
+    o.poll()
+    [body] = fake.comments()
+    assert body.startswith(f"<!-- claude-orchestrator: nudge conflict {SHA[:12]}-{'e' * 12} -->\n@claude, ")
 
 
 def test_a_pull_request_that_doesnt_conflict_isnt_nudged():
