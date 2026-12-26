@@ -14,6 +14,9 @@ Each poll, for every open issue with the agent's label and every open pull reque
   workflow run on the approved commit, rerunning transient failures, merge with the approved commit as the head, watch
   the runs on the default branch, raising an issue for the agent when one fails, and report the merge on the issues the
   closed issues were raised from
+- a pull request from the agent's branches that conflicts with its base branch, and has no agent run going for it: a
+  nudge asking the agent to rebase and resolve the conflicts, once per head and base commit pair, issue #135. A merge
+  in progress for its approval is stopped, as the rebase needs a new approval
 
 Every comment it posts starts with a <!-- claude-orchestrator marker. Only nudges mention the trigger phrase, so
 claude-agent.yaml's authorise ignores every other comment of the orchestrator's App. Most state is GitHub's markers,
@@ -125,13 +128,14 @@ class Orchestrator:
         phrase = self.config.trigger_phrase
         return body.replace(phrase, phrase[0] + "​" + phrase[1:])
 
-    def comment(self, gh: GitHub, repo: str, number: int, kind: str, text: str):
+    def comment(self, gh: GitHub, repo: str, number: int, kind: str, text: str, description: Optional[str] = None):
         """Posts a comment starting with <!-- claude-orchestrator: <kind> -->. Only a nudge or a report, kind
-        "nudge ..." or "report ...", mentions the trigger phrase, it starts the agent, anything else has it broken up."""
+        "nudge ..." or "report ...", mentions the trigger phrase, it starts the agent, anything else has it broken up.
+        description is what is logged, by default which comment it posts."""
         nudge = kind.split(" ", 1)[0] in ("nudge", "report")
         body = f"{MARKER}: {kind} -->\n"
         body += f"{self.config.trigger_phrase}, {text}" if nudge else self.safe(text)
-        return self._act(f"comment on {repo}#{number}: {kind}", gh.send, "POST",
+        return self._act(description or f"comment on {repo}#{number}: {kind}", gh.send, "POST",
                          f"/repos/{repo}/issues/{number}/comments", {"body": body})
 
     # --- reading
@@ -287,6 +291,13 @@ class Orchestrator:
                     self.check_approval(gh, repo, p)
                 except Exception:  # noqa: BLE001
                     log.exception("checking %s#%s's approval failed", repo, p["number"])
+        if repository.watch:
+            # After the approvals, so a merge in progress for a conflicting pull request is stopped
+            for p in pulls:
+                try:
+                    self.check_conflict(gh, repo, p, runs)
+                except Exception:  # noqa: BLE001
+                    log.exception("checking %s#%s for conflicts failed", repo, p["number"])
 
     def check_item(self, gh: GitHub, repo: str, item: Dict, runs: Dict[int, Dict]) -> None:
         number = item["number"]
@@ -501,6 +512,79 @@ class Orchestrator:
                          f"your [run]({r['html_url']}) on #{number} ended, {r['conclusion']}, after {attempt} attempts, "
                          f"before it finished its work. Read the conversation, carry on with what it was doing, and "
                          f"answer the comments from humans since your last reply.")
+
+    # --- a pull request that conflicts with its base branch, issue #135
+
+    def check_conflict(self, gh: GitHub, repo: str, pull: Dict, runs: Dict[int, Dict]) -> None:
+        """Nudges the agent to rebase a pull request from its branches that conflicts with its base branch, once per
+        head and base commit pair, when no agent run is going for it. GitHub reports mergeable null while it works it
+        out, the next poll looks again. Stops a merge in progress for it, as the rebase changes its head, so the
+        approval no longer matches it."""
+        number = pull["number"]
+        head = pull["head"]
+        if (pull["user"]["login"] != self.config.agent_bot or not head["ref"].startswith(self.config.branch_prefix)
+                or (head.get("repo") or {}).get("full_name", "").lower() != repo.lower()):
+            return
+        full = gh.get(f"/repos/{repo}/pulls/{number}")
+        if full.get("state") != "open":
+            return
+        if full.get("mergeable") is None:
+            log.debug("%s#%s: GitHub is still working out whether it conflicts, looking again next poll", repo, number)
+            return
+        if full.get("mergeable") is not False and full.get("mergeable_state") != "dirty":
+            return
+        head_sha = full["head"]["sha"]
+        base_ref = (full.get("base") or {}).get("ref", "")
+        base_sha = (full.get("base") or {}).get("sha", "")
+        try:
+            # The base branch's head now, as the pull request's base sha can lag behind it
+            base_sha = gh.get(f"/repos/{repo}/branches/{base_ref}")["commit"]["sha"]
+        except (GitHubError, KeyError, TypeError) as e:
+            log.warning("couldn't read %s's branch %s, using the pull request's base %s: %s", repo, base_ref, base_sha, e)
+        comments = gh.paginate(f"/repos/{repo}/issues/{number}/comments")
+        mine = [c for c in comments if c["user"]["login"] == self.config.orchestrator_bot
+                and (c.get("body") or "").startswith(MARKER)]
+        merge = self.state.merges.get(f"{repo}#{number}")
+        stopping = bool(merge and merge["phase"] in ("agent", "checks", "merge")
+                        and merge.get("dry", False) == self.config.dry_run)
+        key = f"nudge conflict {head_sha[:12]}-{base_sha[:12]}"
+        nudged = any(c["body"].startswith(f"{MARKER}: {key} -->") for c in mine)
+        if not nudged and not self.agent_busy(gh, repo, pull, comments, runs):
+            text = (f"#{number} conflicts with `{base_ref}`, its head {head_sha[:12]} with `{base_ref}` at "
+                    f"{base_sha[:12]}, and no agent run is queued for it. Fetch, rebase the branch on "
+                    f"`origin/{base_ref}`, resolve the conflicts keeping both sides' intent, build and test again, "
+                    f"push it with `push-branch --rebased`, and say which conflicts you resolved and how.")
+            if stopping or self.approved(gh, repo, number):
+                text += (" It was approved, but the rebase changes its head, so the approval no longer matches it: "
+                         "say that a human must review and approve it again after the rebase.")
+            text += " Posted by the orchestration server, which watches the agent's pull requests for conflicts."
+            self.comment(gh, repo, number, key, text,
+                         f"nudge {repo}#{number} to resolve conflicts with {base_ref} at {base_sha[:12]}")
+            nudged = True
+        if stopping and nudged:
+            self.comment(gh, repo, number, "merge",
+                         f"@{merge['approver']} approved {merge['sha']}, but it wasn't merged, as it conflicts with "
+                         f"`{base_ref}`. The Claude agent has been asked to rebase it. Review and approve it again "
+                         f"once it has.")
+            merge["phase"] = "failed"
+            self.state.save()
+
+    def agent_busy(self, gh: GitHub, repo: str, pull: Dict, comments: List[Dict], runs: Dict[int, Dict]) -> bool:
+        """Whether an agent run is going or queued for the pull request, by its status comments or its title."""
+        if any(self.going(gh, repo, s, runs) for s in self.status_comments(comments)):
+            return True
+        return bool(self.active_runs(gh, repo, pull, runs, ""))
+
+    def approved(self, gh: GitHub, repo: str, number: int) -> bool:
+        """Whether a human's latest review of the pull request approves it."""
+        latest: Dict[str, Dict] = {}
+        for r in gh.paginate(f"/repos/{repo}/pulls/{number}/reviews"):
+            if (r.get("user") or {}).get("type") == "Bot" or r.get("state") in ("COMMENTED", "PENDING"):
+                continue
+            login = r["user"]["login"]
+            if login not in latest or r["id"] > latest[login]["id"]:
+                latest[login] = r
+        return any(r["state"] == "APPROVED" for r in latest.values())
 
     # --- merging
 

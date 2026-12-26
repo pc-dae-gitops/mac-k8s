@@ -346,6 +346,135 @@ def test_a_running_or_finished_run_isnt_rerun():
     assert fake.writes() == []
 
 
+# --- a pull request that conflicts with its base branch, issue #135
+
+BASE_SHA = "c" * 40
+
+
+def conflicting_pull(fake: FakeGitHub, mergeable=False, base=BASE_SHA, comments=(), runs=(), reviews=()):
+    pull = {"number": 5, "title": "Fix", "user": user(AGENT, "Bot"), "state": "open", "merged": False,
+            "head": {"ref": "claude/issue-1-fix", "sha": SHA, "repo": {"full_name": REPO}},
+            "base": {"ref": "main", "sha": "d" * 40}, "html_url": f"https://github.com/{REPO}/pull/5"}
+    full = dict(pull, mergeable=mergeable,
+                mergeable_state={False: "dirty", True: "clean", None: "unknown"}[mergeable])
+    fake.replace("GET", f"{R}/issues", [])
+    fake.replace("GET", f"{R}/pulls", [pull])
+    fake.replace("GET", f"{R}/pulls/5", full)
+    fake.replace("GET", f"{R}/branches/main", {"name": "main", "commit": {"sha": base}})
+    fake.replace("GET", f"{R}/actions/workflows/claude.yaml/runs", {"workflow_runs": list(runs)})
+    fake.replace("GET", f"{R}/issues/5/comments", list(comments))
+    fake.replace("GET", f"{R}/pulls/5/comments", [])
+    fake.replace("GET", f"{R}/pulls/5/reviews", list(reviews))
+    return pull
+
+
+def test_a_conflicting_pull_request_gets_one_nudge_per_head_and_base():
+    fake = FakeGitHub()
+    conflicting_pull(fake)
+    o, _ = make(fake)
+    o.poll()
+    [body] = fake.comments()
+    key = f"nudge conflict {SHA[:12]}-{BASE_SHA[:12]}"
+    assert body.startswith(f"<!-- claude-orchestrator: {key} -->\n@claude, ")
+    assert "rebase" in body and "`main`" in body and "approve it again" not in body
+    assert [w[1] for w in fake.writes()] == [f"{R}/issues/5/comments"]
+
+    # The next poll finds the nudge, it isn't posted again
+    fake.requests.clear()
+    nudge = comment(20, ORCHESTRATOR, "2026-12-22T12:00:00Z", body, "Bot")
+    conflicting_pull(fake, comments=[nudge])
+    o.poll()
+    assert fake.writes() == []
+
+    # The base moved on and it conflicts again: a new nudge
+    conflicting_pull(fake, base="e" * 40, comments=[nudge])
+    o.poll()
+    [again] = fake.comments()
+    assert again.startswith(f"<!-- claude-orchestrator: nudge conflict {SHA[:12]}-{'e' * 12} -->\n@claude, ")
+
+
+def test_a_pull_request_that_doesnt_conflict_isnt_nudged():
+    fake = FakeGitHub()
+    conflicting_pull(fake, mergeable=True)
+    o, _ = make(fake)
+    o.poll()
+    assert fake.writes() == []
+
+
+def test_unknown_mergeability_is_looked_at_again_next_poll():
+    fake = FakeGitHub()
+    conflicting_pull(fake, mergeable=None)
+    o, _ = make(fake)
+    o.poll()
+    assert fake.writes() == []
+    conflicting_pull(fake, mergeable=False)
+    o.poll()
+    [body] = fake.comments()
+    assert body.startswith("<!-- claude-orchestrator: nudge conflict ")
+
+
+@pytest.mark.parametrize("comments, runs", [
+    # Its status comment says a run is going
+    ([status(10, 100, "2026-12-22T11:50:00Z")], [run(100, status_="in_progress", conclusion=None, title="Fix")]),
+    # A run for it is queued, before its status comment
+    ([], [run(101, status_="queued", conclusion=None, title="Fix", created="2026-12-22T11:58:00Z")]),
+])
+def test_a_conflicting_pull_request_with_an_agent_run_isnt_nudged(comments, runs):
+    fake = FakeGitHub()
+    conflicting_pull(fake, comments=comments, runs=runs)
+    o, _ = make(fake, queuedRerunMinutes=0)
+    o.poll()
+    assert fake.writes() == []
+
+
+def test_a_conflicting_pull_request_in_a_dry_run_is_only_logged(caplog):
+    fake = FakeGitHub()
+    conflicting_pull(fake)
+    o, _ = make(fake, dry=True)
+    with caplog.at_level("INFO"):
+        o.poll()
+        o.poll()
+    assert fake.writes() == []
+    wanted = f"dry run, would nudge {REPO}#5 to resolve conflicts with main at {BASE_SHA[:12]}"
+    assert [r.getMessage() for r in caplog.records].count(wanted) == 1
+
+
+def test_a_conflicting_approved_pull_request_stops_its_merge():
+    fake = FakeGitHub()
+    approval = {"id": 70, "user": user("human"), "state": "APPROVED", "commit_id": SHA, "body": "",
+                "submitted_at": "2026-12-22T11:59:00Z", "html_url": "r70"}
+    conflicting_pull(fake, reviews=[approval])
+    fake.replace("GET", f"{R}/collaborators/human/permission", {"permission": "write"})
+    fake.replace("POST", "/graphql", {"data": {"repository": {"pullRequest": {"closingIssuesReferences": {
+        "nodes": [{"number": 1}]}}}}})
+    fake.replace("GET", f"{R}/issues/1/comments", [])
+    runs_on(fake, SHA, [run(200, status_="in_progress", conclusion=None, name="CI", event="pull_request",
+                            path=".github/workflows/ci.yaml", workflow_id=2)])
+    o, _ = make(fake, merge=True)
+    o.poll()
+    nudge, notice = fake.comments()
+    assert nudge.startswith("<!-- claude-orchestrator: nudge conflict ")
+    assert "approve it again after the rebase" in nudge
+    assert notice.startswith("<!-- claude-orchestrator: merge -->\n") and "wasn't merged" in notice
+    assert o.state.merges[f"{REPO}#5"]["phase"] == "failed"
+    assert not [w for w in fake.writes() if w[0] == "PUT"]
+
+    # Nothing more on the next poll, the same approval isn't merged again
+    fake.requests.clear()
+    conflicting_pull(fake, reviews=[approval], comments=[comment(20, ORCHESTRATOR, "2026-12-22T12:00:00Z", nudge, "Bot")])
+    o.poll()
+    assert [w for w in fake.writes() if w[1] != "/graphql"] == []
+
+
+def test_an_approved_pull_request_without_merge_on_says_it_needs_approving_again():
+    fake = FakeGitHub()
+    conflicting_pull(fake, reviews=[{"id": 70, "user": user("human"), "state": "APPROVED", "commit_id": SHA}])
+    o, _ = make(fake)
+    o.poll()
+    [body] = fake.comments()
+    assert "approve it again after the rebase" in body
+
+
 # --- merging
 
 
