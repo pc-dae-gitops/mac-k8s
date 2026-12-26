@@ -63,6 +63,21 @@ def iso(ts: float) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def read_runner_prefix(gh: GitHub, repo: str) -> str:
+    """The repository's RUNNER_PREFIX variable, else the organisation's its workflows see, normalised, local when
+    neither is set. Raises GitHubError when it can't be read."""
+    try:
+        return runner_prefix((gh.get(f"/repos/{repo}/actions/variables/RUNNER_PREFIX") or {}).get("value"))
+    except GitHubError as e:
+        if e.status != 404:  # 404, the repository has no RUNNER_PREFIX
+            raise
+    # Only the organisation's variables shared with this repository, those its workflows see
+    for v in gh.paginate(f"/repos/{repo}/actions/organization-variables", key="variables"):
+        if v.get("name") == "RUNNER_PREFIX":
+            return runner_prefix(v.get("value"))
+    return "local"
+
+
 class State:
     """The merges in progress, in a JSON file on the volume, written to a temporary file and renamed."""
 
@@ -207,18 +222,7 @@ class Orchestrator:
     # --- where each repository is managed, by its RUNNER_PREFIX Actions variable, as its runners are chosen
 
     def runner_prefix(self, gh: GitHub, repo: str) -> str:
-        """The repository's RUNNER_PREFIX variable, else the organisation's its workflows see, normalised, local when
-        neither is set. Raises GitHubError when it can't be read."""
-        try:
-            return runner_prefix((gh.get(f"/repos/{repo}/actions/variables/RUNNER_PREFIX") or {}).get("value"))
-        except GitHubError as e:
-            if e.status != 404:  # 404, the repository has no RUNNER_PREFIX
-                raise
-        # Only the organisation's variables shared with this repository, those its workflows see
-        for v in gh.paginate(f"/repos/{repo}/actions/organization-variables", key="variables"):
-            if v.get("name") == "RUNNER_PREFIX":
-                return runner_prefix(v.get("value"))
-        return "local"
+        return read_runner_prefix(gh, repo)
 
     def manages(self, gh: GitHub, repo: str) -> bool:
         """Whether this server acts on the repository, its RUNNER_PREFIX read afresh. Fails safe: when the variable

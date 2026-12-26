@@ -1,5 +1,5 @@
 **Classification:** Internal
-**Document Status:** Draft v0.2
+**Document Status:** Draft v0.3
 **Review Status:** Unreviewed AI output
 
 # Claude orchestration server
@@ -13,17 +13,23 @@ A small Python server, issue #118, that runs in the kind cluster next to the Cla
   pull request on its volume, so the next run resumes the conversation, see `agent-session` in
   `.github/actions/claude-agent`.
 
+- **It takes recovery actions for the agent, issue #136**, when they are turned on: restarts, deletes that Flux or a
+  controller undo by recreating, Flux reconciles, and suspends and resumes. It never changes an object's settings,
+  which change by pull request. See "The recovery actions API".
+
 It runs no Claude itself. It uses its own GitHub App, `pc-dae-claude-orchestrator`, so its comments appear as
 `pc-dae-claude-orchestrator[bot]`, not as the agent.
 
 | Path | What it is |
 | ---- | ---------- |
 | `claude_orchestrator/orchestrator.py` | The poll: nudges, reruns and merges |
-| `claude_orchestrator/sessions.py` | The session store's API, its TokenReview check and its storage |
+| `claude_orchestrator/sessions.py` | The session store's API, its TokenReview check and its storage, and the actions API's route |
+| `claude_orchestrator/actions.py` | The recovery actions: their allowlist, checks, rate limits, notices and suspend reminders |
+| `claude_orchestrator/kube.py` | A small Kubernetes API client for the actions, with the server's own ServiceAccount token |
 | `claude_orchestrator/github.py` | A small GitHub REST client: the App's installation tokens, ETag conditional requests and pagination |
 | `claude_orchestrator/config.py` | Its configuration, the `config.json` the chart renders from its values |
 | `tests` | pytest tests, against recorded GitHub API responses (`tests/fake.py`) and a local session store |
-| `local-cluster/apps/claude-orchestrator/chart` | Its Helm chart: a StatefulSet with one replica and a PVC, a ClusterIP Service, a NetworkPolicy and the RBAC for TokenReviews |
+| `local-cluster/apps/claude-orchestrator/chart` | Its Helm chart: a StatefulSet with one replica and a PVC, a ClusterIP Service, a NetworkPolicy, the RBAC for TokenReviews and, with `config.actions.enabled`, the actions' RBAC and ValidatingAdmissionPolicy |
 
 ## Where it runs: RUNNER_PREFIX
 
@@ -146,6 +152,91 @@ limit.
 
 `bin/ci-claude-orchestrator.sh` runs the agent's own client, `agent-session`, against this server, so the two agree.
 
+## The recovery actions API
+
+Issue #136. Without it, the agent can only write commands "For a human to run" when something in the cluster needs
+restarting or recreating now, and alert issues stall until a human runs them. With it, the agent's `cluster-action`, in
+`.github/actions/claude-agent`, asks this server to do a narrow set of things. **The rule:** it may recreate or re-run
+things, never change their settings, which change through pull requests that humans approve.
+
+`POST /v1/actions/<owner>/<repo>/<number>`, where `<number>` is the issue or pull request the agent is working on:
+
+```json
+{"action": "restart", "kind": "Deployment", "namespace": "voters", "name": "sim-manager",
+ "reason": "Stuck in CrashLoopBackOff after the database restarted, see the logs quoted on the issue"}
+```
+
+| Action | Kinds | What it does |
+| --- | --- | --- |
+| `restart` | Deployment, StatefulSet, DaemonSet | Sets the pod template's `kubectl.kubernetes.io/restartedAt` annotation, as `kubectl rollout restart`, and nothing else |
+| `delete` | Pod, Job, ReplicaSet, Deployment, StatefulSet, DaemonSet, Service | Deletes it, only when it has a controller owner or Flux's `kustomize.toolkit.fluxcd.io/name` or `helm.toolkit.fluxcd.io/name` label, so it is recreated. The delete is conditional on the uid it checked |
+| `reconcile` | Kustomization, HelmRelease, GitRepository, OCIRepository, HelmRepository, HelmChart | Sets `reconcile.fluxcd.io/requestedAt`, as `flux reconcile` |
+| `force` | HelmRelease | Sets `reconcile.fluxcd.io/requestedAt` and `reconcile.fluxcd.io/forceAt`, as `flux reconcile hr --force`, to reinstall with the values in Git |
+| `suspend` | Kustomization, HelmRelease | Sets `spec.suspend: true`, with the annotations `claude-orchestrator/suspended-by: <owner>/<repo>#<number>` and `claude-orchestrator/suspended-at` |
+| `resume` | Kustomization, HelmRelease | Sets `spec.suspend: false`, removes those annotations and requests a reconcile, **only** when `suspended-by` is there: what a human suspended stays suspended |
+
+Everything else is refused:
+
+- any other action, e.g. `patch`, `apply`, `scale`, `edit` or `rollback`, and any field in the body other than the five
+  above, so a request can never carry a patch: the server builds each patch from the action
+- any other kind: Secrets, ConfigMaps, PersistentVolumeClaims, PersistentVolumes, ServiceAccounts, RBAC, Namespaces,
+  CRDs and every cluster-scoped kind. Kustomizations and HelmReleases can't be deleted either, as deleting one
+  garbage-collects or uninstalls everything it manages, PVCs included
+- anything in `actions.deniedNamespaces`, by default `kube-system`, `kube-public`, `kube-node-lease`, `flux-system`,
+  `vault`, `external-secrets` and `kyverno`, and always the server's own namespace and every repository's runner
+  namespace
+- a delete of something with neither a controller owner nor Flux's labels, as nothing would recreate it
+
+Its responses:
+
+| Status | When |
+| --- | --- |
+| `200` | Done, or in a dry run what it would have done, `{"message", "dryRun", "action", "kind", "namespace", "name"}` |
+| `400` | An action, kind or field not on the allowlist, or a bad name, namespace or reason |
+| `401`, `403` | No token, or a token that isn't the repository's runner's, as for the session store. `403` too for a denied namespace, a delete nothing would undo, an issue that isn't open, a repository whose `RUNNER_PREFIX` is the other cluster's, or a change the cluster's RBAC or admission policy refused |
+| `404` | Actions are off, or there's no such object |
+| `409` | The object's state doesn't allow it: already suspended, not suspended, suspended by a human, paused, or being deleted |
+| `429` | More than `maxPerHour` actions for the repository, or `maxPerObjectPerHour` for one object, in the last hour |
+| `502`, `503` | The Kubernetes or GitHub API failed, or `RUNNER_PREFIX` couldn't be read: it fails safe and doesn't act |
+
+### Its guard rails
+
+- **Off by default.** `actions.enabled: false`. When on, `actions.dryRun: true` by default: it checks everything, then
+  logs and posts "Dry run: would have ..." notices without acting. The server's own `dryRun` makes it a dry run as well,
+  and then it posts no notices either, it only logs them.
+- **Audited.** Every request, allowed or refused, is logged with its action, object, repository, issue and status,
+  never the token. Every action taken, or that would be in a dry run, posts a notice on the issue or pull request,
+  `<!-- claude-orchestrator: action -->`, with the action, object, the agent's reason and the result. The reason is
+  quoted on one line with HTML escaped, and the trigger phrase is broken up, so a notice never starts the agent.
+- **Where it acts.** Only for an open issue or pull request in the repository the token's runner namespace maps to,
+  only when the repository's `RUNNER_PREFIX` is this server's `runnerPrefix`, as for nudges and merges, and only in its
+  own cluster.
+- **Rate limits,** in memory, so a loop of restarts can't hide a real fault: `actions.maxPerHour` (10) per repository
+  and `actions.maxPerObjectPerHour` (2) per object.
+- **Suspend reminders.** Each hour it lists the Kustomizations and HelmReleases with `claude-orchestrator/suspended-by`.
+  When one has been suspended longer than `actions.suspendReminderHours` (24), it posts a reminder on its issue, then
+  again every 24 hours until it is resumed. The reminders it has posted are kept in `/data/state.json`.
+- **Least-privilege RBAC**, only with `actions.enabled`: `get` on the kinds above, `list` on Kustomizations and
+  HelmReleases, for the reminders, `patch` on the workloads and Flux kinds, and `delete` on the deletable kinds. No
+  Secrets, no `create` or `update`, no wildcards. `bin/ci-claude-orchestrator.sh` checks exactly that.
+- **An admission policy.** RBAC can't limit which fields a patch changes, or which namespaces a ClusterRole reaches. So
+  the chart adds a ValidatingAdmissionPolicy, `admissionPolicy.enabled: true` by default, that holds the server's
+  ServiceAccount to the rule in the API server itself, whatever the server's code does. It refuses every create,
+  subresource, cluster-scoped request and request in a denied namespace. It allows a delete only of the deletable kinds
+  with a controller owner or Flux's labels, and an update only when it changes nothing but the restart, reconcile and
+  suspend fields above, never labels, finalizers or owner references. It is a native Kubernetes policy, not a Kyverno
+  one, so it holds even when Kyverno's webhook is down, and it needs Kubernetes 1.30 or later.
+  `bin/test/claude-orchestrator-admission-test.sh` runs the server's actions, and a list of requests it must refuse,
+  against a real API server with the chart's RBAC and policy.
+
+### Turning it on
+
+1. In the configuration repository's `apps.yaml`, set `config.actions.enabled: true` for the server, leaving
+   `dryRun: true`, and check the "would ..." notices and the log, `kubectl logs -n claude-orchestrator
+   claude-orchestrator-0 | grep action`.
+2. Then set `config.actions.dryRun: false`. The runner scale sets need `sessionStore.enabled: true`, as `cluster-action`
+   uses the session store's URL and token.
+
 ## Configuration
 
 The chart's `config` values become `/etc/claude-orchestrator/config.json`. The main ones:
@@ -159,6 +250,10 @@ The chart's `config` values become `/etc/claude-orchestrator/config.json`. The m
 | `nudgeAfterMinutes`, `lookbackHours` | `15`, `72` | How long a comment can go unanswered, and how far back it looks |
 | `maxReruns`, `mergeWaitMinutes`, `mergeWatchMinutes` | `2`, `60`, `60` | As the merge job's inputs. `maxReruns` also caps the reruns of a queued run |
 | `queuedRerunMinutes` | `10` | How long the agent's run for an unanswered comment can have a job queued before it is cancelled and rerun. `0` turns it off |
+| `actions.enabled`, `actions.dryRun` | `false`, `true` | The recovery actions API, and whether it only says what it would do |
+| `actions.deniedNamespaces` | the system's, Flux's, Vault's, External Secrets' and Kyverno's | Namespaces it never acts in, as well as its own and the runners' |
+| `actions.maxPerHour`, `actions.maxPerObjectPerHour` | `10`, `2` | Its rate limits, per repository and per object |
+| `actions.suspendReminderHours` | `24` | How long a suspend lasts before a reminder on its issue |
 
 The App's ID and private key come from the `claude-orchestrator-github-app` Secret, in its `github_app_id` and
 `github_app_private_key` keys. It needs no installation IDs, as it looks each repository's installation up with the
@@ -238,7 +333,8 @@ The merge job and the server must never both merge, so switch one repository at 
 
 ```bash
 make test                      # pytest in a virtual environment
-../../bin/ci-claude-orchestrator.sh   # everything CI runs: pytest, hadolint, the chart, the session client
+../../bin/ci-claude-orchestrator.sh   # everything CI runs: pytest, hadolint, the chart, the session and actions clients
+../../bin/test/claude-orchestrator-admission-test.sh  # the actions' RBAC and admission policy, against envtest's API server
 ```
 
 ## AI Generation Disclosure
@@ -249,13 +345,13 @@ make test                      # pytest in a virtual environment
 | AI Model | Claude Opus 5.5 (`claude-opus-5-5`) |
 | AI Platform | Claude Code, through claude-code-action in GitHub Actions |
 | Human Accountable | Paul Carlton |
-| Date of Generation | 22 December 2026, updated 23 December 2026 |
-| Document Status | Draft v0.2 |
+| Date of Generation | 22 December 2026, updated 23 December 2026 and 26 December 2026 |
+| Document Status | Draft v0.3 |
 | Review Status | Unreviewed AI output |
 | Classification | Internal |
 | Intended Audience and Distribution Scope | The maintainers of pc-dae-gitops/mac-k8s and its configuration repositories |
 | Personal Data | No |
-| Known Limitations | Tested with recorded GitHub API responses, a local session store, and a read-only dry run against pc-dae-gitops/mac-k8s. Not yet run in the cluster or with the orchestrator GitHub App, which doesn't exist yet. The RUNNER_PREFIX checks are tested with recorded API responses, not with servers running in both clusters |
+| Known Limitations | Tested with recorded GitHub API responses, a local session store, and a read-only dry run against pc-dae-gitops/mac-k8s. Not yet run in the cluster or with the orchestrator GitHub App, which doesn't exist yet. The RUNNER_PREFIX checks are tested with recorded API responses, not with servers running in both clusters. The recovery actions are tested with a fake Kubernetes API, and their RBAC and admission policy against envtest's kube-apiserver with stand-in Flux CRDs, not yet in the kind or EKS cluster |
 
 ## Input Document Register
 
@@ -267,4 +363,6 @@ make test                      # pytest in a virtual environment
 | IDR-002 | `.github/workflows/claude-agent.yaml` and `.github/actions/claude-agent` | Source code | pc-dae-gitops/mac-k8s | 22 December 2026 | Internal | The merge job's behaviour, the status comment markers and the session client, which the server reimplements or serves |
 | IDR-003 | `local-cluster/apps/arc-runners/chart`, `local-cluster/resourcesets/apps.yaml`, `bin/deploy-apps.sh` | Source code | pc-dae-gitops/mac-k8s | 22 December 2026 | Internal | How apps, their secrets and the runners' session store tokens are deployed |
 | IDR-004 | `local-cluster/apps/inputs/apps.yaml` | Configuration | pc-dae-gitops/aws-eks-voters | 22 December 2026 | Internal | The Claude agent apps' entries, for the deployment example |
-| IDR-005 | AI Training Data / General Knowledge | AI Training Data / General Knowledge | Anthropic | June 2026 | Public | GitHub's REST API, Kubernetes TokenReviews and Python's standard library |
+| IDR-008 | Issue #136, Claude orchestrator: an audited recovery-actions API for the agent, raised from pc-dae-gitops/aws-eks-voters#230 | Conversation | pc-dae-gitops/mac-k8s, the Claude agent, for Paul Carlton's request in pc-dae-gitops/aws-eks-voters#230 | 26 December 2026 | Internal | The recovery actions' design, allowlist and guard rails |
+| IDR-009 | The kind cluster's Flux, Kyverno and Kubernetes versions and API resources | Cluster state | `kubectl` in the kind cluster, read only | 26 December 2026 | Internal | The Flux API versions the actions use, and the Kubernetes version envtest runs |
+| IDR-005 | AI Training Data / General Knowledge | AI Training Data / General Knowledge | Anthropic | June 2026 | Public | GitHub's REST API, Kubernetes TokenReviews, RBAC, ValidatingAdmissionPolicy and CEL, Flux's reconcile annotations and Python's standard library |

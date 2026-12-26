@@ -8,9 +8,11 @@
 # tofu is OpenTofu, which tofu-controller runs, for bin/ci-terraform.sh, checked against the release's SHA256SUMS.
 # flux-operator is the Flux Operator's CLI, the version the kind cluster ran when it was added, for
 # bin/ci-commit-status.sh, which builds the apps ResourceSet with it, checked against the release's checksums.
+# envtest is controller-tools' build of kube-apiserver and etcd, at the kind cluster's Kubernetes version, into
+# ~/.local/envtest/<version>, for bin/test/claude-orchestrator-admission-test.sh, checked against the release's SHA-512.
 # Usage: bin/ci-tools.sh <tool>... (kubeconform, hadolint, actionlint, shellcheck, mcp-grafana, registry, tofu,
-# flux-operator)
-# Version: 1.5
+# flux-operator, envtest)
+# Version: 1.6
 
 set -euo pipefail
 
@@ -21,6 +23,7 @@ SHELLCHECK_VERSION="${SHELLCHECK_VERSION:-0.12.0}"
 REGISTRY_VERSION="${REGISTRY_VERSION:-2.8.3}"
 TOFU_VERSION="${TOFU_VERSION:-1.13.12}"
 FLUX_OPERATOR_VERSION="${FLUX_OPERATOR_VERSION:-0.65.0}"
+ENVTEST_VERSION="${ENVTEST_VERSION:-1.37.0}"
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." &>/dev/null && pwd)"
 function image_arg() {
@@ -40,7 +43,7 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "${tmp}"' EXIT
 
 for tool in "$@"; do
-    if [[ -x "${BIN_DIR}/${tool}" ]]; then
+    if [[ -x "${BIN_DIR}/${tool}" ]] || [[ "${tool}" == envtest && -x "${HOME}/.local/envtest/${ENVTEST_VERSION}/kube-apiserver" ]]; then
         continue
     fi
     case "${tool}" in
@@ -92,6 +95,16 @@ for tool in "$@"; do
             (cd "${tmp}" && grep " ${archive}\$" checksums.txt | sha256sum -c --quiet -)
             tar -xzf "${tmp}/${archive}" -C "${tmp}" flux-operator
             install -m 755 "${tmp}/flux-operator" "${BIN_DIR}/flux-operator" ;;
+        envtest)
+            archive="envtest-v${ENVTEST_VERSION}-linux-${arch}.tar.gz"
+            base="https://github.com/kubernetes-sigs/controller-tools/releases/download/envtest-v${ENVTEST_VERSION}"
+            curl -fsSL -o "${tmp}/${archive}" "${base}/${archive}"
+            curl -fsSL -o "${tmp}/${archive}.sha512" "${base}/${archive}.sha512"
+            echo "$(awk '{print $1}' "${tmp}/${archive}.sha512")  ${tmp}/${archive}" | sha512sum -c --quiet -
+            tar -xzf "${tmp}/${archive}" -C "${tmp}"
+            mkdir -p "${HOME}/.local/envtest/${ENVTEST_VERSION}"
+            install -m 755 "${tmp}/controller-tools/envtest/kube-apiserver" "${tmp}/controller-tools/envtest/etcd" \
+                "${tmp}/controller-tools/envtest/kubectl" "${HOME}/.local/envtest/${ENVTEST_VERSION}/" ;;
         *) echo "unknown tool: ${tool}" >&2; exit 1 ;;
     esac
 done

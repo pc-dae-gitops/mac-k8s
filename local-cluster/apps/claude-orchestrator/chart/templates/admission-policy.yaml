@@ -1,0 +1,124 @@
+{{- if and (include "claude-orchestrator.actionsEnabled" .) .Values.admissionPolicy.enabled }}
+# The recovery actions' second line of defence, issue #136: the API server itself holds the server's ServiceAccount to
+# the actions' rule, whatever the server's code does. Every request the ServiceAccount makes, other than its
+# TokenReviews, is checked, and refused unless it is a delete or update the actions make:
+# - no create or connect, no subresource, e.g. scale or status, nothing cluster-scoped or in a denied namespace
+# - a delete only of a named pod, job, replicaset, deployment, statefulset, daemonset or service, with a controller
+#   owner or Flux's kustomize.toolkit.fluxcd.io/name or helm.toolkit.fluxcd.io/name label
+# - an update only of a deployment, statefulset or daemonset that changes nothing but its pod template's
+#   kubectl.kubernetes.io/restartedAt annotation, or of a Flux object that changes nothing but spec.suspend and the
+#   reconcile.fluxcd.io/requestedAt, reconcile.fluxcd.io/forceAt and claude-orchestrator/suspended-* annotations
+# Labels, finalizers and owner references never change. bin/test/claude-orchestrator-admission-test.sh checks it
+# against a real API server
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Release.Namespace }}-{{ include "claude-orchestrator.name" . }}-actions
+  labels:
+    {{- include "claude-orchestrator.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["*"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE", "CONNECT"]
+        resources: ["*/*"]
+        scope: "*"
+  matchConditions:
+    - name: the-orchestrators-service-account
+      expression: >-
+        request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:{{ include "claude-orchestrator.name" . }}'
+        && !(request.resource.group == 'authentication.k8s.io' && request.resource.resource == 'tokenreviews')
+  variables:
+    - name: resource
+      expression: "request.resource.group + '/' + request.resource.resource"
+    - name: workload
+      expression: "variables.resource in ['apps/deployments', 'apps/statefulsets', 'apps/daemonsets']"
+    - name: flux
+      expression: >-
+        variables.resource in ['kustomize.toolkit.fluxcd.io/kustomizations', 'helm.toolkit.fluxcd.io/helmreleases',
+        'source.toolkit.fluxcd.io/gitrepositories', 'source.toolkit.fluxcd.io/ocirepositories',
+        'source.toolkit.fluxcd.io/helmrepositories', 'source.toolkit.fluxcd.io/helmcharts']
+    - name: oldMeta
+      expression: "oldObject.metadata"
+    - name: newMeta
+      expression: "object.metadata"
+    - name: oldAnnotations
+      expression: "has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"
+    - name: newAnnotations
+      expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+    - name: fluxAnnotations
+      expression: >-
+        ['reconcile.fluxcd.io/requestedAt', 'reconcile.fluxcd.io/forceAt', 'claude-orchestrator/suspended-by',
+        'claude-orchestrator/suspended-at']
+  validations:
+    - expression: "request.operation == 'UPDATE' || request.operation == 'DELETE'"
+      message: "The Claude orchestrator may only update or delete, never create"
+    - expression: "!has(request.subResource) || request.subResource == ''"
+      message: "The Claude orchestrator may not use a subresource, e.g. scale, status or exec"
+    - expression: "request.namespace != '' && !(request.namespace in {{ include "claude-orchestrator.deniedNamespaces" . }})"
+      message: "The Claude orchestrator may not change anything cluster-scoped or in a denied namespace"
+    - expression: >-
+        request.operation != 'DELETE' || (request.name != '' &&
+        variables.resource in ['/pods', 'batch/jobs', 'apps/replicasets', 'apps/deployments', 'apps/statefulsets',
+        'apps/daemonsets', '/services'] &&
+        ((has(oldObject.metadata.ownerReferences) &&
+          oldObject.metadata.ownerReferences.exists(o, has(o.controller) && o.controller == true)) ||
+         (has(oldObject.metadata.labels) && ('kustomize.toolkit.fluxcd.io/name' in oldObject.metadata.labels ||
+          'helm.toolkit.fluxcd.io/name' in oldObject.metadata.labels))))
+      message: "The Claude orchestrator may only delete a pod, job, replicaset, deployment, statefulset or service that a controller or Flux recreates"
+    - expression: "request.operation != 'UPDATE' || variables.workload || variables.flux"
+      message: "The Claude orchestrator may only update a deployment, statefulset, daemonset or Flux object"
+    - expression: >-
+        request.operation != 'UPDATE' || (
+        (has(object.metadata.labels) ? object.metadata.labels : {}) ==
+          (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) &&
+        (has(object.metadata.finalizers) ? object.metadata.finalizers : []) ==
+          (has(oldObject.metadata.finalizers) ? oldObject.metadata.finalizers : []) &&
+        (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []) ==
+          (has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : []))
+      message: "The Claude orchestrator may not change labels, finalizers or owner references"
+    - expression: >-
+        request.operation != 'UPDATE' || !variables.workload || (
+        variables.newAnnotations == variables.oldAnnotations &&
+        object.spec.all(k, k == 'template' || (k in oldObject.spec && object.spec[k] == oldObject.spec[k])) &&
+        oldObject.spec.all(k, k in object.spec) &&
+        object.spec.template.all(k, k == 'metadata' ||
+          (k in oldObject.spec.template && object.spec.template[k] == oldObject.spec.template[k])) &&
+        oldObject.spec.template.all(k, k in object.spec.template) &&
+        (has(object.spec.template.metadata) ? object.spec.template.metadata : {}).all(k, k == 'annotations' ||
+          (has(oldObject.spec.template.metadata) && k in oldObject.spec.template.metadata &&
+           object.spec.template.metadata[k] == oldObject.spec.template.metadata[k])) &&
+        (has(oldObject.spec.template.metadata) ? oldObject.spec.template.metadata : {}).all(k, k == 'annotations' ||
+          (has(object.spec.template.metadata) && k in object.spec.template.metadata)) &&
+        (has(object.spec.template.metadata) && has(object.spec.template.metadata.annotations) ?
+          object.spec.template.metadata.annotations : {}).all(k, k == 'kubectl.kubernetes.io/restartedAt' ||
+          (has(oldObject.spec.template.metadata) && has(oldObject.spec.template.metadata.annotations) &&
+           k in oldObject.spec.template.metadata.annotations &&
+           object.spec.template.metadata.annotations[k] == oldObject.spec.template.metadata.annotations[k])) &&
+        (has(oldObject.spec.template.metadata) && has(oldObject.spec.template.metadata.annotations) ?
+          oldObject.spec.template.metadata.annotations : {}).all(k, k == 'kubectl.kubernetes.io/restartedAt' ||
+          (has(object.spec.template.metadata) && has(object.spec.template.metadata.annotations) &&
+           k in object.spec.template.metadata.annotations)))
+      message: "The Claude orchestrator may only change a workload's pod template kubectl.kubernetes.io/restartedAt annotation, a restart"
+    - expression: >-
+        request.operation != 'UPDATE' || !variables.flux || (
+        (has(object.spec) ? object.spec : {}).all(k, k == 'suspend' ||
+          (has(oldObject.spec) && k in oldObject.spec && object.spec[k] == oldObject.spec[k])) &&
+        (has(oldObject.spec) ? oldObject.spec : {}).all(k, k == 'suspend' || (has(object.spec) && k in object.spec)) &&
+        variables.newAnnotations.all(k, k in variables.fluxAnnotations ||
+          (k in variables.oldAnnotations && variables.newAnnotations[k] == variables.oldAnnotations[k])) &&
+        variables.oldAnnotations.all(k, k in variables.fluxAnnotations || k in variables.newAnnotations))
+      message: "The Claude orchestrator may only change a Flux object's spec.suspend and its reconcile and suspend annotations"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Release.Namespace }}-{{ include "claude-orchestrator.name" . }}-actions
+  labels:
+    {{- include "claude-orchestrator.labels" . | nindent 4 }}
+spec:
+  policyName: {{ .Release.Namespace }}-{{ include "claude-orchestrator.name" . }}-actions
+  validationActions: ["Deny"]
+{{- end }}

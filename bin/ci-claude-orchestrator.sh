@@ -4,11 +4,14 @@
 # environment, its Dockerfile with hadolint, its chart, local-cluster/apps/claude-orchestrator/chart, with helm lint,
 # helm template and kubeconform, that the config.json the chart renders is one the server loads, with its runnerPrefix,
 # and queuedRerunMinutes, local by default and aws when set, and its NetworkPolicy and image. Runs the agent's own session client, .github/actions/claude-agent/agent-session, against the server's
-# session store, so the two agree on the API. Checks the image's version, images/claude-orchestrator/VERSION, is the
+# session store, so the two agree on the API, and the agent's recovery actions client, cluster-action, against its
+# actions API, issue #136. Checks the chart's actions RBAC grants only the actions' verbs, and runs
+# bin/test/claude-orchestrator-admission-test.sh, which checks the RBAC and admission policy against a real API server.
+# Checks the image's version, images/claude-orchestrator/VERSION, is the
 # chart's imageTag and appVersion, and, given a base commit, that a change to the image raises it, with
 # bin/ci-arc-runner-version.sh. Installs hadolint and kubeconform with bin/ci-tools.sh. Needs python3, helm, yq and jq.
 # Usage: bin/ci-claude-orchestrator.sh [<base commit> [<head commit>]]
-# Version: 1.2
+# Version: 1.3
 
 set -euo pipefail
 
@@ -117,13 +120,84 @@ version="$(tr -d '[:space:]' < "${IMAGE_DIR}/VERSION")"
 [[ "$(yq 'select(.kind == "Service") | .spec.type' "${work}/default.yaml")" == ClusterIP ]] ||
     fail "the session store isn't cluster-internal"
 
+echo "--- the recovery actions in the chart"
+helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator -f "${work}/repos.yaml" \
+    --set config.actions.enabled=true > "${work}/actions.yaml" || fail "helm template with config.actions.enabled"
+helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator -f "${work}/repos.yaml" \
+    --set config.actions.enabled=true --set admissionPolicy.enabled=false > "${work}/actions-no-policy.yaml" ||
+    fail "helm template with config.actions.enabled and no admission policy"
+helm lint "${CHART}" -f "${work}/repos.yaml" --set config.actions.enabled=true || fail "helm lint with actions"
+kubeconform -strict -summary -kubernetes-version "${KUBERNETES_VERSION}" "${work}/actions.yaml" \
+    "${work}/actions-no-policy.yaml" || fail "kubeconform with actions"
+yq 'select(.kind == "ConfigMap") | .data["config.json"]' "${work}/actions.yaml" > "${work}/actions-config.json"
+(cd "${IMAGE_DIR}" && "${work}/venv/bin/python" -I -c '
+import sys
+sys.path.insert(0, ".")
+from claude_orchestrator import config
+c = config.load(sys.argv[1]).actions
+assert c.enabled is True and c.dry_run is True, "actions must default to a dry run"
+assert (c.max_per_hour, c.max_per_object_per_hour, c.suspend_reminder_hours) == (10, 2, 24), c
+for ns in ("kube-system", "flux-system", "vault", "external-secrets", "kyverno"):
+    assert ns in c.denied_namespaces, ns
+d = config.load(sys.argv[2]).actions
+assert d.enabled is False and d.dry_run is True
+' "${work}/actions-config.json" "${work}/config.json") || fail "the chart's actions config isn't one the server loads, or not as expected"
+# Off by default: no actions RBAC and no policy
+for f in default repos-out; do
+    [[ "$(yq 'select(.kind == "ClusterRole") | .metadata.name' "${work}/${f}.yaml" | grep -c actions || true)" == 0 ]] ||
+        fail "the actions ClusterRole renders without config.actions.enabled"
+    grep -q "kind: ValidatingAdmissionPolicy" "${work}/${f}.yaml" && fail "the admission policy renders without config.actions.enabled"
+done
+grep -q "kind: ValidatingAdmissionPolicyBinding" "${work}/actions.yaml" || fail "config.actions.enabled doesn't render the admission policy's binding"
+grep -q "kind: ValidatingAdmissionPolicy$" "${work}/actions-no-policy.yaml" && fail "admissionPolicy.enabled=false still renders it"
+rules="$(yq 'select(.kind == "ClusterRole" and (.metadata.name | test("-actions$"))) | .rules' "${work}/actions.yaml")"
+# No wildcards, no Secrets or other refused kinds, and only get, list, patch and delete
+[[ "$(yq '[.[].verbs[]] | unique | sort | join(",")' <<< "${rules}")" == "delete,get,list,patch" ]] ||
+    fail "the actions ClusterRole grants verbs other than get, list, patch and delete"
+[[ "$(yq '[.[] | (.apiGroups[], .resources[], .verbs[]) | select(test("\*"))] | length' <<< "${rules}")" == 0 ]] ||
+    fail "the actions ClusterRole has a wildcard"
+[[ "$(yq '[.[].resources[]] | sort | join(",")' <<< "${rules}")" == \
+    "daemonsets,deployments,gitrepositories,helmcharts,helmreleases,helmrepositories,jobs,kustomizations,ocirepositories,pods,replicasets,services,statefulsets" ]] ||
+    fail "the actions ClusterRole grants resources other than the actions' kinds"
+[[ "$(yq '[.[] | select(.verbs[] == "patch") | .resources[]] | sort | join(",")' <<< "${rules}")" == \
+    "daemonsets,deployments,gitrepositories,helmcharts,helmreleases,helmrepositories,kustomizations,ocirepositories,statefulsets" ]] ||
+    fail "the actions ClusterRole can patch something other than workloads and Flux objects"
+[[ "$(yq '[.[] | select(.verbs[] == "delete") | .resources[]] | sort | join(",")' <<< "${rules}")" == \
+    "daemonsets,deployments,jobs,pods,replicasets,services,statefulsets" ]] ||
+    fail "the actions ClusterRole can delete something other than what a controller or Flux recreates"
+[[ "$(yq 'select(.kind == "ValidatingAdmissionPolicy") | .spec.validations[2].expression' "${work}/actions.yaml")" == \
+    *"'claude-orchestrator', 'claude-pc-dae-gitops-mac-k8s', 'claude-pc-dae-voters-voters', 'external-secrets', 'flux-system'"* ]] ||
+    fail "the admission policy doesn't deny the server's, the repositories' and the default namespaces"
+[[ "$(yq 'select(.kind == "StatefulSet") | .spec.template.spec.containers[0].env[0].name' "${work}/actions.yaml")" == POD_NAMESPACE ]] ||
+    fail "the server isn't told its own namespace, POD_NAMESPACE"
+
+echo "--- the recovery actions' RBAC and admission policy against a real API server"
+PYTHON="${work}/venv/bin/python" "${ROOT_DIR}/bin/test/claude-orchestrator-admission-test.sh" ||
+    fail "the recovery actions' RBAC and admission policy"
+
 echo "--- the agent's session client against the session store"
 # The server's session store, with a stub TokenReview: the-runner-token is claude-example-repository's runner's,
 # another-runner another namespace's
+# The actions API with a fake Kubernetes API that has one Deployment, voters/web, and logs its writes, and a fake GitHub
 cat > "${work}/serve.py" <<'PY'
-import sys, time
+import json, sys, time
+from claude_orchestrator.actions import Actions
 from claude_orchestrator.config import parse
+from claude_orchestrator.kube import Kube
 from claude_orchestrator.sessions import SessionStore, TokenReviewer, serve
+from tests.fake import FakeGitHub
+
+deployment = "/apis/apps/v1/namespaces/voters/deployments/web"
+def kube(method, path, body, content_type):
+    if method != "GET":
+        with open(sys.argv[-3], "a") as f:
+            f.write(json.dumps([method, path, body]) + "\n")
+    if path == deployment:
+        return 200, {"metadata": {"name": "web", "namespace": "voters", "uid": "u"}, "spec": {}}
+    return 404, {"message": "not found"}
+github = FakeGitHub()
+github.on("GET", "/repos/example/repository/actions/organization-variables", {"variables": []})
+github.on("GET", "/repos/example/repository/issues/12", {"number": 12, "state": "open"})
 
 users = {"the-runner-token": "claude-example-repository", "another-runner": "claude-other"}
 def api(body):
@@ -133,14 +207,17 @@ def api(body):
     return {"status": {"authenticated": True, "audiences": body["spec"]["audiences"],
                        "user": {"username": f"system:serviceaccount:{ns}:claude-runner-sa"}}}
 config = parse({"repositories": [{"repo": "example/repository", "namespace": "claude-example-repository"},
-                                 {"repo": "example/other", "namespace": "claude-other"}]})
-server = serve(config, SessionStore(sys.argv[-2]), TokenReviewer("claude-session-store", api), port=0)
+                                 {"repo": "example/other", "namespace": "claude-other"}],
+                "dryRun": False, "actions": {"enabled": True, "dryRun": False}})
+actions = Actions(config, Kube(kube), lambda repo: github.client(), "claude-orchestrator")
+server = serve(config, SessionStore(sys.argv[-2]), TokenReviewer("claude-session-store", api), port=0,
+               actions=actions)
 with open(sys.argv[-1], "w") as f:
     f.write(str(server.server_address[1]))
 server.serve_forever()
 PY
 (cd "${IMAGE_DIR}" && exec "${work}/venv/bin/python" -I -c 'import sys; sys.path.insert(0, "."); exec(open(sys.argv[1]).read())' \
-    "${work}/serve.py" "${work}/sessions" "${work}/port") &
+    "${work}/serve.py" "${work}/kube.log" "${work}/sessions" "${work}/port") &
 server_pid=$!
 for _ in $(seq 50); do [[ -s "${work}/port" ]] && break; sleep 0.1; done
 port="$(cat "${work}/port" 2> /dev/null || true)"
@@ -177,6 +254,38 @@ else
         fail "another namespace's runner restored this repository's session"
     [[ "$(client home1 "${work}/other-token" save "${work}/exec.json")" == "saved=false" ]] ||
         fail "another namespace's runner saved this repository's session"
+
+    echo "--- the agent's cluster-action against the actions API"
+    ACTION="${ROOT_DIR}/.github/actions/claude-agent/cluster-action"
+    function action() {
+        local token="$1"
+        shift
+        env -i PATH="${PATH}" GITHUB_REPOSITORY=example/repository \
+            CLAUDE_AGENT_SESSION_STORE_URL="http://127.0.0.1:${port}" CLAUDE_AGENT_SESSION_TOKEN_FILE="${token}" \
+            "${ACTION}" "$@"
+    }
+    out="$(action "${work}/token" 12 restart deployment/web -n voters --reason "it's stuck, see the logs" 2>&1)" ||
+        fail "cluster-action restart failed: ${out}"
+    [[ "${out}" == "Restarted Deployment voters/web" ]] || fail "cluster-action restart printed: ${out}"
+    [[ "$(jq -c '.[2].spec.template.metadata.annotations | keys' "${work}/kube.log" 2> /dev/null)" == \
+        '["kubectl.kubernetes.io/restartedAt"]' ]] || fail "the restart didn't patch only restartedAt"
+    if out="$(action "${work}/token" 12 delete secret/creds -n voters --reason "x" 2>&1)"; then
+        fail "cluster-action deleted a Secret"
+    else
+        [[ "${out}" == *"refused, 400"* ]] || fail "cluster-action's refusal of a Secret printed: ${out}"
+    fi
+    action "${work}/other-token" 12 restart deployment/web -n voters --reason "x" > /dev/null 2>&1 &&
+        fail "another namespace's runner restarted this repository's Deployment"
+    action "${work}/token" 12 restart deployment/web -n flux-system --reason "x" > /dev/null 2>&1 &&
+        fail "cluster-action acted in flux-system"
+    rc=0
+    action "${work}/token" 12 restart deployment/web -n voters > /dev/null 2>&1 || rc=$?
+    [[ "${rc}" == 2 ]] || fail "cluster-action without --reason exited ${rc}, not 2"
+    rc=0
+    env -i PATH="${PATH}" GITHUB_REPOSITORY=example/repository "${ACTION}" 12 restart deployment/web -n voters \
+        --reason x > /dev/null 2>&1 || rc=$?
+    [[ "${rc}" == 1 ]] || fail "cluster-action without a server exited ${rc}, not 1"
+    [[ "$(wc -l < "${work}/kube.log")" == 1 ]] || fail "the refused actions wrote to the Kubernetes API"
 fi
 
 echo "--- the image's version"

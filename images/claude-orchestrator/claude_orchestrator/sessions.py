@@ -1,4 +1,4 @@
-"""The session store: keeps the Claude agent's latest Claude Code session for each issue and pull request, issue #116.
+"""The session store, and the recovery actions' route: keeps the Claude agent's latest Claude Code session for each issue and pull request, issue #116.
 
   GET /v1/sessions/<owner>/<repo>/<number>   200, the gzipped transcript, its id in Claude-Session-Id, or 404
   PUT /v1/sessions/<owner>/<repo>/<number>   the gzipped transcript, Claude-Session-Id and Claude-Agent-Run-Id
@@ -7,6 +7,8 @@
 Each request has a runner's ServiceAccount token, projected for the store's audience. A TokenReview checks it, and the
 runner's namespace and ServiceAccount map, in configuration, to the one repository it may use. The transcripts hold
 what the agent read, so their contents are never logged.
+
+  POST /v1/actions/<owner>/<repo>/<number>   a recovery action, authorised the same way, see actions.py
 """
 
 import hashlib
@@ -198,7 +200,10 @@ def _remove(path: str) -> None:
         pass
 
 
-def make_handler(config: Config, store: SessionStore, reviewer: TokenReviewer):
+MAX_ACTION_BYTES = 16 * 1024
+
+
+def make_handler(config: Config, store: SessionStore, reviewer: TokenReviewer, actions=None):
     max_bytes = config.max_session_mb * 1024 * 1024
 
     class Handler(BaseHTTPRequestHandler):
@@ -221,16 +226,23 @@ def make_handler(config: Config, store: SessionStore, reviewer: TokenReviewer):
             if body:
                 self.wfile.write(body)
 
-        def _route(self) -> Optional[Tuple[str, str, str]]:
-            """Authorises the request, replies and returns None when it fails, else the owner, repo and number."""
+        def _route(self, api: str = "sessions") -> Optional[Tuple[str, str, str]]:
+            """Authorises the request, replies and returns None when it fails, else the owner, repo and number. A
+            refused request's body is never read, so its connection is closed rather than read as the next request."""
+            route = self._authorise(api)
+            if not route:
+                self.close_connection = True
+            return route
+
+        def _authorise(self, api: str) -> Optional[Tuple[str, str, str]]:
             parts = self.path.split("?", 1)[0].split("/")
-            # ['', 'v1', 'sessions', owner, repo, number]
-            if len(parts) != 6 or parts[:3] != ["", "v1", "sessions"]:
+            # ['', 'v1', 'sessions' or 'actions', owner, repo, number]
+            if len(parts) != 6 or parts[:3] != ["", "v1", api]:
                 self._reply(404, "not found")
                 return None
             owner, repo, number = parts[3:]
             if not (valid_repo_part(owner) and valid_repo_part(repo) and NUMBER.match(number)):
-                self._reply(400, "the path must be /v1/sessions/<owner>/<repo>/<number>")
+                self._reply(400, f"the path must be /v1/{api}/<owner>/<repo>/<number>")
                 return None
             auth = self.headers.get("Authorization", "")
             if not auth.startswith("Bearer ") or len(auth) < 8:
@@ -241,7 +253,7 @@ def make_handler(config: Config, store: SessionStore, reviewer: TokenReviewer):
             if not target or target.repo.lower() != f"{owner}/{repo}".lower():
                 log.warning("refused %s %s/%s#%s for %s", self.command, owner, repo, number,
                             ":".join(identity) if identity else "an invalid token")
-                self._reply(403, "this token can't use this repository's sessions")
+                self._reply(403, f"this token can't use this repository's {api}")
                 return None
             return owner, repo, number
 
@@ -270,6 +282,33 @@ def make_handler(config: Config, store: SessionStore, reviewer: TokenReviewer):
                 log.info("sent session for %s/%s#%s, %d bytes", *route, size)
             finally:
                 _remove(path)
+
+        def do_POST(self):  # noqa: N802
+            route = self._route("actions")
+            if not route:
+                return
+            if actions is None:
+                self._reply(404, "recovery actions aren't turned on on this server, config.actions.enabled, or it "
+                                 "has no GitHub App to check the issue with")
+                return
+            try:
+                length = int(self.headers.get("Content-Length", ""))
+            except ValueError:
+                self._reply(411, "Content-Length is required")
+                return
+            if length <= 0 or length > MAX_ACTION_BYTES:
+                self.close_connection = True
+                self._reply(400 if length <= 0 else 413, "the body must be a JSON object of at most 16KB")
+                return
+            body = self.rfile.read(length)
+            repository = config.repository(f"{route[0]}/{route[1]}")
+            status, answer = actions.handle(repository, route[2], body)
+            data = (json.dumps(answer) + "\n").encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
 
         def do_PUT(self):  # noqa: N802
             route = self._route()
@@ -324,8 +363,8 @@ def make_handler(config: Config, store: SessionStore, reviewer: TokenReviewer):
     return Handler
 
 
-def serve(config: Config, store: SessionStore, reviewer: TokenReviewer, port: Optional[int] = None):
+def serve(config: Config, store: SessionStore, reviewer: TokenReviewer, port: Optional[int] = None, actions=None):
     server = ThreadingHTTPServer(("", config.listen_port if port is None else port),
-                                 make_handler(config, store, reviewer))
+                                 make_handler(config, store, reviewer, actions))
     server.daemon_threads = True
     return server

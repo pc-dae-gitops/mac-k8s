@@ -121,6 +121,15 @@ base="${head}"
 head="$(commit .github/actions/claude-agent/agent-session)"
 expect "${base}" "${head}" "$(outputs false false false true true false false false false false false false true)"
 
+# The recovery actions' client, issue #136, and their test against a real API server, which is a bin/test script too
+base="${head}"
+head="$(commit .github/actions/claude-agent/cluster-action)"
+expect "${base}" "${head}" "$(outputs false false false true true false false false false false false false true)"
+
+base="${head}"
+head="$(commit bin/test/claude-orchestrator-admission-test.sh)"
+expect "${base}" "${head}" "$(outputs false false true false false false false false false false false false true)"
+
 # The alert issues action, its workflow and alerts/, the action is also a Claude action and a workflow change
 base="${head}"
 head="$(commit .github/actions/alert-issues/alert_issues.py)"

@@ -2,7 +2,7 @@
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List, Optional
 
 REPO_PART = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
@@ -35,9 +35,30 @@ class Repository:
         return self.repo.split("/", 1)[1]
 
 
+DEFAULT_DENIED_NAMESPACES = ["kube-system", "kube-public", "kube-node-lease", "flux-system", "vault",
+                             "external-secrets", "kyverno"]
+
+
+@dataclass
+class Actions:
+    """The recovery actions API, issue #136: restarts, deletes Flux or a controller recreates, reconciles and suspends,
+    never a change to an object's settings. Off unless enabled, and a dry run until dry_run is false."""
+
+    enabled: bool = False
+    # Logs and posts "would ..." notices without acting. The server's own dryRun makes it a dry run too
+    dry_run: bool = True
+    # Never acted on, as well as the server's own namespace and every repository's runner namespace
+    denied_namespaces: List[str] = field(default_factory=lambda: list(DEFAULT_DENIED_NAMESPACES))
+    max_per_hour: int = 10
+    max_per_object_per_hour: int = 2
+    # A suspend that lasts longer than this gets a reminder on its issue, then again every this many hours
+    suspend_reminder_hours: int = 24
+
+
 @dataclass
 class Config:
     repositories: List[Repository]
+    actions: Actions = field(default_factory=Actions)
     agent_bot: str = "pc-dae-claude-agent[bot]"
     orchestrator_bot: str = "pc-dae-claude-orchestrator[bot]"
     trigger_phrase: str = "@claude"
@@ -154,7 +175,7 @@ def parse(data: dict) -> Config:
                 merge=bool(item.get("merge", False)),
             )
         )
-    kwargs = {}
+    kwargs = {"actions": parse_actions(data.get("actions") or {})}
     for key, attr in _KEYS.items():
         if key in data and data[key] is not None:
             kwargs[attr] = data[key]
@@ -165,6 +186,35 @@ def parse(data: dict) -> Config:
     if not RUNNER_PREFIX.match(config.runner_prefix):
         raise ValueError(f"runnerPrefix {config.runner_prefix!r} isn't a runner prefix, e.g. local or aws")
     return config
+
+
+_ACTION_KEYS = {
+    "enabled": "enabled",
+    "dryRun": "dry_run",
+    "deniedNamespaces": "denied_namespaces",
+    "maxPerHour": "max_per_hour",
+    "maxPerObjectPerHour": "max_per_object_per_hour",
+    "suspendReminderHours": "suspend_reminder_hours",
+}
+
+
+def parse_actions(data: dict) -> Actions:
+    unknown = set(data) - set(_ACTION_KEYS)
+    if unknown:
+        raise ValueError(f"actions has unknown keys {sorted(unknown)}")
+    kwargs = {attr: data[key] for key, attr in _ACTION_KEYS.items() if data.get(key) is not None}
+    actions = Actions(**kwargs)
+    actions.enabled = actions.enabled is True
+    # Anything but an explicit false is a dry run
+    actions.dry_run = actions.dry_run is not False
+    for ns in actions.denied_namespaces:
+        if not NAMESPACE.match(str(ns)):
+            raise ValueError(f"actions.deniedNamespaces: {ns!r} isn't a namespace name")
+    for key in ("max_per_hour", "max_per_object_per_hour", "suspend_reminder_hours"):
+        value = getattr(actions, key)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+            raise ValueError(f"actions.{key} must be a whole number above 0, not {value!r}")
+    return actions
 
 
 def load(path: str) -> Config:

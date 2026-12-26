@@ -40,6 +40,11 @@ spec:
             - name: http
               containerPort: {{ .Values.service.port }}
           env:
+            # The recovery actions never touch the server's own namespace
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
             # Optional: without the App's Secret only the session store runs
             - name: GITHUB_APP_ID
               valueFrom:
