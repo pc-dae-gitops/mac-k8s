@@ -218,6 +218,7 @@ runs:
         install -m 755 "${GITHUB_ACTION_PATH}/new-comments" "${HOME}/.local/bin/new-comments"
         install -m 755 "${GITHUB_ACTION_PATH}/wait-checks" "${HOME}/.local/bin/wait-checks"
         install -m 755 "${GITHUB_ACTION_PATH}/activity-log" "${HOME}/.local/bin/activity-log"
+        install -m 755 "${GITHUB_ACTION_PATH}/cluster-action" "${HOME}/.local/bin/cluster-action"
         mcp_config="$(bash "${GITHUB_ACTION_PATH}/mcp-config" "${RUNNER_TEMP}/claude-agent/mcp.json")"
         echo "mcp-config=${mcp_config}" >> "${GITHUB_OUTPUT}"
         if [[ -n "${mcp_config}" ]]; then

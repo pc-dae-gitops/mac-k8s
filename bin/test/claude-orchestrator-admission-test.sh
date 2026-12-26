@@ -1,0 +1,367 @@
+#!/usr/bin/env bash
+
+# Checks the Claude orchestrator's recovery actions, issue #136, against a real Kubernetes API server: envtest's
+# kube-apiserver and etcd, at the kind cluster's version, with the chart's actions RBAC and ValidatingAdmissionPolicy
+# applied, local-cluster/apps/claude-orchestrator/chart with config.actions.enabled.
+# - the server's own code, claude_orchestrator.actions, makes each action as the orchestrator's ServiceAccount, and the
+#   API server lets each through: restart, delete, reconcile, force, suspend and resume
+# - the same ServiceAccount, with kubectl, is refused everything else: a patch of a setting, a label or another
+#   annotation, a scale, a create, a delete of something nothing recreates, of a Secret, a PVC, a Kustomization or a
+#   Namespace, and anything in a denied namespace, so the policy holds even if the server's code gets it wrong
+# Installs envtest with bin/ci-tools.sh. Needs helm, yq, openssl and python3 with the server's code.
+# Usage: bin/test/claude-orchestrator-admission-test.sh
+# Version: 1.0
+
+set -euo pipefail
+
+ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." &>/dev/null && pwd)"
+CHART="${ROOT_DIR}/local-cluster/apps/claude-orchestrator/chart"
+IMAGE_DIR="${ROOT_DIR}/images/claude-orchestrator"
+ENVTEST_VERSION="${ENVTEST_VERSION:-1.37.0}"
+PYTHON="${PYTHON:-python3}"
+
+"${ROOT_DIR}/bin/ci-tools.sh" envtest
+ENVTEST="${HOME}/.local/envtest/${ENVTEST_VERSION}"
+
+work="$(mktemp -d)"
+pids=()
+# Stops the API server before etcd, the reverse of starting them, as the API server can hang shutting down without
+# etcd, and kills whatever hasn't stopped after 10 seconds
+function cleanup() {
+    local i pid
+    for ((i = ${#pids[@]} - 1; i >= 0; i--)); do
+        pid="${pids[i]}"
+        kill "${pid}" 2> /dev/null || continue
+        for _ in $(seq 20); do kill -0 "${pid}" 2> /dev/null || break; sleep 0.5; done
+        kill -9 "${pid}" 2> /dev/null || true
+    done
+    rm -rf "${work}"
+}
+trap cleanup EXIT
+
+failures=0
+function fail() {
+    echo "FAIL: $*" >&2
+    failures=$((failures + 1))
+}
+
+function free_port() {
+    "${PYTHON}" -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
+}
+
+echo "--- starting etcd and kube-apiserver ${ENVTEST_VERSION}"
+etcd_port="$(free_port)"
+peer_port="$(free_port)"
+api_port="$(free_port)"
+"${ENVTEST}/etcd" --data-dir "${work}/etcd" --listen-client-urls "http://127.0.0.1:${etcd_port}" \
+    --advertise-client-urls "http://127.0.0.1:${etcd_port}" --listen-peer-urls "http://127.0.0.1:${peer_port}" \
+    --initial-advertise-peer-urls "http://127.0.0.1:${peer_port}" \
+    --initial-cluster "default=http://127.0.0.1:${peer_port}" > "${work}/etcd.log" 2>&1 &
+pids+=($!)
+openssl genrsa -out "${work}/sa.key" 2048 2> /dev/null
+openssl rsa -in "${work}/sa.key" -pubout -out "${work}/sa.pub" 2> /dev/null
+admin_token="$(openssl rand -hex 16)"
+sa_token="$(openssl rand -hex 16)"
+sa_user="system:serviceaccount:claude-orchestrator:claude-orchestrator"
+# The admin, and the orchestrator's ServiceAccount as the API server sees it, by a static token
+cat > "${work}/tokens.csv" <<TOKENS
+${admin_token},admin,admin,"system:masters"
+${sa_token},${sa_user},orchestrator-uid,"system:serviceaccounts,system:serviceaccounts:claude-orchestrator,system:authenticated"
+TOKENS
+"${ENVTEST}/kube-apiserver" --etcd-servers "http://127.0.0.1:${etcd_port}" --cert-dir "${work}/certs" \
+    --bind-address 127.0.0.1 --secure-port "${api_port}" --token-auth-file "${work}/tokens.csv" \
+    --authorization-mode RBAC --service-account-issuer https://kubernetes.default.svc \
+    --service-account-key-file "${work}/sa.pub" --service-account-signing-key-file "${work}/sa.key" \
+    --service-cluster-ip-range 10.0.0.0/24 --disable-admission-plugins ServiceAccount > "${work}/apiserver.log" 2>&1 &
+pids+=($!)
+
+function k() {
+    "${ENVTEST}/kubectl" --server "https://127.0.0.1:${api_port}" --insecure-skip-tls-verify --token "${admin_token}" "$@"
+}
+function as_sa() {
+    "${ENVTEST}/kubectl" --server "https://127.0.0.1:${api_port}" --insecure-skip-tls-verify --token "${sa_token}" "$@"
+}
+ready=false
+for _ in $(seq 120); do
+    if k get --raw /readyz > /dev/null 2>&1; then ready=true; break; fi
+    sleep 0.5
+done
+if [[ "${ready}" != true ]]; then
+    tail -20 "${work}/apiserver.log" >&2
+    echo "FAIL: the API server didn't start" >&2
+    exit 1
+fi
+
+echo "--- the Flux CRDs, the chart's RBAC and admission policy"
+function crd() {
+    local group="$1" version="$2" kind="$3" plural="$4"
+    cat <<CRD
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: ${plural}.${group}
+spec:
+  group: ${group}
+  scope: Namespaced
+  names: {kind: ${kind}, plural: ${plural}, singular: ${kind,,}, listKind: ${kind}List}
+  versions:
+    - name: ${version}
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema: {type: object, x-kubernetes-preserve-unknown-fields: true}
+CRD
+}
+{
+    crd kustomize.toolkit.fluxcd.io v1 Kustomization kustomizations
+    crd helm.toolkit.fluxcd.io v2 HelmRelease helmreleases
+    crd source.toolkit.fluxcd.io v1 GitRepository gitrepositories
+} > "${work}/crds.yaml"
+k apply -f "${work}/crds.yaml" > /dev/null
+k wait --for condition=Established crd --all --timeout 60s > /dev/null
+
+cat > "${work}/values.yaml" <<'VALUES'
+config:
+  actions:
+    enabled: true
+  repositories:
+    - repo: example/repository
+      namespace: claude-example-repository
+VALUES
+helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator -f "${work}/values.yaml" \
+    > "${work}/chart.yaml"
+yq 'select(.kind == "ClusterRole" or .kind == "ClusterRoleBinding" or .kind == "ValidatingAdmissionPolicy" or
+    .kind == "ValidatingAdmissionPolicyBinding")' "${work}/chart.yaml" > "${work}/policy.yaml"
+for ns in voters flux-system claude-orchestrator claude-example-repository; do k create namespace "${ns}" > /dev/null; done
+if ! k apply -f "${work}/policy.yaml" > "${work}/apply.log" 2>&1; then
+    cat "${work}/apply.log" >&2
+    echo "FAIL: the chart's RBAC and admission policy don't apply" >&2
+    exit 1
+fi
+# The policy's CEL is type checked when it is applied: a warning or a typeChecking status means an expression is wrong
+vap="claude-orchestrator-claude-orchestrator-actions"
+for _ in $(seq 20); do
+    [[ "$(k get validatingadmissionpolicy "${vap}" -o jsonpath='{.status.observedGeneration}')" == 1 ]] && break
+    sleep 0.5
+done
+type_errors="$(k get validatingadmissionpolicy "${vap}" -o jsonpath='{.status.typeChecking.expressionWarnings}')"
+[[ -z "${type_errors}" ]] || fail "the admission policy's expressions don't type check: ${type_errors}"
+
+echo "--- the objects to act on"
+owner='[{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "web-1", "uid": "8a1b2c3d-0000-4000-8000-000000000001", "controller": true}]'
+k apply -f - > /dev/null <<OBJECTS
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web, namespace: voters, labels: {app: web}, annotations: {team: voters}}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: web}}
+  template:
+    metadata: {labels: {app: web}, annotations: {prometheus.io/scrape: "true"}}
+    spec: {containers: [{name: web, image: "nginx:1.29"}]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: web-1-abc, namespace: voters, ownerReferences: ${owner}}
+spec: {containers: [{name: web, image: "nginx:1.29"}]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: lone, namespace: voters}
+spec: {containers: [{name: web, image: "nginx:1.29"}]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: controller-abc, namespace: flux-system, ownerReferences: ${owner}}
+spec: {containers: [{name: c, image: "nginx:1.29"}]}
+---
+apiVersion: batch/v1
+kind: Job
+metadata: {name: migrate, namespace: voters, labels: {kustomize.toolkit.fluxcd.io/name: voters}}
+spec:
+  template:
+    spec: {restartPolicy: Never, containers: [{name: m, image: "busybox:1.37"}]}
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: creds, namespace: voters, labels: {kustomize.toolkit.fluxcd.io/name: voters}}
+stringData: {password: not-a-real-one}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: data, namespace: voters, labels: {kustomize.toolkit.fluxcd.io/name: voters}}
+spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Gi}}}
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata: {name: voters, namespace: voters, annotations: {owner: platform}}
+spec: {interval: 10m, prune: true, path: ./voters}
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata: {name: apps, namespace: flux-system}
+spec: {interval: 10m, prune: true}
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata: {name: otel, namespace: voters}
+spec: {interval: 5m, values: {replicas: 1}}
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata: {name: held, namespace: voters}
+spec: {interval: 5m, suspend: true}
+---
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: GitRepository
+metadata: {name: voters, namespace: voters}
+spec: {interval: 1m, url: "https://example.com/voters"}
+OBJECTS
+
+# The policy takes a moment to take effect: wait until it refuses a change it must refuse
+effective=false
+for _ in $(seq 60); do
+    as_sa patch deployment web -n voters --type merge -p '{"spec":{"replicas":3}}' > "${work}/probe" 2>&1 || true
+    if grep -q "ValidatingAdmissionPolicy" "${work}/probe"; then
+        effective=true
+        break
+    fi
+    k patch deployment web -n voters --type merge -p '{"spec":{"replicas":2}}' > /dev/null
+    sleep 0.5
+done
+[[ "${effective}" == true ]] || fail "the admission policy never took effect"
+
+echo "--- the server's actions, as its ServiceAccount, are let through"
+cat > "${work}/actions.py" <<'PY'
+import json, ssl, sys, urllib.error, urllib.request
+sys.path.insert(0, ".")
+from claude_orchestrator.actions import Actions
+from claude_orchestrator.config import parse
+from claude_orchestrator.kube import Kube
+from tests.fake import FakeGitHub
+
+server, token = sys.argv[1], sys.argv[2]
+context = ssl._create_unverified_context()
+
+def transport(method, path, body, content_type):
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = content_type
+    request = urllib.request.Request(server + path, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(request, context=context, timeout=30) as r:
+            return r.status, json.loads(r.read() or b"null")
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"null")
+
+config = parse({"repositories": [{"repo": "example/repository", "namespace": "claude-example-repository"}],
+                "dryRun": False, "actions": {"enabled": True, "dryRun": False, "maxPerHour": 100,
+                                            "maxPerObjectPerHour": 100}})
+github = FakeGitHub()
+github.on("GET", "/repos/example/repository/actions/organization-variables", {"variables": []})
+github.on("GET", "/repos/example/repository/issues/12", {"number": 12, "state": "open"})
+actions = Actions(config, Kube(transport), lambda repo: github.client(), "claude-orchestrator")
+repository = config.repository("example/repository")
+failures = 0
+for action, kind, namespace, name, want in [
+    ("restart", "Deployment", "voters", "web", 200),
+    ("reconcile", "Kustomization", "voters", "voters", 200),
+    ("reconcile", "GitRepository", "voters", "voters", 200),
+    ("force", "HelmRelease", "voters", "otel", 200),
+    ("suspend", "Kustomization", "voters", "voters", 200),
+    ("suspend", "Kustomization", "voters", "voters", 409),
+    ("resume", "Kustomization", "voters", "voters", 200),
+    ("resume", "HelmRelease", "voters", "held", 409),
+    ("delete", "Pod", "voters", "web-1-abc", 200),
+    ("delete", "Job", "voters", "migrate", 200),
+    ("delete", "Pod", "voters", "lone", 403),
+    ("delete", "Pod", "flux-system", "controller-abc", 403),
+    ("reconcile", "Kustomization", "flux-system", "apps", 403),
+]:
+    status, answer = actions.handle(repository, "12", json.dumps(
+        {"action": action, "kind": kind, "namespace": namespace, "name": name, "reason": "the admission test"}
+    ).encode())
+    ok = status == want
+    print(f"{'ok' if ok else 'FAIL'}: {action} {kind} {namespace}/{name}: {status} {answer['message']}")
+    failures += not ok
+sys.exit(1 if failures else 0)
+PY
+(cd "${IMAGE_DIR}" && "${PYTHON}" -I -c 'import sys; sys.path.insert(0, "."); sys.argv = sys.argv[1:]; exec(open(sys.argv[0]).read())' \
+    "${work}/actions.py" "https://127.0.0.1:${api_port}" "${sa_token}") || fail "the server's actions weren't all let through"
+
+# What the actions did, and nothing more
+[[ -n "$(k get deployment web -n voters -o jsonpath='{.spec.template.metadata.annotations.kubectl\.kubernetes\.io/restartedAt}')" ]] ||
+    fail "the restart didn't set restartedAt"
+[[ "$(k get deployment web -n voters -o jsonpath='{.spec.replicas} {.spec.template.metadata.annotations.prometheus\.io/scrape}')" == "2 true" ]] ||
+    fail "the restart changed something else"
+[[ "$(k get kustomization voters -n voters -o jsonpath='{.spec.suspend} {.metadata.annotations.owner}')" == "false platform" ]] ||
+    fail "the suspend and resume didn't leave the Kustomization resumed, with its other annotations"
+[[ -n "$(k get helmrelease otel -n voters -o jsonpath='{.metadata.annotations.reconcile\.fluxcd\.io/forceAt}')" ]] ||
+    fail "force didn't set forceAt"
+k get pod web-1-abc -n voters > /dev/null 2>&1 && fail "the owned pod wasn't deleted"
+k get pod lone -n voters > /dev/null 2>&1 || fail "the pod nothing recreates was deleted"
+
+echo "--- everything else, as its ServiceAccount, is refused"
+# refused <description> <kubectl arguments>: the ServiceAccount's request must fail, by RBAC or by one of the policy's
+# rules, not an expression that errors, which would refuse everything
+function refused() {
+    local description="$1"
+    shift
+    if as_sa "$@" > "${work}/out" 2>&1; then
+        fail "${description} was allowed: $(head -c 300 "${work}/out")"
+    elif grep -q "resulted in error" "${work}/out"; then
+        # Refused, but by an expression that failed to evaluate, not by the rule
+        fail "${description}: an expression errored: $(head -c 400 "${work}/out")"
+    else
+        echo "ok: ${description} refused, $(grep -oE 'ValidatingAdmissionPolicy|forbidden' "${work}/out" | head -1)"
+    fi
+}
+refused "a replicas change" patch deployment web -n voters --type merge -p '{"spec":{"replicas":0}}'
+refused "an image change" patch deployment web -n voters --type json \
+    -p '[{"op":"replace","path":"/spec/template/spec/containers/0/image","value":"evil:1"}]'
+refused "another pod template annotation" patch deployment web -n voters --type merge \
+    -p '{"spec":{"template":{"metadata":{"annotations":{"prometheus.io/scrape":"false"}}}}}'
+refused "a pod template label" patch deployment web -n voters --type merge \
+    -p '{"spec":{"template":{"metadata":{"labels":{"extra":"x"}}}}}'
+refused "a restart with a replicas change" patch deployment web -n voters --type merge \
+    -p '{"spec":{"replicas":5,"template":{"metadata":{"annotations":{"kubectl.kubernetes.io/restartedAt":"now"}}}}}'
+refused "a Deployment label" patch deployment web -n voters --type merge -p '{"metadata":{"labels":{"app":"x"}}}'
+refused "a Deployment annotation" patch deployment web -n voters --type merge -p '{"metadata":{"annotations":{"team":"x"}}}'
+refused "a finalizer" patch deployment web -n voters --type merge -p '{"metadata":{"finalizers":["example.com/x"]}}'
+refused "a scale" scale deployment web -n voters --replicas 0
+refused "a Kustomization's prune" patch kustomization voters -n voters --type merge -p '{"spec":{"prune":false}}'
+refused "a Kustomization's path" patch kustomization voters -n voters --type merge -p '{"spec":{"path":"./other"}}'
+refused "a suspend with a path change" patch kustomization voters -n voters --type merge \
+    -p '{"spec":{"suspend":true,"path":"./other"}}'
+refused "another Kustomization annotation" patch kustomization voters -n voters --type merge \
+    -p '{"metadata":{"annotations":{"owner":"x"}}}'
+refused "removing an annotation" patch kustomization voters -n voters --type json \
+    -p '[{"op":"remove","path":"/metadata/annotations/owner"}]'
+refused "a HelmRelease's values" patch helmrelease otel -n voters --type merge -p '{"spec":{"values":{"replicas":9}}}'
+refused "a GitRepository's url" patch gitrepository voters -n voters --type merge -p '{"spec":{"url":"https://evil.example.com"}}'
+refused "a suspend in flux-system" patch kustomization apps -n flux-system --type merge -p '{"spec":{"suspend":true}}'
+refused "a restart in flux-system" patch kustomization apps -n flux-system --type merge \
+    -p '{"metadata":{"annotations":{"reconcile.fluxcd.io/requestedAt":"now"}}}'
+refused "deleting a pod nothing recreates" delete pod lone -n voters --wait=false
+refused "deleting an owned pod in flux-system" delete pod controller-abc -n flux-system --wait=false
+refused "deleting a Flux-labelled Secret" delete secret creds -n voters --wait=false
+refused "deleting a Flux-labelled PVC" delete pvc data -n voters --wait=false
+refused "deleting a Kustomization" delete kustomization voters -n voters --wait=false
+refused "deleting a HelmRelease" delete helmrelease otel -n voters --wait=false
+refused "deleting a Namespace" delete namespace voters --wait=false
+refused "deleting every pod" delete pods --all -n voters --wait=false
+refused "creating a pod" run evil -n voters --image evil:1
+refused "reading a Secret" get secret creds -n voters
+refused "updating a Deployment" replace -f <(k get deployment web -n voters -o yaml | sed 's/replicas: 2/replicas: 4/')
+k get pod lone -n voters > /dev/null 2>&1 || fail "the pod nothing recreates is gone"
+k get secret creds -n voters > /dev/null 2>&1 || fail "the Secret is gone"
+k get pvc data -n voters > /dev/null 2>&1 || fail "the PVC is gone"
+
+if [[ "${failures}" -gt 0 ]]; then
+    echo "${failures} check(s) failed" >&2
+    exit 1
+fi
+echo "claude-orchestrator admission checks passed"

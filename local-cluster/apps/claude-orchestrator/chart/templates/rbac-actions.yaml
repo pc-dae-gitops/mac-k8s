@@ -1,0 +1,50 @@
+{{- if include "claude-orchestrator.actionsEnabled" . }}
+# The recovery actions' RBAC, issue #136, only with config.actions.enabled. Exactly the verbs the actions need, no
+# Secrets, no create, no update, no wildcards: get to check an object's owners, labels and state, list for the
+# Kustomizations and HelmReleases the agent suspended, patch for a restart, reconcile, force, suspend or resume, delete
+# for a delete Flux or a controller recreates. RBAC can't limit which fields a patch touches or which namespaces, so the
+# ValidatingAdmissionPolicy, admission-policy.yaml, holds the ServiceAccount to those
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Release.Namespace }}-{{ include "claude-orchestrator.name" . }}-actions
+  labels:
+    {{- include "claude-orchestrator.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "daemonsets"]
+    verbs: ["get", "patch", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get", "delete"]
+  - apiGroups: [""]
+    resources: ["pods", "services"]
+    verbs: ["get", "delete"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "delete"]
+  - apiGroups: ["kustomize.toolkit.fluxcd.io"]
+    resources: ["kustomizations"]
+    verbs: ["get", "list", "patch"]
+  - apiGroups: ["helm.toolkit.fluxcd.io"]
+    resources: ["helmreleases"]
+    verbs: ["get", "list", "patch"]
+  - apiGroups: ["source.toolkit.fluxcd.io"]
+    resources: ["gitrepositories", "ocirepositories", "helmrepositories", "helmcharts"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Release.Namespace }}-{{ include "claude-orchestrator.name" . }}-actions
+  labels:
+    {{- include "claude-orchestrator.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ .Release.Namespace }}-{{ include "claude-orchestrator.name" . }}-actions
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "claude-orchestrator.name" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

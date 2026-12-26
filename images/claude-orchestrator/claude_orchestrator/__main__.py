@@ -1,4 +1,4 @@
-"""Runs the session store's HTTP server and the poll loop.
+"""Runs the session store's HTTP server, with the recovery actions when they are turned on, and the poll loop.
 
 usage: python -m claude_orchestrator [--config <file>] [--once]
 Environment: GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY, the orchestrator GitHub App's, from its Secret. Without them only
@@ -15,7 +15,9 @@ import threading
 import time
 
 from . import config as config_module
+from .actions import Actions
 from .github import AppAuth, GitHub
+from .kube import Kube, own_namespace
 from .orchestrator import Orchestrator, State
 from .sessions import SessionStore, TokenReviewer, serve
 
@@ -39,15 +41,32 @@ def main(argv=None) -> int:
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
-    server = None
-    if not args.once:
-        server = serve(config, store, TokenReviewer(config.session_audience))
-        threading.Thread(target=server.serve_forever, name="session-store", daemon=True).start()
-        log.info("session store listening on :%s", config.listen_port)
-
     app_id = os.environ.get("GITHUB_APP_ID", "").strip()
     key = os.environ.get("GITHUB_APP_PRIVATE_KEY", "").strip()
     token = os.environ.get("GITHUB_TOKEN", "").strip()
+    auth = AppAuth(app_id, key, config.github_api) if app_id and key else None
+
+    server = None
+    actions = None
+    if not args.once:
+        if config.actions.enabled and auth:
+            # Its own GitHub clients, the HTTP server's threads don't share the poll's
+            action_clients = {}
+
+            def action_client(repo: str) -> GitHub:
+                if repo.lower() not in action_clients:
+                    action_clients[repo.lower()] = GitHub(config.github_api, lambda: auth.token(repo))
+                return action_clients[repo.lower()]
+
+            actions = Actions(config, Kube(), action_client, own_namespace())
+            log.info("recovery actions on, dry run %s, denied namespaces %s", actions.dry_run,
+                     ", ".join(sorted(actions.denied)))
+        elif config.actions.enabled:
+            log.error("recovery actions are turned on, but there's no GitHub App to check the issues with, so they "
+                      "are off")
+        server = serve(config, store, TokenReviewer(config.session_audience), actions=actions)
+        threading.Thread(target=server.serve_forever, name="session-store", daemon=True).start()
+        log.info("session store listening on :%s", config.listen_port)
     if (not app_id or not key) and token and args.once and config.dry_run:
         log.info("polling once with GITHUB_TOKEN, a dry run")
         orchestrator = Orchestrator(config, lambda repo: GitHub(config.github_api, lambda: token), State(None))
@@ -62,7 +81,6 @@ def main(argv=None) -> int:
         server.shutdown()
         return 0
 
-    auth = AppAuth(app_id, key, config.github_api)
     clients = {}
 
     def client(repo: str) -> GitHub:
@@ -71,7 +89,8 @@ def main(argv=None) -> int:
         return clients[repo.lower()]
 
     orchestrator = Orchestrator(config, client, State(os.path.join(config.data_dir, "state.json")))
-    next_poll = next_clean = 0.0
+    state = orchestrator.state
+    next_poll = next_clean = next_remind = 0.0
     while not stop.is_set():
         now = time.time()
         try:
@@ -83,6 +102,13 @@ def main(argv=None) -> int:
             if now >= next_clean and not args.once:
                 orchestrator.clean_sessions(store)
                 next_clean = now + 86400
+            if actions and now >= next_remind:
+                reminders = state.data.setdefault("suspendReminders", {})
+                before = dict(reminders)
+                actions.remind_suspended(reminders)
+                if reminders != before:
+                    state.save()
+                next_remind = now + 3600
         except Exception:  # noqa: BLE001 - keep polling
             log.exception("poll failed")
         if args.once:

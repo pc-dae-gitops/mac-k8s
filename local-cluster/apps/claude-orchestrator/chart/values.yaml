@@ -7,7 +7,7 @@
 # Docker Hub when it merges.
 image: ""
 imageRepository: paulcarltondae/claude-orchestrator
-imageTag: 0.4.0
+imageTag: 0.5.0
 # Optional pull secret. If empty, global.corp.imagePullSecretName is used when supplied by the parent release.
 imagePullSecretName: ""
 
@@ -78,6 +78,35 @@ config:
   #     namespace: claude-pc-dae-gitops-mac-k8s
   #     merge: false
   repositories: []
+  # The recovery actions API, issue #136: the agent's cluster-action asks the server to restart a Deployment,
+  # StatefulSet or DaemonSet, delete something Flux or a controller recreates, reconcile a Flux object, force a
+  # HelmRelease, or suspend and resume a Kustomization or HelmRelease, never to change an object's settings, which change
+  # by pull request. enabled adds the RBAC it needs, and the admissionPolicy below. See the image's README
+  actions:
+    enabled: false
+    # Logs and posts "would ..." notices on the issue, without acting. The server's own dryRun makes it one too
+    dryRun: true
+    # Never acted on. The server's own namespace and every repository's runner namespace are always added
+    deniedNamespaces:
+      - kube-system
+      - kube-public
+      - kube-node-lease
+      - flux-system
+      - vault
+      - external-secrets
+      - kyverno
+    # Per repository, and per object, so a loop of restarts can't hide a real fault
+    maxPerHour: 10
+    maxPerObjectPerHour: 2
+    # A suspend that lasts longer than this gets a reminder on its issue, then again every this many hours
+    suspendReminderHours: 24
+
+# With config.actions.enabled, a ValidatingAdmissionPolicy that holds the server's ServiceAccount to the actions' rule in
+# the API server, whatever its code does: no creates, no subresources, nothing cluster-scoped or in a denied namespace,
+# deletes only of the allowed kinds with a controller owner or Flux's labels, and updates only of the restart, reconcile
+# and suspend fields. Turn it off only on a cluster without ValidatingAdmissionPolicy, Kubernetes before 1.30
+admissionPolicy:
+  enabled: true
 
 # Values automatically supplied by the shared GitRepository HelmRelease path.
 global: {}

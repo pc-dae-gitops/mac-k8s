@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+
+# Asks the orchestration server to take a recovery action in the cluster the runner is in, issue #136, rather than
+# writing commands for a human to run: restart a workload, delete something Flux or a controller recreates, reconcile a
+# Flux object, force a HelmRelease, or suspend or resume a Kustomization or HelmRelease. Never a change to an object's
+# settings, those go through a pull request. The server checks, logs and acts, and posts a notice on the issue or pull
+# request saying what was done and why.
+# usage: cluster-action <issue or pull request number> <action> <kind>/<name> -n <namespace> --reason "<why>"
+#   actions: restart    Deployment, StatefulSet or DaemonSet, as kubectl rollout restart
+#            delete     Pod, Job, ReplicaSet, Deployment, StatefulSet, DaemonSet or Service, with a controller owner or
+#                       Flux's labels, so it is recreated
+#            reconcile  Kustomization, HelmRelease, GitRepository, OCIRepository, HelmRepository or HelmChart
+#            force      HelmRelease, as flux reconcile hr --force
+#            suspend    Kustomization or HelmRelease
+#            resume     Kustomization or HelmRelease the agent suspended, never one a human did
+#   e.g. cluster-action 225 restart deployment/sim-manager -n voters --reason "CrashLoopBackOff since the database restarted"
+# Prints the server's answer. Exits 0 when it was done, or in a dry run would have been, 1 when it was refused or the
+# server couldn't be reached, 2 for a usage error.
+# The server's API: POST <store>/v1/actions/<owner>/<repo>/<number> with
+#   {"action", "kind", "namespace", "name", "reason"}, authorised as agent-session's requests are, by the runner's
+# projected ServiceAccount token: CLAUDE_AGENT_SESSION_STORE_URL and CLAUDE_AGENT_SESSION_TOKEN_FILE, which the runner
+# scale set's sessionStore sets. Needs GITHUB_REPOSITORY, curl and jq.
+
+set -euo pipefail
+
+usage='usage: cluster-action <number> <action> <kind>/<name> -n <namespace> --reason "<why>"'
+function usage_error() {
+  echo "cluster-action: $*" >&2
+  echo "${usage}" >&2
+  exit 2
+}
+
+[[ $# -ge 3 ]] || usage_error "missing arguments"
+number="$1"
+action="$2"
+target="$3"
+shift 3
+namespace=""
+reason=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -n | --namespace)
+      [[ $# -ge 2 ]] || usage_error "$1 needs a namespace"
+      namespace="$2"
+      shift 2
+      ;;
+    --reason)
+      [[ $# -ge 2 ]] || usage_error "--reason needs the reason"
+      reason="$2"
+      shift 2
+      ;;
+    *) usage_error "unknown argument $1" ;;
+  esac
+done
+[[ "${number}" =~ ^[1-9][0-9]*$ ]] || usage_error "${number} isn't an issue or pull request number"
+[[ "${target}" =~ ^[A-Za-z.]+/[a-z0-9][-a-z0-9.]*$ ]] || usage_error "${target} isn't <kind>/<name>"
+[[ -n "${namespace}" ]] || usage_error "-n <namespace> is required"
+[[ -n "${reason//[[:space:]]/}" ]] || usage_error "--reason is required, the notice on the issue quotes it"
+repository="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is not set}"
+
+url="${CLAUDE_AGENT_SESSION_STORE_URL:-}"
+token_file="${CLAUDE_AGENT_SESSION_TOKEN_FILE:-}"
+if [[ -z "${url}" || ! "${url}" =~ ^https?://[^[:space:]]+$ ]]; then
+  echo "cluster-action: this runner has no orchestration server, CLAUDE_AGENT_SESSION_STORE_URL, write the commands for a human to run" >&2
+  exit 1
+fi
+if [[ -z "${token_file}" || ! -s "${token_file}" ]]; then
+  echo "cluster-action: this runner has no token for the orchestration server, CLAUDE_AGENT_SESSION_TOKEN_FILE, write the commands for a human to run" >&2
+  exit 1
+fi
+
+work="$(mktemp -d)"
+trap 'rm -rf "${work}"' EXIT
+# The token in a header file, not curl's arguments, which other processes can read
+{ printf 'Authorization: Bearer '; tr -d '\r\n' < "${token_file}"; printf '\n'; } > "${work}/auth"
+chmod 600 "${work}/auth"
+jq -n --arg action "${action}" --arg kind "${target%%/*}" --arg name "${target#*/}" --arg namespace "${namespace}" \
+  --arg reason "${reason}" '{action: $action, kind: $kind, namespace: $namespace, name: $name, reason: $reason}' \
+  > "${work}/body.json"
+code="$(curl -sS --max-time 60 -X POST -H "@${work}/auth" -H "Content-Type: application/json" \
+  --data-binary "@${work}/body.json" -o "${work}/answer.json" -w '%{http_code}' \
+  "${url%/}/v1/actions/${repository}/${number}" 2> "${work}/curl.err" || true)"
+message="$(jq -r '.message // empty' "${work}/answer.json" 2> /dev/null || true)"
+case "${code}" in
+  200)
+    echo "${message}"
+    exit 0
+    ;;
+  000)
+    echo "cluster-action: the orchestration server didn't answer, $(head -c 200 "${work}/curl.err"), write the commands for a human to run" >&2
+    exit 1
+    ;;
+  *)
+    echo "cluster-action: refused, ${code}: ${message:-$(head -c 300 "${work}/answer.json" 2> /dev/null)}" >&2
+    exit 1
+    ;;
+esac

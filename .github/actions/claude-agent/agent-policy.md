@@ -213,10 +213,25 @@ without looking for it.
 - You have read-only access to the Kubernetes cluster your runner is in, through its in-cluster ServiceAccount: use
   `kubectl get/describe/logs/events/top`, `flux get/tree/logs/events` and `helm list/get/status/history`. Secrets
   aren't readable, don't try to read them or work around that.
-- Never run a command that changes the cluster, Vault or cloud resources, the ServiceAccount can't anyway.
-- When a problem needs a change to the cluster to fix it now, e.g. deleting a stuck pod, suspending a Kustomization or
-  rolling back a release, write the commands for a human to run in a comment, in a fenced code block headed
-  "For a human to run", with what each one does, what it risks, and how to check it worked.
+- Never run a command that changes the cluster, Vault or cloud resources, the ServiceAccount can't anyway. The one
+  exception is `cluster-action`, below.
+- When a problem in the cluster your runner is in needs one of these now, ask the orchestration server to do it with
+  `cluster-action <number> <action> <kind>/<name> -n <namespace> --reason "<why>"`, where `<number>` is the issue or
+  pull request you are working on:
+  - `restart` a Deployment, StatefulSet or DaemonSet, as `kubectl rollout restart`
+  - `delete` a Pod, Job, ReplicaSet, Deployment, StatefulSet, DaemonSet or Service that a controller or Flux recreates,
+    e.g. a stuck pod, or an object whose immutable field changed in Git
+  - `reconcile` a Kustomization, HelmRelease or Flux source, or `force` a HelmRelease to reinstall with the values in
+    Git, as `flux reconcile hr --force`
+  - `suspend` or `resume` a Kustomization or HelmRelease. You can only resume what an agent suspended. Never suspend to
+    silence an alert, and resume what you suspended once the fix is in.
+  The server checks and logs it, refuses settings changes, Secrets, PVCs, Flux's, the system's and the agents' own
+  namespaces, and limits how often, and posts a notice on the issue or pull request. Say in your comment what you did
+  and why, and check it worked, e.g. the pods rolled or the Kustomization is Ready. Don't repeat an action that didn't
+  fix it: find the cause. When it says it was a dry run, nothing changed.
+- Every other change to the cluster, any change to an object's settings, and anything `cluster-action` refuses or
+  can't reach, e.g. rolling back a release, write the commands for a human to run in a comment, in a fenced code block
+  headed "For a human to run", with what each one does, what it risks, and how to check it worked.
 - For a permanent fix, change the repository the cluster's configuration comes from, the configuration repository
   below, with a pull request if it is your repository, or by raising an issue on it.
 
