@@ -7,10 +7,10 @@
 # node name regex and IP prefixes it gives the approver accept the kind nodes' requests and nothing else, and renders the
 # upstream chart with those values. For kube-state-metrics, issue #126, checks it exports Flux's gotk_resource_info, with
 # the labels the Flux readiness alerts need, for every Flux kind, and that the upstream chart renders the config, its
-# argument and the ClusterRole rules for those kinds. For Kyverno, issue #130, checks the upstream chart renders the kind
-# cluster's controller CPU requests and the cleanup and background controllers' raised memory limits. Validates
-# everything with kubeconform against the Kubernetes and CRD schemas. Needs helm, yq and python3, installs kubeconform
-# with bin/ci-tools.sh.
+# argument and the ClusterRole rules for those kinds. For Kyverno, issues #130 and #134, checks the upstream chart renders
+# the kind cluster's controller CPU requests and the cleanup, background and reports controllers' raised memory limits.
+# Validates everything with kubeconform against the Kubernetes and CRD schemas. Needs helm, yq and python3, installs
+# kubeconform with bin/ci-tools.sh.
 # Usage: bin/ci-core-charts.sh
 # Version: 1.0
 
@@ -191,8 +191,9 @@ else
     fail "kube-state-metrics: helm template of the upstream chart ${repository} ${version}"
 fi
 
-# Kyverno's controller resources on a kind cluster, issue #130: the cleanup and background controllers' memory limits
-# are raised above their peaks, their memory requests aren't, and nothing is overridden elsewhere
+# Kyverno's controller resources on a kind cluster, issues #130 and #134: the cleanup, background and reports
+# controllers' memory limits are raised above their peaks, their memory requests aren't, and nothing is overridden
+# elsewhere
 kyverno="${CHARTS}/common/kyverno"
 function kyverno_values() {
     helm template addon "${kyverno}" "$@" | yq 'select(.kind == "HelmRelease") | .spec.values'
@@ -211,7 +212,8 @@ if helm template kyverno kyverno --repo "${repository}" --version "${version}" -
     }
     for expected in "cleanup-controller limits.memory 192Mi" "cleanup-controller requests.memory 64Mi" \
         "cleanup-controller requests.cpu 25m" "background-controller limits.memory 192Mi" \
-        "background-controller requests.memory 64Mi" "reports-controller requests.cpu 25m" \
+        "background-controller requests.memory 64Mi" "reports-controller limits.memory 192Mi" \
+        "reports-controller requests.memory 64Mi" "reports-controller requests.cpu 25m" \
         "admission-controller requests.cpu 25m"; do
         read -r deploy field want <<<"${expected}"
         got="$(kyverno_resource "${deploy}" "${field}")"
@@ -220,7 +222,7 @@ if helm template kyverno kyverno --repo "${repository}" --version "${version}" -
 else
     fail "kyverno: helm template of the upstream chart ${repository} ${version}"
 fi
-[[ "$(kyverno_values --set kindCluster=false | yq '[.cleanupController, .backgroundController] | map(select(. != null)) | length')" == "0" ]] ||
+[[ "$(kyverno_values --set kindCluster=false | yq '[.cleanupController, .backgroundController, .reportsController] | map(select(. != null)) | length')" == "0" ]] ||
     fail "kyverno: controller resources are overridden on a cluster that isn't kind"
 
 if [[ "${failures}" -gt 0 ]]; then

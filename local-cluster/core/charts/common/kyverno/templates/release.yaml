@@ -44,10 +44,11 @@ spec:
     {{- if eq (toString .Values.kindCluster) "true" }}
     # The chart requests 100m of CPU for each controller. On a kind cluster these three idle at about 5m, and the
     # node's CPU requests, not its use, kept the ARC runners Pending. The background controller uses its 100m.
-    # The cleanup and background controllers' memory peaks at 100-120Mi, Go's garbage collection sawtooth as they
-    # rebuild their informer caches after taking the leader lease, against the chart's 128Mi limit, which kept
-    # KubeContainerMemoryHigh firing, issue #130. Their limits are raised to 192Mi, their 64Mi requests are unchanged so
-    # scheduling isn't affected. The reports controller peaks at about 65Mi and keeps the chart's 128Mi
+    # The controllers' memory peaks at 100-120Mi, Go's garbage collection sawtooth as they rebuild their informer
+    # caches after taking the leader lease or restarting, against the chart's 128Mi limit, which kept
+    # KubeContainerMemoryHigh firing for the cleanup and background controllers, issue #130, and the reports controller,
+    # issue #134, about 99Mi while syncing its caches. Their limits are raised to 192Mi, their 64Mi requests are
+    # unchanged so scheduling isn't affected
     admissionController:
       container:
         resources:
@@ -67,6 +68,8 @@ spec:
       resources:
         requests:
           cpu: 25m
+        limits:
+          memory: 192Mi
     {{- end }}
     {{- if include "addon.isOpenShift" . }}
     # Do not block api requests if kyverno is unavailable, i.e. following crc stop/start
