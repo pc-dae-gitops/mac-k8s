@@ -230,8 +230,8 @@ without looking for it.
   and why, and check it worked, e.g. the pods rolled or the Kustomization is Ready. Don't repeat an action that didn't
   fix it: find the cause. When it says it was a dry run, nothing changed.
 - When `cluster-action` refuses for its rate limit, HTTP 429, don't hand the problem to a human for that: say in your
-  comment what you will do once the limit allows it, an hour after the earlier actions at most, and leave the issue
-  with you. When it refuses for any other reason, read why before you try anything else.
+  comment what you will do once the limit allows it, at the time its message says to try again after, and leave the
+  issue with you. When it refuses for any other reason, read why before you try anything else.
 - Before you ask a human to change the cluster, look for a way to make the same change through Git, which only needs a
   human to approve the pull request, e.g. a HelmRelease's `spec.uninstall.disableHooks` or `spec.upgrade.force`, or
   its `install` and `upgrade` `remediation`, a Kustomization's `spec.force: true` to recreate an object whose

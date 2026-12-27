@@ -700,6 +700,7 @@ for rule in \
     "recover it with \`cluster-action\`" \
     "Do this even when \`cluster-action\` has cleared the symptom" \
     "When \`cluster-action\` refuses for its rate limit, HTTP 429, don't hand the problem to a human for that" \
+    "at the time its message says to try again after" \
     "Before you ask a human to change the cluster, look for a way to make the same change through Git" \
     "raise an issue, with \`raise-issue\`, on the repository that could automate that kind of step"; do
     grep -qF -- "${rule}" <<< "${policy}" || fail "agent-policy.md no longer says: ${rule}"
