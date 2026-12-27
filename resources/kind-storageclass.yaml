@@ -8,3 +8,15 @@ metadata:
 provisioner: rancher.io/local-path
 reclaimPolicy: Delete
 volumeBindingMode: WaitForFirstConsumer
+---
+# Volumes on the node container's own disk, /var/local-path-node, rather than the Mac's ${KIND_DATA_DIR}/storage, for
+# workloads that need extended attributes, which Docker Desktop's file sharing doesn't support, e.g. Mimir's filesystem
+# bucket. They're kept while the node container exists, and lost when the cluster is recreated. kind-cluster.sh sets
+# local-path-provisioner's paths for each class, see ensure_storage
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: local-node
+provisioner: rancher.io/local-path
+reclaimPolicy: Delete
+volumeBindingMode: WaitForFirstConsumer

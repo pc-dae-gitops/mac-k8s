@@ -18,10 +18,15 @@ function fail() {
   failures=$((failures + 1))
 }
 
-# Stubs, kind create cluster copies its configuration to ${STUB_OUT}/kind.yaml
+# Stubs, kind create cluster copies its configuration to ${STUB_OUT}/kind.yaml, kind get clusters lists STUB_CLUSTERS,
+# kubectl logs its arguments to ${STUB_OUT}/kubectl.log and keeps the storage classes, persistent volumes and
+# local-path-provisioner's config.json in ${STUB_STATE}
 mkdir -p "${test_dir}/stubs"
 cat > "${test_dir}/stubs/kind" <<'EOT'
 #!/usr/bin/env bash
+if [ "${1:-} ${2:-}" == "get clusters" ]; then
+  [ -z "${STUB_CLUSTERS:-}" ] || echo "${STUB_CLUSTERS}"
+fi
 if [ "${1:-}" == "create" ]; then
   while [ $# -gt 0 ]; do
     if [ "${1}" == "--config" ]; then
@@ -40,9 +45,14 @@ fi
 EOT
 cat > "${test_dir}/stubs/kubectl" <<'EOT'
 #!/usr/bin/env bash
-if [ "${1:-}" == "get" ] && [ "${2:-}" == "csr" ]; then
-  echo '{"items":[]}'
-fi
+echo "$*" >> "${STUB_OUT}/kubectl.log"
+case "$*" in
+  "get csr"*) echo '{"items":[]}';;
+  "get storageclass -o json") cat "${STUB_STATE}/storageclasses.json";;
+  "get pv -o json") cat "${STUB_STATE}/pvs.json";;
+  "-n local-path-storage get configmap local-path-config "*) cat "${STUB_STATE}/config.json";;
+  "-n local-path-storage patch configmap local-path-config "*) jq -r '.data["config.json"]' <<< "${!#}" > "${STUB_STATE}/config.json";;
+esac
 EOT
 chmod +x "${test_dir}/stubs/"*
 
@@ -50,6 +60,40 @@ chmod +x "${test_dir}/stubs/"*
 mkdir -p "${test_dir}/env"
 touch "${test_dir}/env/.envrc"
 touch "${test_dir}/CA.cer" "${test_dir}/CA.key"
+
+# The cluster's state as kind creates it: its standard class and local-path-provisioner's default config.json, the
+# classes resources/kind-storageclass.yaml adds, another provisioner's class, and a local-path volume whose class
+# has been deleted
+function reset_state() {
+  rm -rf "${test_dir}/state"
+  mkdir -p "${test_dir}/state"
+  cat > "${test_dir}/state/storageclasses.json" <<'EOT'
+{"items": [
+  {"metadata": {"name": "standard"}, "provisioner": "rancher.io/local-path"},
+  {"metadata": {"name": "hostpath"}, "provisioner": "rancher.io/local-path"},
+  {"metadata": {"name": "local-node"}, "provisioner": "rancher.io/local-path"},
+  {"metadata": {"name": "gp3"}, "provisioner": "ebs.csi.aws.com"}
+]}
+EOT
+  cat > "${test_dir}/state/pvs.json" <<'EOT'
+{"items": [
+  {"metadata": {"name": "pvc-1", "annotations": {"pv.kubernetes.io/provisioned-by": "rancher.io/local-path"}}, "spec": {"storageClassName": "standard"}},
+  {"metadata": {"name": "pvc-2", "annotations": {"pv.kubernetes.io/provisioned-by": "rancher.io/local-path"}}, "spec": {"storageClassName": "old"}},
+  {"metadata": {"name": "pvc-3", "annotations": {"pv.kubernetes.io/provisioned-by": "ebs.csi.aws.com"}}, "spec": {"storageClassName": "gp2"}}
+]}
+EOT
+  cat > "${test_dir}/state/config.json" <<'EOT'
+{
+        "nodePathMap":[
+        {
+                "node":"DEFAULT_PATH_FOR_NON_LISTED_NODES",
+                "paths":["/var/local-path-provisioner"]
+        }
+        ]
+}
+EOT
+}
+reset_state
 
 # Runs kind-cluster.sh with the given KIND_EXTRAS and KIND_HOST_DATA_DIR, and KIND_IMAGE_GC_MAX_AGE from
 # IMAGE_GC_MAX_AGE, the rendered configuration is in ${test_dir}/out/kind.yaml and its output in ${test_dir}/out/output
@@ -62,6 +106,7 @@ function run_kind_cluster() {
   env -u KIND_HOST_DATA_DIR -u KIND_IMAGE_GC_MAX_AGE \
     PATH="${test_dir}/stubs:${PATH}" \
     STUB_OUT="${test_dir}/out" \
+    STUB_STATE="${test_dir}/state" \
     CLUSTER_ENV_DIR="${test_dir}/env" \
     HOME="${test_dir}" \
     KIND_DATA_DIR="${test_dir}/data" \
@@ -136,6 +181,61 @@ if run_kind_cluster "host-data" "${test_dir}/missing"; then
 else
   [ ! -f "${test_dir}/out/kind.yaml" ] || fail "host-data missing: the cluster should not be created"
   grep -q "needs KIND_HOST_DATA_DIR" "${test_dir}/out/output" || fail "host-data missing: expected an error message"
+fi
+
+# The storage class and path config.json gives each local-path class, local-node on the node, the others on the Mac
+function class_path() {
+  jq -r --arg class "${1}" '.storageClassConfigs[$class].nodePathMap // [] |
+    map(select(.node == "DEFAULT_PATH_FOR_NON_LISTED_NODES") | .paths | join(",")) | join(";")' "${test_dir}/state/config.json"
+}
+
+function check_storage() {
+  local name="${1}"
+  grep -qx "apply -f .*resources/kind-storageclass.yaml" "${test_dir}/out/kubectl.log" ||
+    fail "${name}: expected resources/kind-storageclass.yaml applied"
+  [ "$(jq -c .nodePathMap "${test_dir}/state/config.json")" == "[]" ] || fail "${name}: expected nodePathMap []"
+  [ "$(class_path local-node)" == "/var/local-path-node" ] || fail "${name}: expected local-node on /var/local-path-node, got $(class_path local-node)"
+  for class in standard hostpath old; do
+    [ "$(class_path "${class}")" == "/var/local-path-provisioner" ] ||
+      fail "${name}: expected ${class} on /var/local-path-provisioner, got $(class_path "${class}")"
+  done
+  [ "$(jq -c '.storageClassConfigs | keys' "${test_dir}/state/config.json")" == '["hostpath","local-node","old","standard"]' ] ||
+    fail "${name}: expected only the local-path classes in storageClassConfigs, got $(jq -c '.storageClassConfigs | keys' "${test_dir}/state/config.json")"
+}
+
+echo "Test: resources/kind-storageclass.yaml has the local-node class on local-path-provisioner"
+yq -e 'select(.metadata.name == "local-node") | .provisioner == "rancher.io/local-path" and
+  .volumeBindingMode == "WaitForFirstConsumer" and .reclaimPolicy == "Delete"' \
+  "${SCRIPT_DIR}/../../resources/kind-storageclass.yaml" >/dev/null || fail "kind-storageclass.yaml: local-node class missing or wrong"
+[ "$(yq ea '[select(.kind == "StorageClass") | .metadata.name] | sort | join(" ")' "${SCRIPT_DIR}/../../resources/kind-storageclass.yaml")" == "hostpath local-node" ] ||
+  fail "kind-storageclass.yaml: expected the hostpath and local-node classes"
+
+echo "Test: a new cluster gets the storage classes and their paths"
+reset_state
+if run_kind_cluster "" ""; then
+  check_storage "new cluster"
+else
+  fail "new cluster: kind-cluster.sh failed"; cat "${test_dir}/out/output" >&2
+fi
+
+echo "Test: running it again on the cluster leaves config.json alone"
+before="$(cat "${test_dir}/state/config.json")"
+if STUB_CLUSTERS=local run_kind_cluster "" ""; then
+  check_storage "existing cluster, again"
+  ! grep -q "patch configmap local-path-config" "${test_dir}/out/kubectl.log" || fail "existing cluster, again: config.json patched again"
+  [ "$(cat "${test_dir}/state/config.json")" == "${before}" ] || fail "existing cluster, again: config.json changed"
+  [ ! -f "${test_dir}/out/kind.yaml" ] || fail "existing cluster, again: the cluster should not be created"
+else
+  fail "existing cluster, again: kind-cluster.sh failed"; cat "${test_dir}/out/output" >&2
+fi
+
+echo "Test: an existing cluster created before the local-node class gets it, and the paths"
+reset_state
+if STUB_CLUSTERS=local run_kind_cluster "" ""; then
+  check_storage "existing cluster"
+  [ ! -f "${test_dir}/out/kind.yaml" ] || fail "existing cluster: the cluster should not be created"
+else
+  fail "existing cluster: kind-cluster.sh failed"; cat "${test_dir}/out/output" >&2
 fi
 
 if [ "${failures}" -gt 0 ]; then
