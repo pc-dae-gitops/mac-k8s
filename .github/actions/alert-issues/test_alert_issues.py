@@ -262,6 +262,17 @@ class AlertIssuesTest(unittest.TestCase):
         self.assertEqual(len(self.stub.issues), 1)
         self.assertTrue(self.stub.comments[100][0].startswith("Still firing."))
 
+    def test_issue_asks_the_agent_to_heal_before_handing_over(self):
+        # Issue #143: humans only approve pull requests, so the issue asks the agent to recover the cluster itself and
+        # to hand over only a step it can't do, raising an issue to automate it
+        self.handle(grafana(galert("aaaa000000000002")))
+        body = " ".join(self.stub.issues[0]["body"].split())
+        self.assertIn("recover it with the orchestration server's recovery actions, and still fix the cause", body)
+        self.assertIn("Hand it to a human only for a step that neither a recovery action nor a pull request can do",
+                      body)
+        self.assertIn("raise an issue to automate that step", body)
+        self.assertNotIn("@claude", body)  # the body never mentions the trigger phrase
+
     def test_still_firing_updates_its_comment(self):
         fp = "aaaa000000000011"
         self.handle(grafana(galert(fp)))

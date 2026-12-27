@@ -349,8 +349,10 @@ def issue_body(alert, previous):
     lines = [
         "An alert is firing. Investigate it, find the cause and fix it with a pull request, or say why no change is",
         "needed. When the fix belongs in another repository, e.g. an application's, raise an issue there and link it",
-        "here. Alerts are a guide: if it is transient, already being fixed or not worth a change, say so. If it needs a",
-        "human rather than you, say so and remove the agent's label. The comments the alert workflow adds below are",
+        "here. When something in the cluster is stuck now, recover it with the orchestration server's recovery actions,",
+        "and still fix the cause. Alerts are a guide: if it is transient, already being fixed or not worth a change, say",
+        "so. Hand it to a human only for a step that neither a recovery action nor a pull request can do: say so, remove",
+        "the agent's label, and raise an issue to automate that step. The comments the alert workflow adds below are",
         "status updates: it comments while the alert is still firing, and closes this issue when the alert resolves,",
         "unless an open pull request refers to it or a human has removed the agent's label.",
         "",
