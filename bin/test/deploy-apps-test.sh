@@ -5,7 +5,9 @@
 # The script is copied into a test folder with stub envs.sh and lib.sh, which set the environment and stub the cluster
 # functions, and a stub vault command, which logs its calls, so it runs without a cluster or Vault.
 # An arc-runners release with targetReader enabled gets read access to the Claude agent's EKS credentials and
-# kubeconfig in its app's Vault policy, and a key that isn't a plain path is rejected.
+# kubeconfig in its namespace's Vault policy, and a key that isn't a plain path is rejected. Apps sharing a namespace
+# share its ns-<namespace> policy, which starts with the shared secrets, and its role has only that policy.
+# bin/test/vault-app-auth-test.sh runs deploy-apps.sh against a Vault dev server.
 # usage: bin/test/deploy-apps-test.sh, needs yq
 
 set -euo pipefail
@@ -42,6 +44,7 @@ function combined_ca_certs() { echo "combined_ca_certs" >> "${STUB_LOG}"; }
 function ensure_namespace() { echo "ensure_namespace $*" >> "${STUB_LOG}"; }
 function add_mirror_image_pull_secret() { echo "add_mirror_image_pull_secret $*" >> "${STUB_LOG}"; }
 function proxy_cert() { echo "proxy_cert $*" >> "${STUB_LOG}"; }
+function vault_namespace_common_policy() { echo 'path "secret/data/common" {}'; }
 EOT
 
 cat > "${test_dir}/stubs/vault" <<'EOT'
@@ -123,6 +126,25 @@ else
   fail "two apps: deploy-apps.sh failed"; cat "${test_dir}/output" >&2
 fi
 
+echo "Test: apps sharing a namespace share its policy and role"
+if run_case "spec:
+  defaultValues:
+    apps:
+      - name: app1
+        namespace: shared
+      - name: app2
+        namespace: shared"; then
+  sed -n '/^vault policy write ns-shared /,/^vault write /p' "${test_dir}/calls.log" | tail -n +2 > "${test_dir}/policy-shared"
+  for rule in 'path "secret/data/common" {}' 'path "secret/data/apps/app1/\*" {' 'path "secret/data/apps/app2/\*" {'; do
+    grep -q "^  ${rule}$" "${test_dir}/policy-shared" ||
+      { fail "shared namespace: the policy doesn't have ${rule}"; cat "${test_dir}/calls.log" >&2; }
+  done
+  grep -q "^vault write auth/kubernetes/role/shared bound_service_account_names=vault-secrets bound_service_account_namespaces=shared policies=ns-shared ttl=1h$" \
+    "${test_dir}/calls.log" || { fail "shared namespace: the role should have only the ns-shared policy"; cat "${test_dir}/calls.log" >&2; }
+else
+  fail "shared namespace: deploy-apps.sh failed"; cat "${test_dir}/output" >&2
+fi
+
 echo "Test: an arc-runners release with targetReader enabled can read the Claude agent's EKS credentials and kubeconfig"
 if run_case "spec:
   defaultValues:
@@ -156,14 +178,14 @@ if run_case "spec:
 else
   grep -q "targetReader secret key bad\*key may only contain" "${test_dir}/output" ||
     { fail "targetReader: expected the invalid key error"; cat "${test_dir}/output" >&2; }
-  sed -n '/^vault policy write app-claude-a /,/^vault /p' "${test_dir}/calls.log" > "${test_dir}/policy-a"
-  sed -n '/^vault policy write app-claude-b /,/^vault /p' "${test_dir}/calls.log" > "${test_dir}/policy-b"
+  sed -n '/^vault policy write ns-claude-a /,/^vault /p' "${test_dir}/calls.log" > "${test_dir}/policy-a"
+  sed -n '/^vault policy write ns-claude-b /,/^vault /p' "${test_dir}/calls.log" > "${test_dir}/policy-b"
   for key in claude-agent-aws-read claude-agent-eks-kubeconfig; do
     grep -q "^  path \"secret/data/${key}\" {$" "${test_dir}/policy-a" ||
       { fail "targetReader enabled: the policy doesn't grant ${key}"; cat "${test_dir}/calls.log" >&2; }
     ! grep -q "${key}" "${test_dir}/policy-b" || fail "targetReader disabled: the policy grants ${key}"
   done
-  ! grep -q "^vault policy write app-claude-c " "${test_dir}/calls.log" || fail "targetReader: the invalid key's policy was written"
+  ! grep -q "^vault policy write ns-claude-c " "${test_dir}/calls.log" || fail "targetReader: the invalid key's policy was written"
 fi
 
 echo "Test: a failure configuring an app fails the script and doesn't report the apps configured"

@@ -186,14 +186,13 @@ function configure_vault_environment() {
     fi
 }
 
-# Write the Vault policies for the secrets written by secrets.sh and aws-creds.sh, using the settings set by
-# configure_vault_environment. namespace-common is attached to every app namespace's role, see deploy-apps.sh, for the
-# ExternalSecrets in local-cluster/templates/namespace/vault.yaml. flux-system is attached to the flux-system role,
-# for the ExternalSecrets in local-cluster/bases/flux/secrets.yaml and local-cluster/targets/eks/credentials
-# Usage: write_vault_common_policies [vault option]...
-function write_vault_common_policies() {
+# The shared secrets every app namespace reads, for the ExternalSecrets in local-cluster/templates/namespace/vault.yaml:
+# the namespace-common policy, and the start of each app namespace's ns-<namespace> policy, see deploy-apps.sh. The apps
+# ResourceSet, local-cluster/resourcesets/apps.yaml, renders the same paths for the vault-app-auth Job,
+# bin/test/vault-app-auth-test.sh checks they match
+function vault_namespace_common_policy() {
     local secrets="${VAULT_KV_MOUNT}/data/${VAULT_SECRETS_PREFIX}"
-    vault policy write "$@" "${VAULT_POLICY_PREFIX}namespace-common" - >/dev/null <<EOF
+    cat <<EOF
 path "${secrets}github-repo-read-credentials" {
   capabilities = ["read"]
 }
@@ -201,6 +200,17 @@ path "${secrets}github-repo-write-token" {
   capabilities = ["read"]
 }
 EOF
+}
+
+# Write the Vault policies for the secrets written by secrets.sh and aws-creds.sh, using the settings set by
+# configure_vault_environment. namespace-common is the shared secrets of the ExternalSecrets in
+# local-cluster/templates/namespace/vault.yaml, which each app namespace's ns-<namespace> policy also grants, see
+# deploy-apps.sh, kept for the roles written before those policies. flux-system is attached to the flux-system role,
+# for the ExternalSecrets in local-cluster/bases/flux/secrets.yaml and local-cluster/targets/eks/credentials
+# Usage: write_vault_common_policies [vault option]...
+function write_vault_common_policies() {
+    local secrets="${VAULT_KV_MOUNT}/data/${VAULT_SECRETS_PREFIX}"
+    vault_namespace_common_policy | vault policy write "$@" "${VAULT_POLICY_PREFIX}namespace-common" - >/dev/null
     vault policy write "$@" "${VAULT_POLICY_PREFIX}flux-system" - >/dev/null <<EOF
 path "${secrets}github-repo-write-token" {
   capabilities = ["read"]
@@ -222,6 +232,55 @@ path "${secrets}apps/+/tf-vars" {
   capabilities = ["read"]
 }
 EOF
+}
+
+# Write the in-cluster Vault's vault-app-auth policy and role, for the vault-app-auth Job, which writes the app
+# namespaces' policies and roles from the apps list, see local-cluster/resourcesets/apps.yaml, issue #145, so a new app
+# doesn't need a human to run deploy-apps.sh with the root token. The Job's service account, vault-app-auth in the
+# vault-app-auth namespace, can only:
+# - write policies named ns-*, the per namespace policies deploy-apps.sh also writes, not namespace-common,
+#   flux-system, admin or its own
+# - write Kubernetes auth roles bound to the vault-secrets service account, or vault-secrets and arc-runner-sa, in one
+#   namespace, with one ns-* policy and a ttl of 1h, and no other setting, e.g. token_policies. Not the flux-system role
+#   or its own, and not bound to flux-system, vault, vault-app-auth, external-secrets or kube-system
+# Vault compares a parameter's whole value with the allowed and denied values, which may start or end with a * glob,
+# so the roles' parameters are comma separated strings, not lists: a list would never match, and a comma in a
+# namespace or policies value, a second item, or a * in a namespace is denied. A policy's content can't be limited, so
+# whatever runs as the Job's service account can grant any Vault access to the app namespaces' service accounts
+# through an ns-* policy, only the ResourceSet's Job in vault-app-auth uses it.
+# bin/test/vault-app-auth-test.sh checks the policy against a Vault dev server.
+# Usage: write_vault_app_auth_writer [vault option]...
+function write_vault_app_auth_writer() {
+    local mount="${VAULT_AUTH_MOUNT:-kubernetes}"
+    vault policy write "$@" vault-app-auth - >/dev/null <<EOF
+path "sys/policies/acl/ns-*" {
+  capabilities = ["create", "update"]
+}
+path "auth/${mount}/role/*" {
+  capabilities = ["create", "update"]
+  allowed_parameters = {
+    "bound_service_account_names" = ["vault-secrets", "vault-secrets,arc-runner-sa"]
+    "bound_service_account_namespaces" = []
+    "policies" = ["ns-*"]
+    "ttl" = ["1h"]
+  }
+  denied_parameters = {
+    "bound_service_account_namespaces" = ["flux-system", "vault", "vault-app-auth", "external-secrets", "kube-system", "***", "*,*"]
+    "policies" = ["*,*"]
+  }
+}
+path "auth/${mount}/role/flux-system" {
+  capabilities = ["deny"]
+}
+path "auth/${mount}/role/vault-app-auth" {
+  capabilities = ["deny"]
+}
+EOF
+    vault write "$@" "auth/${mount}/role/vault-app-auth" \
+      bound_service_account_names=vault-app-auth \
+      bound_service_account_namespaces=vault-app-auth \
+      policies=vault-app-auth \
+      ttl=10m >/dev/null
 }
 
 # Fail if the cluster repository's checked out branch isn't GITHUB_MGMT_BRANCH, the branch Flux deploys.

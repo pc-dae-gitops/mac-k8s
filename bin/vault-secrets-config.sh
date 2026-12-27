@@ -81,3 +81,7 @@ vault write $tls_skip auth/kubernetes/role/flux-system \
   bound_service_account_namespaces=flux-system \
   policies=flux-system \
   ttl=1h
+
+# The vault-app-auth Job's policy and role, it writes the app namespaces' policies and roles from the apps list, see
+# write_vault_app_auth_writer in lib.sh and local-cluster/resourcesets/apps.yaml
+write_vault_app_auth_writer $tls_skip

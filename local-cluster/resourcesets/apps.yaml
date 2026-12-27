@@ -32,6 +32,8 @@
 #                       the flux-system SecretStore, at apps/<app>/tf-vars, e.g. for an ExternalSecret in the manifests.
 #                       Removing the app or its infra does not delete the Kustomization, which would prune the Terraform
 #                       objects and destroy the infrastructure, suspend it and delete the Terraform objects instead
+# With the in-cluster Vault, the vault-app-auth Job, which writes each app namespace's Vault policy and Kubernetes auth
+# role, see the end of the template, issue #145
 apiVersion: fluxcd.controlplane.io/v1
 kind: ResourceSet
 metadata:
@@ -530,4 +532,222 @@ spec:
           name: << $app >>-infra
           namespace: flux-system
     <<- end >>
+    <<- end >>
+    <<- /*
+      The Vault policies and Kubernetes auth roles of the app namespaces, issue #145, so adding an app to the apps list is
+      enough for its SecretStore to log in to Vault, without a human running deploy-apps.sh with the root token. Only with
+      the in-cluster Vault, an external Vault's are written by deploy-apps.sh with the caller's Vault session.
+      They are what deploy-apps.sh's add_vault_auth writes, bin/test/vault-app-auth-test.sh checks they match: one
+      policy per namespace, ns-<namespace>, with the shared secrets every namespace reads, as namespace-common, see
+      vault_namespace_common_policy in bin/lib.sh, and for each of the namespace's apps apps/<app>/*, its external-only
+      secrets and, for an arc-runners release with targetReader enabled, the Claude agent's EKS credentials and
+      kubeconfig. One role per namespace, bound to vault-secrets, and arc-runner-sa if the namespace has an arc-runners
+      release, with the namespace's policy.
+      The vault-app-auth Job writes them, logged in to Vault with Kubernetes auth as the vault-app-auth role, which
+      vault-secrets-config.sh creates, see write_vault_app_auth_writer in bin/lib.sh. Its Vault policy only writes ns-*
+      policies, and roles with those service accounts and one ns-* policy, not the flux-system role, its own, or a role
+      for a system namespace. The policies are rendered here from the apps list in the configuration repository,
+      nothing an app's namespace can change. The Job runs again when they change, and every one to two hours, as a
+      finished Job is deleted an hour later and the ResourceSet recreates it at its next hourly reconciliation
+    */ ->>
+    <<- if and (eq "${externalVault:=false}" "false") (eq "${vaultStoreSuffix:=}" "") >>
+    <<- $kv := printf "${vaultKvMount:=secrets}/data/${vaultSecretsPrefix:=}" >>
+    <<- $read := "{\n  capabilities = [\"read\"]\n}\n" >>
+    <<- $pathRe := "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$" >>
+    <<- $runnersRe := "(^|/)arc-runners/chart/?$" >>
+    <<- $auth := dict >>
+    <<- $nsPolicy := dict >>
+    <<- $nsRunners := dict >>
+    <<- range $a := inputs.apps >>
+    <<- $app := $a.name >>
+    <<- $ns := $a.namespace >>
+    <<- if not (regexMatch "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$" $app) >><<- fail (printf "app name %s is not a valid Kubernetes name" $app) >><<- end >>
+    <<- if not (regexMatch "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$" $ns) >><<- fail (printf "app %s namespace %s is not a valid Kubernetes name" $app $ns) >><<- end >>
+    <<- /* The shared secrets, as vault_namespace_common_policy in bin/lib.sh */ ->>
+    <<- $policy := get $nsPolicy $ns | default (printf "path \"%sgithub-repo-read-credentials\" %spath \"%sgithub-repo-write-token\" %s" $kv $read $kv $read) >>
+    <<- $policy = printf "%spath \"%sapps/%s/*\" %s" $policy $kv $app $read >>
+    <<- range $s, $v := get $a "secrets" | default dict >>
+    <<- if and (kindIs "map" $v) (eq (toString (dig "external" false $v)) "true") >>
+    <<- if not (regexMatch $pathRe $s) >><<- fail (printf "%s external secret %s may only contain letters, digits, '.', '_', '-' and '/'" $app $s) >><<- end >>
+    <<- $policy = printf "%spath \"${vaultKvMount:=secrets}/data/%s\" %s" $policy $s $read >>
+    <<- end >>
+    <<- end >>
+    <<- $targetPaths := list >>
+    <<- range $r := get $a "releases" | default list >>
+    <<- if regexMatch $runnersRe (get $r "chart" | default "" | toString) >>
+    <<- $_ := set $nsRunners $ns true >>
+    <<- $reader := dig "values" "targetReader" dict $r >>
+    <<- if eq (toString (get $reader "enabled" | default false)) "true" >>
+    <<- $targetPaths = append $targetPaths (get $reader "awsSecretKey" | default "claude-agent-aws-read" | toString) >>
+    <<- $targetPaths = append $targetPaths (get $reader "kubeconfigSecretKey" | default "claude-agent-eks-kubeconfig" | toString) >>
+    <<- end >>
+    <<- end >>
+    <<- end >>
+    <<- range $p := $targetPaths | uniq | sortAlpha >>
+    <<- if not (regexMatch $pathRe $p) >><<- fail (printf "%s targetReader secret key %s may only contain letters, digits, '.', '_', '-' and '/'" $app $p) >><<- end >>
+    <<- $policy = printf "%spath \"%s%s\" %s" $policy $kv $p $read >>
+    <<- end >>
+    <<- $_ := set $nsPolicy $ns $policy >>
+    <<- end >>
+    <<- range $ns, $policy := $nsPolicy >>
+    <<- /* Comma separated strings, not lists, the vault-app-auth Vault policy compares each parameter's whole value */ ->>
+    <<- $accounts := ternary "vault-secrets,arc-runner-sa" "vault-secrets" (hasKey $nsRunners $ns) >>
+    <<- $role := dict "bound_service_account_names" $accounts "bound_service_account_namespaces" $ns "policies" (printf "ns-%s" $ns) "ttl" "1h" >>
+    <<- $_ := set $auth (printf "ns-%s.policy.hcl" $ns) $policy >>
+    <<- $_ := set $auth (printf "%s.role.json" $ns) (toJson $role) >>
+    <<- end >>
+    ---
+    apiVersion: v1
+    kind: Namespace
+    metadata:
+      name: vault-app-auth
+    ---
+    apiVersion: v1
+    kind: ServiceAccount
+    metadata:
+      name: vault-app-auth
+      namespace: vault-app-auth
+    ---
+    apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: ${vaultCaConfigMap:=local-ca}
+      namespace: vault-app-auth
+      annotations:
+        fluxcd.controlplane.io/copyFrom: flux-system/${vaultCaConfigMap:=local-ca}
+    <<- if ne "${imagePullSecretName:=}" "" >>
+    ---
+    apiVersion: v1
+    kind: Secret
+    metadata:
+      name: ${imagePullSecretName:=}
+      namespace: vault-app-auth
+      annotations:
+        fluxcd.controlplane.io/copyFrom: vault/${imagePullSecretName:=}
+    <<- end >>
+    ---
+    # ns-<namespace>.policy.hcl is the ns-<namespace> policy, <namespace>.role.json the role named after the namespace
+    apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: vault-app-auth
+      namespace: vault-app-auth
+    data:
+      <<- range $k, $v := $auth >>
+      << $k >>: << toJson $v >>
+      <<- end >>
+    ---
+    apiVersion: batch/v1
+    kind: Job
+    metadata:
+      name: vault-app-auth
+      namespace: vault-app-auth
+      annotations:
+        # A Job's pod template can't be changed, recreate it when the policies and roles change
+        fluxcd.controlplane.io/force: enabled
+    spec:
+      # Retries for about an hour, with backoff, e.g. while Vault is sealed
+      backoffLimit: 12
+      # Deleted an hour after it finishes, the ResourceSet recreates it at its next reconciliation, so it runs again,
+      # restoring a lost role or policy, or retrying after it failed
+      ttlSecondsAfterFinished: 3600
+      template:
+        metadata:
+          annotations:
+            vault-app-auth/checksum: << toJson $auth | sha256sum | trunc 16 >>
+        spec:
+          serviceAccountName: vault-app-auth
+          restartPolicy: Never
+          <<- if ne "${imagePullSecretName:=}" "" >>
+          imagePullSecrets:
+            - name: ${imagePullSecretName:=}
+          <<- end >>
+          securityContext:
+            runAsNonRoot: true
+            <<- if ne "${clusterType:=k8s}" "crc" >>
+            # The image's vault user, OpenShift's restricted SCC assigns one instead
+            runAsUser: 100
+            runAsGroup: 1000
+            <<- end >>
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: vault-app-auth
+              # The Vault CLI, the version the vault chart's server runs, see local-cluster/core/charts/common/vault
+              image: ${mirrorRegistry:=docker.io}/hashicorp/vault:1.18.1
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  # No braced variables, Flux would substitute them. bin/test/vault-app-auth-test.sh runs it with a
+                  # VAULT_TOKEN and VAULT_APP_AUTH_DIR
+                  set -eu
+                  if ! printenv VAULT_TOKEN >/dev/null; then
+                    VAULT_TOKEN="$(vault write -field=token auth/${vaultAuthMount:=kubernetes}/login role=vault-app-auth \
+                      jwt=@/var/run/secrets/kubernetes.io/serviceaccount/token)"
+                    export VAULT_TOKEN
+                  fi
+                  dir="$(printenv VAULT_APP_AUTH_DIR || echo /etc/vault-app-auth)"
+                  failed=0
+                  for file in "$dir"/*.policy.hcl; do
+                    [ -e "$file" ] || continue
+                    policy="$(basename "$file" .policy.hcl)"
+                    if vault policy write "$policy" "$file" >/dev/null; then
+                      echo "Wrote Vault policy: $policy"
+                    else
+                      echo "ERROR: failed to write Vault policy: $policy" >&2
+                      failed=1
+                    fi
+                  done
+                  for file in "$dir"/*.role.json; do
+                    [ -e "$file" ] || continue
+                    role="$(basename "$file" .role.json)"
+                    if vault write "auth/${vaultAuthMount:=kubernetes}/role/$role" - <"$file" >/dev/null; then
+                      echo "Wrote Vault role: $role, $(cat "$file")"
+                    else
+                      echo "ERROR: failed to write Vault role: $role" >&2
+                      failed=1
+                    fi
+                  done
+                  exit "$failed"
+              env:
+                - name: VAULT_ADDR
+                  value: ${vaultServer:=https://vault.vault.svc:8200}
+                - name: VAULT_CACERT
+                  value: /etc/vault-ca/ca.crt
+                - name: HOME
+                  value: /tmp
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 32Mi
+                limits:
+                  memory: 128Mi
+              volumeMounts:
+                - name: auth
+                  mountPath: /etc/vault-app-auth
+                  readOnly: true
+                - name: vault-ca
+                  mountPath: /etc/vault-ca
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: auth
+              configMap:
+                name: vault-app-auth
+            - name: vault-ca
+              configMap:
+                name: ${vaultCaConfigMap:=local-ca}
+                items:
+                  - key: ${vaultCaKey:=CA.cer}
+                    path: ca.crt
+            - name: tmp
+              emptyDir: {}
     <<- end >>

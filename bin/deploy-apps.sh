@@ -4,7 +4,7 @@
 # The ResourceSet (local-cluster/resourcesets/apps.yaml) creates the namespaces and Flux Kustomizations,
 # this script writes each app's secrets to Vault and the Vault policies and roles used by External Secrets, and
 # creates the image pull secret, proxy-config and custom-ca ConfigMaps used by the apps in a corporate environment
-# Version: 2.1
+# Version: 2.2
 # Author: Paul Carlton (mailto:paul.carlton@dae.mn)
 
 set -euo pipefail
@@ -83,14 +83,62 @@ function add_corp_config()
     proxy_cert "${nameSpace}" </dev/null
 }
 
+function app_policy()
+{
+    # Print the Vault policy rules for the app named by appName: apps/<app name>/*, the app's external-only secrets and,
+    # for an arc-runners release with targetReader enabled, the Claude agent's EKS credentials and kubeconfig. The
+    # apps ResourceSet renders the same rules for the vault-app-auth Job, in the same order, the external paths and
+    # targetReader keys sorted, bin/test/vault-app-auth-test.sh checks they match
+    # stdin is redirected so yq does not consume the app list being read by the while loop
+    local external_paths external_path
+    external_paths="$(yq '.spec.defaultValues.apps[] | select(.name == strenv(appName)) | (.secrets // {}) | to_entries[] |
+      select(.value != null and (.value.external // false) == true) | .key' "${apps_file}" </dev/null | LC_ALL=C sort)"
+    echo "path \"${VAULT_KV_MOUNT}/data/${VAULT_SECRETS_PREFIX}apps/${appName}/*\" {
+  capabilities = [\"read\"]
+}"
+    while read -r external_path; do
+      [ -z "${external_path}" ] && continue
+      # Interpolated into the policy, reject glob (* +) and quoting characters, so it can't grant more than the path
+      if [[ ! "${external_path}" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]]; then
+        echo "ERROR: ${appName} external secret ${external_path} may only contain letters, digits, '.', '_', '-' and '/'" >&2
+        exit 1
+      fi
+      echo "path \"${VAULT_KV_MOUNT}/data/${external_path}\" {
+  capabilities = [\"read\"]
+}"
+    done <<< "${external_paths}"
+    # The Claude agent's read-only access to the EKS target cluster, an arc-runners release with targetReader enabled
+    # reads the credentials and kubeconfig aws-creds.sh writes, at <prefix><key>, see the chart's values.yaml
+    local target_paths target_path
+    # In an array, a top level comma would apply to the whole document, not the selected releases
+    target_paths="$(yq '[.spec.defaultValues.apps[] | select(.name == strenv(appName)) | (.releases // [])[] |
+      select((.chart // "") | test("(^|/)arc-runners/chart/?$")) | select((.values.targetReader.enabled // false | tostring) == "true") |
+      .values.targetReader | [.awsSecretKey // "claude-agent-aws-read", .kubeconfigSecretKey // "claude-agent-eks-kubeconfig"] | .[]] | .[]' \
+      "${apps_file}" </dev/null | LC_ALL=C sort -u)"
+    while read -r target_path; do
+      [ -z "${target_path}" ] && continue
+      if [[ ! "${target_path}" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]]; then
+        echo "ERROR: ${appName} targetReader secret key ${target_path} may only contain letters, digits, '.', '_', '-' and '/'" >&2
+        exit 1
+      fi
+      echo "path \"${VAULT_KV_MOUNT}/data/${VAULT_SECRETS_PREFIX}${target_path}\" {
+  capabilities = [\"read\"]
+}"
+    done <<< "${target_paths}"
+}
+
 function add_vault_auth()
 {
     # Give the namespace's vault-secrets service account, used by External Secrets, read access to its apps' secrets,
     # and arc-runner-sa, used by ARC runner job pods that read Vault directly with vault-action, if the namespace has an
     # ARC runner set, the arc-runners chart creates it, see local-cluster/apps/arc-runners/chart
-    # One policy per app, covering apps/<app name>/* and the app's external-only secrets
-    # One role per namespace, bound to the service accounts, with the policies of every app in that namespace plus
-    # namespace-common, so namespaces shared by apps work
+    # One policy per namespace, ns-<namespace>, with the shared secrets every namespace reads, as namespace-common, see
+    # vault_namespace_common_policy in lib.sh, and the rules of each app in the namespace, see app_policy, so namespaces
+    # shared by apps work. One role per namespace, bound to the service accounts, with that policy. It is rewritten for
+    # each of the namespace's apps, with all of them
+    # With the in-cluster Vault the vault-app-auth Job writes the same policies and roles when the apps list changes,
+    # see local-cluster/resourcesets/apps.yaml, with a Vault policy that only allows a role one ns-* policy, so a role
+    # has one policy, not namespace-common and one per app
     # With an external Vault the policies are named after the cluster, see configure_vault_environment in lib.sh
     # stdin is redirected so yq and vault do not consume the app list being read by the while loop
     local service_accounts="vault-secrets"
@@ -111,51 +159,22 @@ function add_vault_auth()
         return
     fi
 
-    local policies external_paths external_path policy
-    external_paths="$(yq '.spec.defaultValues.apps[] | select(.name == strenv(appName)) | (.secrets // {}) | to_entries[] |
-      select(.value != null and (.value.external // false) == true) | .key' "${apps_file}" </dev/null)"
-    policy="path \"${VAULT_KV_MOUNT}/data/${VAULT_SECRETS_PREFIX}apps/${appName}/*\" {
-  capabilities = [\"read\"]
-}"
-    while read -r external_path; do
-      [ -z "${external_path}" ] && continue
-      # Interpolated into the policy, reject glob (* +) and quoting characters, so it can't grant more than the path
-      if [[ ! "${external_path}" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]]; then
-        echo "ERROR: ${appName} external secret ${external_path} may only contain letters, digits, '.', '_', '-' and '/'" >&2
-        exit 1
-      fi
+    local policy ns_apps ns_app
+    policy="$(vault_namespace_common_policy)"
+    ns_apps="$(yq '.spec.defaultValues.apps[] | select(.namespace == strenv(nameSpace)) | .name' "${apps_file}" </dev/null)"
+    while read -r ns_app; do
+      [ -z "${ns_app}" ] && continue
+      # A failure in app_policy fails the assignment, and set -e stops the script
       policy="${policy}
-path \"${VAULT_KV_MOUNT}/data/${external_path}\" {
-  capabilities = [\"read\"]
-}"
-    done <<< "${external_paths}"
-    # The Claude agent's read-only access to the EKS target cluster, an arc-runners release with targetReader enabled
-    # reads the credentials and kubeconfig aws-creds.sh writes, at <prefix><key>, see the chart's values.yaml
-    local target_paths target_path
-    # In an array, a top level comma would apply to the whole document, not the selected releases
-    target_paths="$(yq '[.spec.defaultValues.apps[] | select(.name == strenv(appName)) | (.releases // [])[] |
-      select((.chart // "") | test("(^|/)arc-runners/chart/?$")) | select((.values.targetReader.enabled // false | tostring) == "true") |
-      .values.targetReader | [.awsSecretKey // "claude-agent-aws-read", .kubeconfigSecretKey // "claude-agent-eks-kubeconfig"] | .[]] | .[]' \
-      "${apps_file}" </dev/null | sort -u)"
-    while read -r target_path; do
-      [ -z "${target_path}" ] && continue
-      if [[ ! "${target_path}" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]]; then
-        echo "ERROR: ${appName} targetReader secret key ${target_path} may only contain letters, digits, '.', '_', '-' and '/'" >&2
-        exit 1
-      fi
-      policy="${policy}
-path \"${VAULT_KV_MOUNT}/data/${VAULT_SECRETS_PREFIX}${target_path}\" {
-  capabilities = [\"read\"]
-}"
-    done <<< "${target_paths}"
-    vault policy write "${VAULT_POLICY_PREFIX}app-${appName}" - >/dev/null <<< "${policy}"
-    policies="$(yq '[.spec.defaultValues.apps[] | select(.namespace == strenv(nameSpace)) | strenv(VAULT_POLICY_PREFIX) + "app-" + .name] | join(",")' \
-      "${apps_file}" </dev/null)"
-    echo "Create Vault role: ${nameSpace}, service accounts: ${service_accounts}, policies: ${VAULT_POLICY_PREFIX}namespace-common,${policies}"
+$(appName="${ns_app}" app_policy)"
+    done <<< "${ns_apps}"
+    local policy_name="${VAULT_POLICY_PREFIX}ns-${nameSpace}"
+    vault policy write "${policy_name}" - >/dev/null <<< "${policy}"
+    echo "Create Vault role: ${nameSpace}, service accounts: ${service_accounts}, policies: ${policy_name}"
     vault write "auth/${VAULT_AUTH_MOUNT}/role/${nameSpace}" \
       bound_service_account_names="${service_accounts}" \
       bound_service_account_namespaces="${nameSpace}" \
-      policies="${VAULT_POLICY_PREFIX}namespace-common,${policies}" \
+      policies="${policy_name}" \
       ttl=1h >/dev/null </dev/null
 }
 

@@ -2,7 +2,7 @@
 
 # Tests bin/ci-changes.sh on commits in a scratch git repository, checking its output for each kind of change.
 # Usage: bin/ci-changes-test.sh
-# Version: 1.16
+# Version: 1.17
 
 set -euo pipefail
 
@@ -159,7 +159,7 @@ expect "${base}" "${head}" "$(outputs false false false false false false true f
 
 base="${head}"
 head="$(commit local-cluster/resourcesets/apps.yaml local-cluster/core/charts/crc/release.yaml)"
-expect "${base}" "${head}" "$(outputs false false false false false false true false false true true true)"
+expect "${base}" "${head}" "$(outputs false false true false false false true false false true true true)"
 
 # The core addon charts and the HelmReleases that deploy them, issue #109
 for file in local-cluster/core/charts/k8s/kubelet-csr-approver/values.yaml local-cluster/core/charts/k8s/release.yaml \
@@ -201,6 +201,11 @@ expect "${base}" "${head}" "$(outputs false false true false false false false f
 
 base="${head}"
 head="$(commit bin/deploy-apps.sh)"
+expect "${base}" "${head}" "$(outputs false false true false false false false false)"
+
+# The vault-app-auth Job's Vault role, tested by bin/test/vault-app-auth-test.sh in the kind job, issue #145
+base="${head}"
+head="$(commit bin/vault-secrets-config.sh)"
 expect "${base}" "${head}" "$(outputs false false true false false false false false)"
 
 # aws-creds.sh, tested by bin/test/aws-creds-test.sh in the kind job, issue #81

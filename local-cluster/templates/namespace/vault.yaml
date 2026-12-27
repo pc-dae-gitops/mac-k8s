@@ -27,7 +27,7 @@ spec:
       auth:
         kubernetes:
           mountPath: ${vaultAuthMount:=kubernetes}
-          role: ${nameSpace} # Created by deploy-apps.sh
+          role: ${nameSpace} # Created by the vault-app-auth Job, see local-cluster/resourcesets/apps.yaml, or deploy-apps.sh
           serviceAccountRef:
             name: vault-secrets
 ---
