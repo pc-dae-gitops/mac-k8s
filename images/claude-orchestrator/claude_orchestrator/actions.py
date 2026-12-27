@@ -98,33 +98,48 @@ class Refused(Exception):
         super().__init__(message)
 
 
-class RateLimiter:
-    """At most per_repo actions an hour for a repository and per_object for one object, in memory."""
+def window_text(minutes: int) -> str:
+    if minutes == 60:
+        return "hour"
+    return "minute" if minutes == 1 else f"{minutes} minutes"
 
-    def __init__(self, per_repo: int, per_object: int, clock: Callable[[], float]):
+
+class RateLimiter:
+    """At most per_repo actions an hour for a repository, and per_object for one object in object_window_minutes, by
+    default once a minute, in memory."""
+
+    def __init__(self, per_repo: int, per_object: int, clock: Callable[[], float], object_window_minutes: int = 60):
         self.per_repo = per_repo
         self.per_object = per_object
+        self.object_window = object_window_minutes * 60
+        self.object_window_minutes = object_window_minutes
         self.clock = clock
         self._times: Dict[str, Deque[float]] = {}
         self._lock = threading.Lock()
 
-    def _recent(self, key: str, now: float) -> Deque[float]:
+    def _recent(self, key: str, now: float, window: float = 3600) -> Deque[float]:
         times = self._times.setdefault(key, deque())
-        while times and times[0] <= now - 3600:
+        while times and times[0] <= now - window:
             times.popleft()
         return times
 
-    def take(self, repo: str, obj: str) -> Optional[str]:
-        """Counts an action, or returns why it can't."""
+    def take(self, repo: str, obj: str, object_limit: bool = True) -> Optional[str]:
+        """Counts an action, or returns why it can't. object_limit False counts it only against the repository's
+        limit, for a resume, which undoes the agent's own suspend and can't loop, as resuming what isn't suspended is
+        refused."""
         now = self.clock()
         with self._lock:
             by_repo = self._recent(f"repo:{repo.lower()}", now)
-            by_object = self._recent(f"object:{obj}", now)
+            # The repository's actions are kept an hour, its window, whatever the object's
+            by_object = self._recent(f"object:{obj}", now, self.object_window)
             if len(by_repo) >= self.per_repo:
-                return f"{repo} has had {self.per_repo} actions in the last hour, the most allowed"
-            if len(by_object) >= self.per_object:
-                return (f"{obj} has had {self.per_object} actions in the last hour, the most allowed, a loop of them "
-                        "would hide a real fault: find the cause, or ask a human")
+                return (f"{repo} has had {self.per_repo} actions in the last hour, the most allowed, try again after "
+                        f"{iso(by_repo[0] + 3600)}")
+            if object_limit and len(by_object) >= self.per_object:
+                return (f"{obj} has had {self.per_object} action{'' if self.per_object == 1 else 's'} in the last "
+                        f"{window_text(self.object_window_minutes)}, the most allowed, try again after "
+                        f"{iso(by_object[0] + self.object_window)}. A loop of them would hide a real fault: when "
+                        "the earlier ones didn't fix it, find the cause, or ask a human")
             by_repo.append(now)
             by_object.append(now)
             return None
@@ -141,7 +156,8 @@ class Actions:
         self.denied = set(self.settings.denied_namespaces) | {r.namespace for r in config.repositories}
         if namespace:
             self.denied.add(namespace)
-        self.limits = RateLimiter(self.settings.max_per_hour, self.settings.max_per_object_per_hour, clock)
+        self.limits = RateLimiter(self.settings.max_per_hour, self.settings.max_per_object, clock,
+                                  self.settings.per_object_window_minutes)
 
     @property
     def dry_run(self) -> bool:
@@ -214,7 +230,7 @@ class Actions:
             raise Refused(502, f"couldn't read {obj}: {e}")
         now = iso(self.clock())
         patch = self.plan(action, kind, current, repository, number, now)
-        why = self.limits.take(repository.repo, f"{kind.kind}/{namespace}/{name}")
+        why = self.limits.take(repository.repo, f"{kind.kind}/{namespace}/{name}", action != "resume")
         if why:
             raise Refused(429, why)
         if self.dry_run:

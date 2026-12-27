@@ -50,7 +50,10 @@ class Actions:
     # Never acted on, as well as the server's own namespace and every repository's runner namespace
     denied_namespaces: List[str] = field(default_factory=lambda: list(DEFAULT_DENIED_NAMESPACES))
     max_per_hour: int = 10
-    max_per_object_per_hour: int = 2
+    # At most max_per_object actions on one object in per_object_window_minutes, by default once a minute, issue #144.
+    # The older maxPerObjectPerHour is max_per_object in a 60 minute window
+    max_per_object: int = 1
+    per_object_window_minutes: int = 1
     # A suspend that lasts longer than this gets a reminder on its issue, then again every this many hours
     suspend_reminder_hours: int = 24
 
@@ -207,12 +210,22 @@ _ACTION_KEYS = {
     "dryRun": "dry_run",
     "deniedNamespaces": "denied_namespaces",
     "maxPerHour": "max_per_hour",
-    "maxPerObjectPerHour": "max_per_object_per_hour",
+    "maxPerObject": "max_per_object",
+    "perObjectWindowMinutes": "per_object_window_minutes",
     "suspendReminderHours": "suspend_reminder_hours",
 }
 
 
 def parse_actions(data: dict) -> Actions:
+    data = dict(data)
+    if data.get("maxPerObjectPerHour") is not None:
+        # The older setting, before the window could be set, issue #144
+        if data.get("maxPerObject") is not None or data.get("perObjectWindowMinutes") is not None:
+            raise ValueError("actions: set maxPerObject and perObjectWindowMinutes, or the older maxPerObjectPerHour, "
+                             "not both")
+        data["maxPerObject"] = data["maxPerObjectPerHour"]
+        data["perObjectWindowMinutes"] = 60
+    data.pop("maxPerObjectPerHour", None)
     unknown = set(data) - set(_ACTION_KEYS)
     if unknown:
         raise ValueError(f"actions has unknown keys {sorted(unknown)}")
@@ -224,7 +237,7 @@ def parse_actions(data: dict) -> Actions:
     for ns in actions.denied_namespaces:
         if not NAMESPACE.match(str(ns)):
             raise ValueError(f"actions.deniedNamespaces: {ns!r} isn't a namespace name")
-    for key in ("max_per_hour", "max_per_object_per_hour", "suspend_reminder_hours"):
+    for key in ("max_per_hour", "max_per_object", "per_object_window_minutes", "suspend_reminder_hours"):
         value = getattr(actions, key)
         if not isinstance(value, int) or isinstance(value, bool) or value < 1:
             raise ValueError(f"actions.{key} must be a whole number above 0, not {value!r}")

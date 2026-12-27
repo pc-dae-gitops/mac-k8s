@@ -11,7 +11,7 @@
 # chart's imageTag and appVersion, and, given a base commit, that a change to the image raises it, with
 # bin/ci-arc-runner-version.sh. Installs hadolint and kubeconform with bin/ci-tools.sh. Needs python3, helm, yq and jq.
 # Usage: bin/ci-claude-orchestrator.sh [<base commit> [<head commit>]]
-# Version: 1.4
+# Version: 1.5
 
 set -euo pipefail
 
@@ -138,7 +138,8 @@ sys.path.insert(0, ".")
 from claude_orchestrator import config
 c = config.load(sys.argv[1]).actions
 assert c.enabled is True and c.dry_run is True, "actions must default to a dry run"
-assert (c.max_per_hour, c.max_per_object_per_hour, c.suspend_reminder_hours) == (10, 2, 24), c
+assert (c.max_per_hour, c.max_per_object, c.per_object_window_minutes, c.suspend_reminder_hours) == (10, 1, 1, 24), \
+    f"the chart must allow 10 actions an hour per repository, and one a minute per object, issue #144: {c}"
 for ns in ("kube-system", "flux-system", "vault", "external-secrets", "kyverno"):
     assert ns in c.denied_namespaces, ns
 d = config.load(sys.argv[2]).actions

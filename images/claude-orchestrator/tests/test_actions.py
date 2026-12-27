@@ -383,7 +383,7 @@ def test_unreadable_runner_prefix_fails_safe(env):
     assert patches(env.kube) == []
 
 
-def test_rate_limits(tmp_path):
+def test_rate_limits_with_the_older_max_per_object_per_hour(tmp_path):
     e = Env(tmp_path, {"maxPerHour": 3, "maxPerObjectPerHour": 2})
     try:
         assert e.act("restart", "Deployment", "voters", "sim-manager")[0] == 200
@@ -399,6 +399,72 @@ def test_rate_limits(tmp_path):
         assert e.act("restart", "Deployment", "voters", "sim-manager")[0] == 200
     finally:
         e.server.shutdown()
+
+
+def test_the_default_object_limit_is_once_a_minute(tmp_path):
+    e = Env(tmp_path, {})
+    try:
+        assert e.act("restart", "Deployment", "voters", "sim-manager")[0] == 200
+        status, answer = e.act("restart", "Deployment", "voters", "sim-manager")
+        assert status == 429 and "1 action in the last minute" in answer["message"]
+        assert "try again after " in answer["message"]
+        # Another object isn't held back
+        assert e.act("reconcile", "Kustomization", "voters", "voters")[0] == 200
+        # A minute later
+        e.now[0] += 61
+        assert e.act("restart", "Deployment", "voters", "sim-manager")[0] == 200
+        assert len(patches(e.kube)) == 3
+    finally:
+        e.server.shutdown()
+
+
+def test_the_object_limit_and_its_window_are_configurable(tmp_path):
+    e = Env(tmp_path, {"maxPerObject": 2, "perObjectWindowMinutes": 5})
+    try:
+        assert e.act("restart", "Deployment", "voters", "sim-manager")[0] == 200
+        e.now[0] += 60
+        assert e.act("restart", "Deployment", "voters", "sim-manager")[0] == 200
+        status, answer = e.act("restart", "Deployment", "voters", "sim-manager")
+        assert status == 429 and "2 actions in the last 5 minutes" in answer["message"]
+        # 5 minutes after the first
+        e.now[0] += 241
+        assert e.act("restart", "Deployment", "voters", "sim-manager")[0] == 200
+    finally:
+        e.server.shutdown()
+
+
+def test_the_repository_limit_still_counts_an_hour(tmp_path):
+    e = Env(tmp_path, {"maxPerHour": 2})
+    try:
+        assert e.act("restart", "Deployment", "voters", "sim-manager")[0] == 200
+        e.now[0] += 120
+        assert e.act("restart", "Deployment", "voters", "sim-manager")[0] == 200
+        e.now[0] += 120
+        status, answer = e.act("restart", "Deployment", "voters", "sim-manager")
+        assert status == 429 and "example/repository has had 2 actions in the last hour" in answer["message"]
+    finally:
+        e.server.shutdown()
+
+
+@pytest.mark.parametrize("actions, expected", [
+    ({}, (1, 1)),
+    ({"maxPerObjectPerHour": 2}, (2, 60)),
+    ({"maxPerObject": 3, "perObjectWindowMinutes": 10}, (3, 10)),
+])
+def test_object_limit_config(actions, expected):
+    c = parse({"repositories": [], "actions": actions}).actions
+    assert (c.max_per_object, c.per_object_window_minutes) == expected
+
+
+@pytest.mark.parametrize("actions", [
+    {"maxPerObjectPerHour": 2, "maxPerObject": 1},
+    {"maxPerObjectPerHour": 2, "perObjectWindowMinutes": 1},
+    {"maxPerObject": 0},
+    {"perObjectWindowMinutes": 0},
+])
+def test_object_limit_config_rejects(actions):
+    with pytest.raises(ValueError):
+        parse({"repositories": [], "actions": actions})
 
 
 def test_refusals_dont_count_against_the_limit():

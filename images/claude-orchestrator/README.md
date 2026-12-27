@@ -1,5 +1,5 @@
 **Classification:** Internal
-**Document Status:** Draft v0.4
+**Document Status:** Draft v0.5
 **Review Status:** Unreviewed AI output
 
 # Claude orchestration server
@@ -116,11 +116,11 @@ open pull requests the agent opened:
 5. **An alert still firing after the agent answered, for a repository with `watch` on, issue #144.** This is an open
    issue labelled `alertLabel` (`alert`) as well as `claude`. The alert workflow edits its "Still firing." comment
    each time the alert fires again rather than adding one, and its comments are an App's, so neither starts the agent.
-   Without this, an alert stays stuck when a recovery action was refused by its per-object rate limit, or the agent's
+   Without this, an alert stays stuck when a recovery action was refused by a rate limit, or the agent's
    fix didn't clear it.
    - It reads the newest still firing comment, an App's comment with the workflow's
      `<!-- alert-still-firing: first=... count=... -->` marker, and takes its updated time as when the alert last fired.
-   - When that is more than `alertRenudgeMinutes` (60 by default, so the per-object rate limit has passed) after the
+   - When that is more than `alertRenudgeMinutes` (60 by default, so a fix has had time to clear it) after the
      latest `handled-through` time in the agent's status comments, it nudges the agent to check whether its fix worked
      and carry on.
    - Not while an agent run is going or queued for the issue, by its status comments or a `claude.yaml` run with its
@@ -219,7 +219,7 @@ Its responses:
 | `401`, `403` | No token, or a token that isn't the repository's runner's, as for the session store. `403` too for a denied namespace, a delete nothing would undo, an issue that isn't open, a repository whose `RUNNER_PREFIX` is the other cluster's, or a change the cluster's RBAC or admission policy refused |
 | `404` | Actions are off, or there's no such object |
 | `409` | The object's state doesn't allow it: already suspended, not suspended, suspended by a human, paused, or being deleted |
-| `429` | More than `maxPerHour` actions for the repository, or `maxPerObjectPerHour` for one object, in the last hour |
+| `429` | More than `maxPerHour` actions for the repository in the last hour, or `maxPerObject` on one object in the last `perObjectWindowMinutes`. The message says when to try again |
 | `502`, `503` | The Kubernetes or GitHub API failed, or `RUNNER_PREFIX` couldn't be read: it fails safe and doesn't act |
 
 ### Its guard rails
@@ -234,8 +234,11 @@ Its responses:
 - **Where it acts.** Only for an open issue or pull request in the repository the token's runner namespace maps to,
   only when the repository's `RUNNER_PREFIX` is this server's `runnerPrefix`, as for nudges and merges, and only in its
   own cluster.
-- **Rate limits,** in memory, so a loop of restarts can't hide a real fault: `actions.maxPerHour` (10) per repository
-  and `actions.maxPerObjectPerHour` (2) per object.
+- **Rate limits,** in memory, so a loop of restarts can't hide a real fault: `actions.maxPerHour` (10) an hour per
+  repository, and `actions.maxPerObject` (1) per object in `actions.perObjectWindowMinutes` (1), i.e. once a minute,
+  issue #144. A resume counts only against the repository's limit, as it undoes the agent's own suspend and can't
+  loop. A refusal, `429`, says when to try again. The older `actions.maxPerObjectPerHour: N` still works, as
+  `maxPerObject: N` in a 60 minute window, but can't be set with the two newer values.
 - **Suspend reminders.** Each hour it lists the Kustomizations and HelmReleases with `claude-orchestrator/suspended-by`.
   When one has been suspended longer than `actions.suspendReminderHours` (24), it posts a reminder on its issue, then
   again every 24 hours until it is resumed. The reminders it has posted are kept in `/data/state.json`.
@@ -276,7 +279,8 @@ The chart's `config` values become `/etc/claude-orchestrator/config.json`. The m
 | `alertLabel`, `alertRenudgeMinutes`, `alertRenudgeMax` | `alert`, `60`, `3` | Alert issues still firing this long after the agent answered are nudged, up to this many times per issue, then a notice asks a human to look. `alertRenudgeMax: 0` turns it off |
 | `actions.enabled`, `actions.dryRun` | `false`, `true` | The recovery actions API, and whether it only says what it would do |
 | `actions.deniedNamespaces` | the system's, Flux's, Vault's, External Secrets' and Kyverno's | Namespaces it never acts in, as well as its own and the runners' |
-| `actions.maxPerHour`, `actions.maxPerObjectPerHour` | `10`, `2` | Its rate limits, per repository and per object |
+| `actions.maxPerHour` | `10` | Its rate limit per repository, actions an hour |
+| `actions.maxPerObject`, `actions.perObjectWindowMinutes` | `1`, `1` | Its rate limit per object: this many actions in this many minutes, once a minute by default |
 | `actions.suspendReminderHours` | `24` | How long a suspend lasts before a reminder on its issue |
 
 The App's ID and private key come from the `claude-orchestrator-github-app` Secret, in its `github_app_id` and
@@ -370,7 +374,7 @@ make test                      # pytest in a virtual environment
 | AI Platform | Claude Code, through claude-code-action in GitHub Actions |
 | Human Accountable | Paul Carlton |
 | Date of Generation | 22 December 2026, updated 23, 26 and 27 December 2026 |
-| Document Status | Draft v0.4 |
+| Document Status | Draft v0.5 |
 | Review Status | Unreviewed AI output |
 | Classification | Internal |
 | Intended Audience and Distribution Scope | The maintainers of pc-dae-gitops/mac-k8s and its configuration repositories |
@@ -390,5 +394,6 @@ make test                      # pytest in a virtual environment
 | IDR-008 | Issue #136, Claude orchestrator: an audited recovery-actions API for the agent, raised from pc-dae-gitops/aws-eks-voters#230 | Conversation | pc-dae-gitops/mac-k8s, the Claude agent, for Paul Carlton's request in pc-dae-gitops/aws-eks-voters#230 | 26 December 2026 | Internal | The recovery actions' design, allowlist and guard rails |
 | IDR-009 | The kind cluster's Flux, Kyverno and Kubernetes versions and API resources | Cluster state | `kubectl` in the kind cluster, read only | 26 December 2026 | Internal | The Flux API versions the actions use, and the Kubernetes version envtest runs |
 | IDR-010 | Issue #144, Claude orchestrator: nudge the agent when an alert issue is still firing after it answered, raised from #143 | Conversation | pc-dae-gitops/mac-k8s, the Claude agent | 27 December 2026 | Internal | The re-nudge rules, its limits and the cases its tests cover |
+| IDR-012 | Paul Carlton's comment on issue #144, asking for the orchestrator's rate limit to be configurable, by default once a minute | Conversation | pc-dae-gitops/mac-k8s, Paul Carlton | 27 December 2026 | Internal | The per-object rate limit's window and its default |
 | IDR-011 | `.github/actions/alert-issues/alert_issues.py` and `alerts/README.md` | Source code | pc-dae-gitops/mac-k8s | 27 December 2026 | Internal | The still firing comment's marker, its edits and which App posts it |
 | IDR-005 | AI Training Data / General Knowledge | AI Training Data / General Knowledge | Anthropic | June 2026 | Public | GitHub's REST API, Kubernetes TokenReviews, RBAC, ValidatingAdmissionPolicy and CEL, Flux's reconcile annotations and Python's standard library |
