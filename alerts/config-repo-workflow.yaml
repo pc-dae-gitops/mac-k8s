@@ -4,11 +4,17 @@
 # issues on this repository with the Claude agent's GitHub App, so the agent here diagnoses them. The repository needs
 # the CLAUDE_AGENT_APP_ID and CLAUDE_AGENT_APP_PRIVATE_KEY secrets, which it already has for the agent, and its
 # self-hosted runner scale set, <owner>-<repository>-runners, on the Kind cluster that runs the agent's runners. Set
-# runner to use another scale set.
+# runner to use another scale set. Every 15 minutes, and on workflow_dispatch, it closes the open Flux issues whose objects
+# are Ready again, on the Claude agent's scale set, claude-<owner>-<repository>, which can read the clusters, see
+# alerts/README.md.
 name: Alerts
 
 on:
   repository_dispatch:
+  # The Flux issues whose objects recovered without a recovery event, see alerts/README.md
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
 
 permissions: {}
 
@@ -16,8 +22,9 @@ jobs:
   alert-issues:
     # grafana-alert from Grafana's contact points, alertmanager-alert from Alertmanager's receiver,
     # <Kind>/<name>.<namespace> from Flux's githubdispatch provider. The
-    # types filter only matches whole names, so other dispatch events, e.g. a deployment's, are skipped here
-    if: github.event.action == 'grafana-alert' || github.event.action == 'alertmanager-alert' || contains(github.event.action, '/')
+    # types filter only matches whole names, so other dispatch events, e.g. a deployment's, are skipped here.
+    # schedule and workflow_dispatch run the flux-recovery job
+    if: github.event_name != 'repository_dispatch' || github.event.action == 'grafana-alert' || github.event.action == 'alertmanager-alert' || contains(github.event.action, '/')
     uses: pc-dae-gitops/mac-k8s/.github/workflows/alert-issues.yaml@main
     secrets:
       CLAUDE_AGENT_APP_ID: ${{ secrets.CLAUDE_AGENT_APP_ID }}

@@ -2,7 +2,8 @@
 // each way of choosing the runner scale set, see the README's Where the runners run, and checks the scale set it names:
 // - RUNNER_PREFIX unset, empty or local: the kind cluster's scale set, one of .github/actionlint.yaml's labels
 // - RUNNER_PREFIX set, e.g. aws: aws-<the kind cluster's scale set>
-// - the workflow's runner input, when it has one: that scale set, whatever RUNNER_PREFIX is
+// - the workflow's runner input, when it has one, or the input the job's runs-on starts with, e.g. alert-issues.yaml's
+//   recovery-runner: that scale set, whatever RUNNER_PREFIX is
 // - CLAUDE_AGENT_RUNNER, for the Claude agent's jobs: that scale set, whatever RUNNER_PREFIX is
 // Usage: node test.mjs <repository root>
 import { readFileSync, readdirSync } from "node:fs";
@@ -33,7 +34,7 @@ function runsOn(value, vars, inputs) {
   const context = dict({
     github: { repository: "pc-dae-gitops/mac-k8s", repository_owner: "pc-dae-gitops", event: { repository: { name: "mac-k8s" } } },
     vars,
-    inputs: { runner: "", ...inputs },
+    inputs: { runner: "", "recovery-runner": "", ...inputs },
   });
   return new Evaluator(expr, context).evaluate().coerceString();
 }
@@ -49,7 +50,7 @@ function expect(where, what, got, want) {
 
 for (const file of readdirSync(workflows).filter((f) => /\.ya?ml$/.test(f)).sort()) {
   const workflow = parse(readFileSync(join(workflows, file), "utf8"));
-  const hasRunnerInput = workflow.on?.workflow_call?.inputs?.runner !== undefined;
+  const callInputs = workflow.on?.workflow_call?.inputs ?? {};
   for (const [name, job] of Object.entries(workflow.jobs ?? {})) {
     if (job["runs-on"] === undefined) continue; // a reusable workflow call
     jobs++;
@@ -63,8 +64,10 @@ for (const file of readdirSync(workflows).filter((f) => /\.ya?ml$/.test(f)).sort
     expect(where, "RUNNER_PREFIX empty", runsOn(value, { RUNNER_PREFIX: "" }, {}), kind);
     expect(where, "RUNNER_PREFIX=local", runsOn(value, { RUNNER_PREFIX: "local" }, {}), kind);
     expect(where, "RUNNER_PREFIX=aws", runsOn(value, { RUNNER_PREFIX: "aws" }, {}), `aws-${kind}`);
-    if (hasRunnerInput) {
-      expect(where, "runner input with RUNNER_PREFIX=aws", runsOn(value, { RUNNER_PREFIX: "aws" }, { runner: "my-runners" }), "my-runners");
+    // The input the job's runs-on is chosen by, the first it names, runner by default
+    const input = /^\$\{\{\s*inputs\.([A-Za-z0-9_-]+) != ''/.exec(String(value).trim())?.[1] ?? "runner";
+    if (callInputs[input] !== undefined) {
+      expect(where, `${input} input with RUNNER_PREFIX=aws`, runsOn(value, { RUNNER_PREFIX: "aws" }, { [input]: "my-runners" }), "my-runners");
     }
     if (String(value).includes("CLAUDE_AGENT_RUNNER")) {
       expect(where, "CLAUDE_AGENT_RUNNER with RUNNER_PREFIX=aws", runsOn(value, { RUNNER_PREFIX: "aws", CLAUDE_AGENT_RUNNER: "exact-runners" }, {}), "exact-runners");
