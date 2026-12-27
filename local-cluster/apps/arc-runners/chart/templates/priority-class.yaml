@@ -1,0 +1,13 @@
+{{- with .Values.runner.priorityClass }}
+{{- if .create }}
+# The runner pods' scheduling priority, see runner.priorityClass in values.yaml
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: {{ include "arc-runners.priorityClassName" $ }}
+value: {{ int .value }}
+preemptionPolicy: {{ .preemptionPolicy }}
+globalDefault: false
+description: {{ printf "Runner pods of the %s runner scale set, in %s" (default $.Release.Name $.Values.runnerScaleSetName) (include "arc-runners.namespace" $) | quote }}
+{{- end }}
+{{- end }}

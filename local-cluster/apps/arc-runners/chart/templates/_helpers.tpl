@@ -54,3 +54,17 @@ The runner image: runnerImage if set, otherwise the registry prefix, the CORP_RE
 {{- include "arc-runners.imagePullSecretName" . -}}
 {{- end -}}
 {{- end -}}
+
+{{- /*
+The runner pods' PriorityClass, see runner.priorityClass in values.yaml: the chart's own, cluster scoped, so named after
+the namespace and release, unique per runner scale set, when create is on, else name, else none
+*/ -}}
+{{- define "arc-runners.priorityClassName" -}}
+{{- with .Values.runner.priorityClass -}}
+{{- if .create -}}
+{{- printf "arc-runner-%s-%s" (include "arc-runners.namespace" $) $.Release.Name | trunc 63 | trimSuffix "-" -}}
+{{- else -}}
+{{- .name -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
