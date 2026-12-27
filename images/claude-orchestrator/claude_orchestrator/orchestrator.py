@@ -18,6 +18,10 @@ Each poll, for every open issue with the agent's label and every open pull reque
   nudge asking the agent to rebase and resolve the conflicts, once per head and base commit pair, issue #135, and not
   again for a new base once the agent has answered a nudge for the same head, issue #140. A merge in progress for its
   approval is stopped, as the rebase needs a new approval
+- an issue labelled alert whose alert workflow's still firing comment shows the alert fired more than
+  alert_renudge_minutes after the agent last answered, with no agent run going or queued and no open pull request
+  referring to it: a nudge asking the agent to check whether its fix worked and carry on, once per still firing count,
+  up to alert_renudge_max times per issue, then a notice asking a human to look, issue #144
 
 Every comment it posts starts with a <!-- claude-orchestrator marker. Only nudges mention the trigger phrase, so
 claude-agent.yaml's authorise ignores every other comment of the orchestrator's App. Most state is GitHub's markers,
@@ -46,6 +50,11 @@ AGENT_EVENTS = ("issues", "issue_comment", "pull_request_review", "pull_request_
 ORIGIN = re.compile(r"<!-- claude-origin: ([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([0-9]+) -->")
 RAISED_FROM = re.compile(r"Raised from ([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([0-9]+)")
 WRITE = ("admin", "maintain", "write")
+# The alert workflow's record on its still firing comment, which it edits each time the alert fires again, see
+# .github/actions/alert-issues/alert_issues.py
+STILL_FIRING = re.compile(r"<!-- alert-still-firing: first=(\S+) count=(\d+) -->")
+STILL_FIRING_NUDGE = f"{MARKER}: nudge still-firing "
+STILL_FIRING_NOTICE = f"{MARKER}: notice still-firing -->"
 
 CLOSING_ISSUES = """query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
@@ -276,8 +285,8 @@ class Orchestrator:
         gh = self.client(repo)
         self._permissions = {}
         issues = gh.paginate(f"/repos/{repo}/issues", {"state": "open", "labels": self.config.label})
-        pulls = [p for p in gh.paginate(f"/repos/{repo}/pulls", {"state": "open"})
-                 if p["user"]["login"] == self.config.agent_bot]
+        open_pulls = gh.paginate(f"/repos/{repo}/pulls", {"state": "open"})
+        pulls = [p for p in open_pulls if p["user"]["login"] == self.config.agent_bot]
         items = {i["number"]: i for i in issues}
         for p in pulls:
             if p["number"] not in items:
@@ -287,7 +296,7 @@ class Orchestrator:
         for number in sorted(items):
             try:
                 if repository.watch:
-                    self.check_item(gh, repo, items[number], runs)
+                    self.check_item(gh, repo, items[number], runs, open_pulls)
             except Exception:  # noqa: BLE001
                 log.exception("checking %s#%s failed", repo, number)
         if repository.merge:
@@ -304,7 +313,8 @@ class Orchestrator:
                 except Exception:  # noqa: BLE001
                     log.exception("checking %s#%s for conflicts failed", repo, p["number"])
 
-    def check_item(self, gh: GitHub, repo: str, item: Dict, runs: Dict[int, Dict]) -> None:
+    def check_item(self, gh: GitHub, repo: str, item: Dict, runs: Dict[int, Dict],
+                   open_pulls: Optional[List[Dict]] = None) -> None:
         number = item["number"]
         comments = gh.paginate(f"/repos/{repo}/issues/{number}/comments")
         statuses = self.status_comments(comments)
@@ -328,6 +338,8 @@ class Orchestrator:
             if notice and "has answered" not in notice["body"]:
                 self.edit_notice(gh, repo, number, notice,
                                  f"The Claude agent has answered the comments up to {handled or 'now'}.")
+            # A human's comment with no answer is nudged above, the alert only when there is none
+            self.check_still_firing(gh, repo, item, comments, statuses, mine, handled, runs, open_pulls or [])
             return
 
         first = unanswered[0]
@@ -362,6 +374,69 @@ class Orchestrator:
                      f"{first['at']}, and no agent run is queued for it. Read the conversation, and answer the comments "
                      f"from humans since your last reply. Posted by the orchestration server, which watches for "
                      f"comments the agent hasn't answered.")
+
+    # --- an alert still firing after the agent answered, issue #144
+
+    def check_still_firing(self, gh: GitHub, repo: str, item: Dict, comments: List[Dict], statuses: List[Dict],
+                           mine: List[Dict], handled: str, runs: Dict[int, Dict], open_pulls: List[Dict]) -> None:
+        """Nudges the agent when an alert issue's still firing comment shows the alert fired more than
+        alert_renudge_minutes after the agent's latest handled-through time, e.g. after a recovery action was refused
+        by its rate limit, or a fix didn't clear it. Once per still firing comment and count, up to alert_renudge_max
+        nudges per issue, then one notice for a human. Not while an agent run is going or queued, or an open pull
+        request refers to the issue, as waiting for a merge isn't stuck."""
+        number = item["number"]
+        labels = {(lb.get("name") if isinstance(lb, dict) else lb) for lb in item.get("labels") or []}
+        if (item.get("pull_request") is not None or self.config.alert_label not in labels
+                or self.config.alert_renudge_max <= 0 or not handled):
+            return
+        firing = None
+        for c in comments:
+            body = c.get("body") or ""
+            m = STILL_FIRING.search(body)
+            if m and (c.get("user") or {}).get("type") == "Bot" and (firing is None or c["id"] > firing[0]["id"]):
+                firing = (c, int(m.group(2)))
+        if firing is None:
+            return
+        comment, count = firing
+        last = comment.get("updated_at") or comment.get("created_at")
+        if parse_time(last) - parse_time(handled) <= self.config.alert_renudge_minutes * 60:
+            return
+        key = f"nudge still-firing {comment['id']}-{count}"
+        if any(c["body"].startswith(f"{MARKER}: {key} -->") for c in mine):
+            return
+        if any(self.going(gh, repo, s, runs) for s in statuses) or self.active_runs(gh, repo, item, runs, ""):
+            return
+        pull = self.referring_pull(open_pulls, repo, number)
+        if pull:
+            log.debug("%s#%s: still firing, but pull request #%s refers to it, waiting for it", repo, number,
+                      pull["number"])
+            return
+        nudged = sum(1 for c in mine if c["body"].startswith(STILL_FIRING_NUDGE))
+        if nudged >= self.config.alert_renudge_max:
+            if not any(c["body"].startswith(STILL_FIRING_NOTICE) for c in mine):
+                self.comment(gh, repo, number, "notice still-firing",
+                             f"The alert on #{number} is [still firing]({comment.get('html_url', '')}), last at "
+                             f"{last}, after the orchestration server nudged the Claude agent about it {nudged} "
+                             f"times since it answered. A human should look at it: the agent's fixes haven't cleared "
+                             f"it, and it won't be nudged about this alert again.",
+                             f"post a notice on {repo}#{number}: still firing after {nudged} nudges, for a human")
+            return
+        self.comment(gh, repo, number, key,
+                     f"the alert on #{number} is [still firing]({comment.get('html_url', '')}), last at {last}, "
+                     f"{count} notification{'' if count == 1 else 's'} in that comment, since you last answered at "
+                     f"{handled}, and no agent run or pull request is going for it. Check whether your fix worked, "
+                     f"e.g. a recovery action that was refused or rate limited, or a merged change that didn't clear "
+                     f"it, and carry on: act again, or open a pull request with the fix. Nudge {nudged + 1} of "
+                     f"{self.config.alert_renudge_max}. Posted by the orchestration server, which watches alert issues "
+                     f"that keep firing after the agent answered.",
+                     f"nudge {repo}#{number}, its alert still firing at {last} since the agent answered at {handled}")
+
+    @staticmethod
+    def referring_pull(open_pulls: List[Dict], repo: str, number: int) -> Optional[Dict]:
+        """An open pull request whose description refers to the issue, by #number, owner/repo#number or its URL."""
+        ref = re.compile(rf"(?:(?<![\w/.-])|{re.escape(repo)})#{number}(?!\d)|/{re.escape(repo)}/issues/{number}(?!\d)",
+                         re.IGNORECASE)
+        return next((p for p in open_pulls if ref.search(p.get("body") or "")), None)
 
     def edit_notice(self, gh, repo, number, notice, text):
         """Posts the item's one notice, or edits it when what it says has changed."""
