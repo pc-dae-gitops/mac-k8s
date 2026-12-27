@@ -89,6 +89,9 @@ spec:
     template:
       spec:
         serviceAccountName: {{ .Values.runner.serviceAccountName | quote }}
+{{- with include "arc-runners.priorityClassName" . }}
+        priorityClassName: {{ . | quote }}
+{{- end }}
 {{- if $imagePullSecretName }}
         imagePullSecrets:
           - name: {{ $imagePullSecretName | quote }}

@@ -8,10 +8,11 @@
 # ConfigMap, resources/cluster-config.yaml, as setup.sh does, and checks the runner image the chart builds from its
 # registry, with and without a CORP_REGISTRY, and with an unrelated REGISTRY in the environment. Renders targetReader, the
 # Claude agent's read-only EKS and AWS access, off and on, and checks its ExternalSecret, volume and environment, and
-# sessionStore, the agent's session store, off and on, its projected token, mount and environment. Needs helm, yq and jq,
+# sessionStore, the agent's session store, off and on, its projected token, mount and environment, and runner.priorityClass
+# off, created and named, its PriorityClass and the runner pod's priorityClassName. Needs helm, yq and jq,
 # installs kubeconform with bin/ci-tools.sh and envsubst with bin/test/install-ci-tools.sh.
 # Usage: bin/ci-arc-runners-chart.sh
-# Version: 1.5
+# Version: 1.6
 
 set -euo pipefail
 
@@ -268,6 +269,48 @@ done
     fail "sessionStore on: the volume isn't a ServiceAccount token projected for the claude-session-store audience"
 [[ "$(yq '.spec.containers[] | select(.name == "runner") | .volumeMounts[] | select(.name == "claude-session-store") | [.mountPath, .readOnly] | join(" ")' "${pod}")" == "/var/run/secrets/claude-session-store true" ]] ||
     fail "sessionStore on: the runner doesn't mount the token read only at /var/run/secrets/claude-session-store"
+
+# runner.priorityClass, issue #152: off by default, then no PriorityClass and no priorityClassName. With create on, as
+# for the cd-* scale sets, the chart renders its own PriorityClass, arc-runner-<namespace>-<release>, above the default
+# and with preemptionPolicy Never, so its pods go first in the scheduler's queue but never evict a running job, and the
+# runner pod uses it. With only name set, the runner pod uses that class and the chart renders none
+[[ "$(yq '[select(.kind == "PriorityClass")] | length' "${work}/wrapper-off.yaml" | sort -u | tail -1)" == "0" ]] ||
+    fail "priorityClass off: the chart renders a PriorityClass"
+[[ "$(yq '.spec.priorityClassName // ""' "${work}/pod-off.yaml")" == "" ]] ||
+    fail "priorityClass off: the runner pod has a priorityClassName"
+cat > "${work}/priority.yaml" <<'VALUES'
+runner:
+  priorityClass:
+    create: true
+VALUES
+helm lint "${CHART}" -f "${work}/base.yaml" -f "${work}/buildkit.yaml" -f "${work}/priority.yaml"
+rendered="${work}/wrapper-priority.yaml"
+helm template cd "${CHART}" --namespace cd-example -f "${work}/base.yaml" -f "${work}/buildkit.yaml" \
+    -f "${work}/priority.yaml" > "${rendered}"
+echo "--- priorityClass on: the wrapper chart"
+kubeconform_check "${rendered}"
+yq 'select(.kind == "HelmRelease") | .spec.values' "${rendered}" > "${work}/upstream-values-priority.yaml"
+helm template example-upstream "${work}/upstream/${upstream_chart}" --namespace cd-example \
+    --kube-version "${KUBERNETES_VERSION}" -f "${work}/upstream-values-priority.yaml" > "${work}/upstream-priority.yaml"
+yq 'select(.kind == "AutoscalingRunnerSet") | {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "runner"}, "spec": .spec.template.spec}' \
+    "${work}/upstream-priority.yaml" > "${work}/pod-priority.yaml"
+echo "--- priorityClass on: the runner pod"
+kubeconform_check "${work}/upstream-priority.yaml" "${work}/pod-priority.yaml"
+[[ "$(yq 'select(.kind == "PriorityClass") | [.metadata.name, .value, .preemptionPolicy, .globalDefault] | join(" ")' "${rendered}")" == "arc-runner-cd-example-cd 1000 Never false" ]] ||
+    fail "priorityClass on: the PriorityClass isn't arc-runner-cd-example-cd, value 1000, preemptionPolicy Never, not the global default"
+[[ "$(yq '.spec.priorityClassName' "${work}/pod-priority.yaml")" == "arc-runner-cd-example-cd" ]] ||
+    fail "priorityClass on: the runner pod doesn't use the chart's PriorityClass"
+[[ "$(helm template cd "${CHART}" --namespace cd-example -f "${work}/base.yaml" -f "${work}/priority.yaml" \
+        --set containerMode.type=kubernetes | yq 'select(.kind == "ConfigMap" and .metadata.name == "arc-container-hook-template") | .data."pod-template.yaml"' |
+        yq '.spec.priorityClassName')" == "arc-runner-cd-example-cd" ]] ||
+    fail "priorityClass on: kubernetes mode's job pods don't use the chart's PriorityClass"
+rendered="${work}/wrapper-priority-name.yaml"
+helm template cd "${CHART}" --namespace cd-example -f "${work}/base.yaml" \
+    --set runner.priorityClass.name=existing-class > "${rendered}"
+[[ "$(yq '[select(.kind == "PriorityClass")] | length' "${rendered}" | sort -u | tail -1)" == "0" ]] ||
+    fail "priorityClass name only: the chart renders a PriorityClass"
+[[ "$(yq 'select(.kind == "HelmRelease") | .spec.values.template.spec.priorityClassName' "${rendered}")" == "existing-class" ]] ||
+    fail "priorityClass name only: the runner pod doesn't use the named class"
 
 if [[ "${failures}" -gt 0 ]]; then
     echo "${failures} check(s) failed" >&2

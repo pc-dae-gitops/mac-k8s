@@ -15,6 +15,9 @@ data:
         region: {{ default "unknown" .Values.region | quote }}
     spec:
       serviceAccountName: {{ .Values.runner.serviceAccountName }}
+{{- with include "arc-runners.priorityClassName" . }}
+      priorityClassName: {{ . | quote }}
+{{- end }}
       securityContext:
         runAsUser: {{ .Values.runner.uid }}
         fsGroup: {{ .Values.runner.fsGroup }}

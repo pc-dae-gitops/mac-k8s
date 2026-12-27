@@ -96,6 +96,18 @@ runner:
   # Secrets whose keys are added to the runner container's environment, e.g. the claude-code-oauth-token secret, written
   # to Vault by deploy-apps.sh from apps.yaml, with the key CLAUDE_CODE_OAUTH_TOKEN
   envFromSecrets: []
+  # The runner pods' scheduling priority, and kubernetes mode's job pods'. Off by default, the pods then get the
+  # cluster's default, 0. Turn create on for the scale sets whose jobs must not wait behind the others, e.g. the cd-*
+  # apps, which publish the images merged releases point at, issue #152: on a full node, the scheduler then gives the
+  # next memory that frees up to their pending pods, before the smaller agent and CI runner pods that would otherwise
+  # keep taking it. With preemptionPolicy Never the pods never evict a running job, they only go ahead in the queue.
+  # create renders a PriorityClass of the chart's own, cluster scoped, named arc-runner-<namespace>-<release>, so each
+  # scale set has its own and the releases never conflict. Or leave create off and set name to use an existing one
+  priorityClass:
+    create: false
+    value: 1000
+    preemptionPolicy: Never
+    name: ""
   uid: 1001
   fsGroup: 123
   # Runner container hardening, runAsUser is added from uid. The job pods get theirs from the hook template.

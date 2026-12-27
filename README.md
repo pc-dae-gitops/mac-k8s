@@ -273,6 +273,15 @@ default driver, `docker-container`. BuildKit emulates the other platform with th
 Docker Desktop's VM, kind's host on a Mac, registers them. On other nodes, register them with
 `docker run --privileged --rm tonistiigi/binfmt --install all` on each node's host.
 
+### Scheduling the CD runners first
+
+On a single kind node, the agent and CI runner pods can take every bit of memory a finished job frees before a CD
+runner pod, which is bigger, fits, so a merged release waits indefinitely for its image to be published, issue #152.
+`runner.priorityClass.create: true` in the arc-runners chart gives a scale set's runner pods a PriorityClass of their
+own, `arc-runner-<namespace>-<release>`, value `1000` and `preemptionPolicy: Never`. The scheduler then puts them ahead of
+the other runner pods, priority `0`, in its queue, but never evicts a running job for them. Turn it on for the `cd-*`
+apps only, or set `runner.priorityClass.name` to use an existing class.
+
 `bin/ci-arc-runners-chart.sh` and `bin/ci-arc-runner-image.sh` check the chart and the image, see CI below.
 
 ### Runner resources and caches
