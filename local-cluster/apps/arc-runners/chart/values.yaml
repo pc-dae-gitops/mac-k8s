@@ -108,6 +108,15 @@ runner:
     value: 1000
     preemptionPolicy: Never
     name: ""
+  # Extra /etc/hosts entries for the runner pods, and kubernetes mode's job pods, the pod spec's hostAliases. None by
+  # default. In a kind cluster, the ingress domain, *.<dnsSuffix>, resolves to the Mac's loopback inside pods, so a runner
+  # that calls an ingress URL, e.g. the Claude agent's https://grafana.<dnsSuffix>, needs the name mapped to the ingress
+  # Service's ClusterIP, the cluster-config's clusterIP, issue #158, as the vault chart does, e.g.
+  #   hostAliases:
+  #     - ip: ${clusterIP}
+  #       hostnames:
+  #         - grafana.${dnsSuffix}
+  hostAliases: []
   uid: 1001
   fsGroup: 123
   # Runner container hardening, runAsUser is added from uid. The job pods get theirs from the hook template.
