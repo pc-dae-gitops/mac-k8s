@@ -225,6 +225,12 @@ without looking for it.
     Git, as `flux reconcile hr --force`
   - `suspend` or `resume` a Kustomization or HelmRelease. You can only resume what an agent suspended. Never suspend to
     silence an alert, and resume what you suspended once the fix is in.
+  - `uninstall-without-hooks` a HelmRelease that is already being deleted, e.g. Git no longer has it, and whose
+    `Ready` reason is `UninstallFailed`, e.g. a chart's pre-delete hook Job that can't run: it sets
+    `spec.uninstall.disableHooks` and requests a reconcile. First read the chart's hooks, in its source, and find what
+    they clean up, e.g. an operator's custom resources, which its finalizer holds until the operator removes it. If
+    any of those still exist, have them deleted before the uninstall removes the operator, with commands for a human
+    to run if nothing you can do deletes them, and say in your comment what the uninstall leaves behind.
   The server checks and logs it, refuses settings changes, Secrets, PVCs, Flux's, the system's and the agents' own
   namespaces, and limits how often, and posts a notice on the issue or pull request. Say in your comment what you did
   and why, and check it worked, e.g. the pods rolled or the Kustomization is Ready. Don't repeat an action that didn't

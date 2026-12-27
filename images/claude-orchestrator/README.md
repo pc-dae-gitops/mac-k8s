@@ -197,6 +197,7 @@ things, never change their settings, which change through pull requests that hum
 | `force` | HelmRelease | Sets `reconcile.fluxcd.io/requestedAt` and `reconcile.fluxcd.io/forceAt`, as `flux reconcile hr --force`, to reinstall with the values in Git |
 | `suspend` | Kustomization, HelmRelease | Sets `spec.suspend: true`, with the annotations `claude-orchestrator/suspended-by: <owner>/<repo>#<number>` and `claude-orchestrator/suspended-at` |
 | `resume` | Kustomization, HelmRelease | Sets `spec.suspend: false`, removes those annotations and requests a reconcile, **only** when `suspended-by` is there: what a human suspended stays suspended |
+| `uninstall-without-hooks` | HelmRelease | Sets `spec.uninstall.disableHooks: true` and requests a reconcile, **only** when the HelmRelease is already being deleted, it has a `metadata.deletionTimestamp`, and its `Ready` condition's reason is `UninstallFailed`, issue #161. For a release Git no longer has, so a pull request can't set it, whose uninstall fails on a hook, e.g. a chart's invalid pre-delete hook Job. It changes only how an object already being deleted is removed. The notice warns that what the skipped hooks would have cleaned up, e.g. an operator's custom resources with its finalizer, is left behind |
 
 Everything else is refused:
 
@@ -218,7 +219,7 @@ Its responses:
 | `400` | An action, kind or field not on the allowlist, or a bad name, namespace or reason |
 | `401`, `403` | No token, or a token that isn't the repository's runner's, as for the session store. `403` too for a denied namespace, a delete nothing would undo, an issue that isn't open, a repository whose `RUNNER_PREFIX` is the other cluster's, or a change the cluster's RBAC or admission policy refused |
 | `404` | Actions are off, or there's no such object |
-| `409` | The object's state doesn't allow it: already suspended, not suspended, suspended by a human, paused, or being deleted |
+| `409` | The object's state doesn't allow it: already suspended, not suspended, suspended by a human, paused, or being deleted, or, for `uninstall-without-hooks`, not being deleted, its uninstall not failed, or its hooks already off |
 | `429` | More than `maxPerHour` actions for the repository in the last hour, or `maxPerObject` on one object in the last `perObjectWindowMinutes`. The message says when to try again |
 | `502`, `503` | The Kubernetes or GitHub API failed, or `RUNNER_PREFIX` couldn't be read: it fails safe and doesn't act |
 
@@ -250,7 +251,8 @@ Its responses:
   ServiceAccount to the rule in the API server itself, whatever the server's code does. It refuses every create,
   subresource, cluster-scoped request and request in a denied namespace. It allows a delete only of the deletable kinds
   with a controller owner or Flux's labels, and an update only when it changes nothing but the restart, reconcile and
-  suspend fields above, never labels, finalizers or owner references. It is a native Kubernetes policy, not a Kyverno
+  suspend fields above, or a HelmRelease's `spec.uninstall.disableHooks` to `true` when it is already being deleted,
+  never labels, finalizers or owner references. It is a native Kubernetes policy, not a Kyverno
   one, so it holds even when Kyverno's webhook is down, and it needs Kubernetes 1.30 or later.
   `bin/test/claude-orchestrator-admission-test.sh` runs the server's actions, and a list of requests it must refuse,
   against a real API server with the chart's RBAC and policy.

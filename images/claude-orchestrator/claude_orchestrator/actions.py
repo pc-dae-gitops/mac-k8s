@@ -14,6 +14,10 @@ builds every patch itself from the action, never from the request, and only thes
   force      HelmRelease: requestedAt and reconcile.fluxcd.io/forceAt, as flux reconcile hr --force
   suspend    Kustomization, HelmRelease: spec.suspend true, annotated with the issue that suspended it
   resume     Kustomization, HelmRelease: spec.suspend false, only one this server suspended, never one a human did
+  uninstall-without-hooks
+             HelmRelease: spec.uninstall.disableHooks true and requestedAt, issue #161, only one already being deleted,
+             a metadata.deletionTimestamp, whose Ready condition's reason is UninstallFailed, e.g. a pre-delete hook
+             that can't run. It changes how an object already being deleted is removed, never what is still live
 
 The request is authorised as the session store's are, a runner's projected token, a TokenReview and the repository its
 namespace maps to, and the issue or pull request must be open. Every request is logged, and every action taken, or in a
@@ -87,9 +91,13 @@ ACTIONS: Dict[str, Tuple[str, ...]] = {
     "force": ("HelmRelease",),
     "suspend": ("Kustomization", "HelmRelease"),
     "resume": ("Kustomization", "HelmRelease"),
+    "uninstall-without-hooks": ("HelmRelease",),
 }
 PAST = {"restart": "restarted", "delete": "deleted", "reconcile": "asked Flux to reconcile",
-        "force": "asked Flux to force a reinstall of", "suspend": "suspended", "resume": "resumed"}
+        "force": "asked Flux to force a reinstall of", "suspend": "suspended", "resume": "resumed",
+        "uninstall-without-hooks": "set spec.uninstall.disableHooks and asked Flux to retry the uninstall of"}
+# The Ready condition's reason helm-controller sets when an uninstall fails
+UNINSTALL_FAILED = "UninstallFailed"
 
 
 class Refused(Exception):
@@ -249,7 +257,7 @@ class Actions:
                 if e.status in (403, 422):
                     raise Refused(403, f"the cluster refused it, its RBAC or admission policy: {e}")
                 raise Refused(502, f"couldn't {action} {obj}: {e}")
-            result = f"{PAST[action].capitalize()} {obj}"
+            result = f"{PAST[action][0].upper()}{PAST[action][1:]} {obj}"
         self.notice(gh, repository.repo, number, request, result)
         return {"message": result, "dryRun": self.dry_run, "action": action, "kind": kind.kind,
                 "namespace": namespace, "name": name}
@@ -278,6 +286,8 @@ class Actions:
         spec = current.get("spec") or {}
         annotations = meta.get("annotations") or {}
         obj = f"{kind.kind} {meta.get('namespace')}/{meta.get('name')}"
+        if action == "uninstall-without-hooks":
+            return self.plan_uninstall_without_hooks(obj, current, now)
         if meta.get("deletionTimestamp"):
             raise Refused(409, f"{obj} is already being deleted")
         if action == "restart":
@@ -313,6 +323,27 @@ class Actions:
                     "metadata": {"annotations": {SUSPENDED_BY: None, SUSPENDED_AT: None, REQUESTED_AT: now}}}
         raise Refused(400, f"{action} isn't an action")
 
+    @staticmethod
+    def plan_uninstall_without_hooks(obj: str, current: dict, now: str) -> dict:
+        """Issue #161: a HelmRelease that Git no longer has, being deleted, whose uninstall fails, e.g. on a chart's
+        invalid pre-delete hook Job. Nothing in Git owns it any more, so a pull request can't set disableHooks, and
+        delete and force don't help. Only then may the server set it, which changes nothing still live."""
+        meta = current.get("metadata") or {}
+        spec = current.get("spec") or {}
+        if not meta.get("deletionTimestamp"):
+            raise Refused(409, f"{obj} isn't being deleted: uninstall-without-hooks is only for a HelmRelease that is "
+                               "already being deleted and whose uninstall failed, change a live one's "
+                               "spec.uninstall by pull request")
+        ready = [c for c in (current.get("status") or {}).get("conditions") or [] if c.get("type") == "Ready"]
+        reason = ready[0].get("reason") if ready else None
+        if reason != UNINSTALL_FAILED:
+            raise Refused(409, f"{obj}'s Ready condition's reason is {reason or 'not set'}, not {UNINSTALL_FAILED}: "
+                               "uninstall-without-hooks is only for an uninstall that failed")
+        if (spec.get("uninstall") or {}).get("disableHooks") is True:
+            raise Refused(409, f"{obj} already has spec.uninstall.disableHooks, and its uninstall still fails: "
+                               "find the cause in helm-controller's logs and the HelmRelease's events")
+        return {"spec": {"uninstall": {"disableHooks": True}}, "metadata": {"annotations": {REQUESTED_AT: now}}}
+
     # --- notices
 
     @staticmethod
@@ -342,6 +373,13 @@ class Actions:
             text += (f"\nIt stays suspended until the agent resumes it, or a human does, e.g. "
                      f"`flux resume {request['kind'].lower()} {request['name']} -n {request['namespace']}`. "
                      f"A reminder follows here every {self.settings.suspend_reminder_hours} hours while it is.\n")
+        if request["action"] == "uninstall-without-hooks":
+            text += ("\nHelm uninstalls the release **without running its hooks**, so whatever a hook would have "
+                     "cleaned up is left behind, e.g. an operator's custom resources that its pre-delete hook deletes "
+                     "while the operator is still there to remove their finalizers. Once the operator is gone, those "
+                     "resources keep their finalizers and stay stuck deleting, and so does their namespace. Check for "
+                     f"them, e.g. `kubectl get <the chart's custom resources> -n {request['namespace']}` and "
+                     f"`kubectl get namespace {request['namespace']}`, and remove what is left.\n")
         self.comment(gh, repo, number, "action", text)
 
     # --- reminders about suspends that have lasted

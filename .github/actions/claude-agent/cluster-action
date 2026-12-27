@@ -2,8 +2,8 @@
 
 # Asks the orchestration server to take a recovery action in the cluster the runner is in, issue #136, rather than
 # writing commands for a human to run: restart a workload, delete something Flux or a controller recreates, reconcile a
-# Flux object, force a HelmRelease, or suspend or resume a Kustomization or HelmRelease. Never a change to an object's
-# settings, those go through a pull request. The server checks, logs and acts, and posts a notice on the issue or pull
+# Flux object, force a HelmRelease, suspend or resume a Kustomization or HelmRelease, or uninstall a HelmRelease that is
+# being deleted without its hooks. Never a change to a live object's settings, those go through a pull request. The server checks, logs and acts, and posts a notice on the issue or pull
 # request saying what was done and why.
 # usage: cluster-action <issue or pull request number> <action> <kind>/<name> -n <namespace> --reason "<why>"
 #   actions: restart    Deployment, StatefulSet or DaemonSet, as kubectl rollout restart
@@ -13,6 +13,9 @@
 #            force      HelmRelease, as flux reconcile hr --force
 #            suspend    Kustomization or HelmRelease
 #            resume     Kustomization or HelmRelease the agent suspended, never one a human did
+#            uninstall-without-hooks
+#                       HelmRelease already being deleted whose Ready reason is UninstallFailed, e.g. a failing
+#                       pre-delete hook: sets spec.uninstall.disableHooks and requests a reconcile, issue #161
 #   e.g. cluster-action 225 restart deployment/sim-manager -n voters --reason "CrashLoopBackOff since the database restarted"
 # Prints the server's answer. Exits 0 when it was done, or in a dry run would have been, 1 when it was refused or the
 # server couldn't be reached, 2 for a usage error.

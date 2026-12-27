@@ -267,6 +267,69 @@ def test_resume_of_what_a_human_suspended_is_409(env):
     assert patches(env.kube) == []
 
 
+STUCK_HR = "/apis/helm.toolkit.fluxcd.io/v2/namespaces/victoria-metrics/helmreleases/upstream"
+
+
+def stuck_hr(env, reason="UninstallFailed", deleting=True, uninstall=None):
+    """A HelmRelease Git no longer has, being deleted, whose uninstall fails on a pre-delete hook, issue #161."""
+    hr = obj("HelmRelease", "victoria-metrics", "upstream",
+             spec={"interval": "5m", "values": {"a": 1}, **({"uninstall": uninstall} if uninstall else {})})
+    hr["metadata"]["finalizers"] = ["finalizers.fluxcd.io"]
+    if deleting:
+        hr["metadata"]["deletionTimestamp"] = "2026-12-27T09:42:00Z"
+    if reason:
+        hr["status"] = {"conditions": [{"type": "Reconciling", "status": "True", "reason": "Progressing"},
+                                       {"type": "Ready", "status": "False", "reason": reason,
+                                        "message": "Hook pre-delete ... failed"}]}
+    env.kube.put(STUCK_HR, hr)
+
+
+def test_uninstall_without_hooks(env):
+    stuck_hr(env, uninstall={"timeout": "5m"})
+    status, answer = env.act("uninstall-without-hooks", "hr", "victoria-metrics", "upstream")
+    assert status == 200, answer
+    assert answer["message"] == ("Set spec.uninstall.disableHooks and asked Flux to retry the uninstall of "
+                                 "HelmRelease victoria-metrics/upstream")
+    assert patches(env.kube) == [("PATCH", STUCK_HR, {"spec": {"uninstall": {"disableHooks": True}}, "metadata": {
+        "annotations": {"reconcile.fluxcd.io/requestedAt": "2026-12-26T12:00:00Z"}}})]
+    hr = env.kube.objects[STUCK_HR]
+    assert hr["spec"] == {"interval": "5m", "values": {"a": 1}, "uninstall": {"timeout": "5m", "disableHooks": True}}
+    assert hr["metadata"]["finalizers"] == ["finalizers.fluxcd.io"]
+    notice = env.github.comments()[0]
+    assert "**uninstall-without-hooks** `HelmRelease victoria-metrics/upstream`" in notice
+    assert "without running its hooks" in notice and "left behind" in notice
+    # Asking again, with the hooks already off, is refused: the cause is elsewhere
+    env.now[0] += 3600
+    status, answer = env.act("uninstall-without-hooks", "hr", "victoria-metrics", "upstream")
+    assert status == 409 and "already has spec.uninstall.disableHooks" in answer["message"]
+    assert len(patches(env.kube)) == 1
+
+
+def test_uninstall_without_hooks_of_a_live_helmrelease_is_409(env):
+    stuck_hr(env, deleting=False)
+    status, answer = env.act("uninstall-without-hooks", "HelmRelease", "victoria-metrics", "upstream")
+    assert status == 409 and "isn't being deleted" in answer["message"]
+    status, answer = env.act("uninstall-without-hooks", "HelmRelease", "otel", "otel-cluster")
+    assert status == 409 and "isn't being deleted" in answer["message"]
+    assert patches(env.kube) == [] and env.github.comments() == []
+
+
+@pytest.mark.parametrize("reason", ["UpgradeFailed", "InstallSucceeded", "Progressing", None])
+def test_uninstall_without_hooks_when_the_uninstall_didnt_fail_is_409(env, reason):
+    stuck_hr(env, reason=reason)
+    status, answer = env.act("uninstall-without-hooks", "HelmRelease", "victoria-metrics", "upstream")
+    assert status == 409 and "not UninstallFailed" in answer["message"]
+    assert patches(env.kube) == [] and env.github.comments() == []
+
+
+def test_other_actions_on_a_helmrelease_being_deleted_are_409(env):
+    stuck_hr(env)
+    for action in ("reconcile", "force", "suspend"):
+        status, answer = env.act(action, "HelmRelease", "victoria-metrics", "upstream")
+        assert status == 409 and "already being deleted" in answer["message"], action
+    assert patches(env.kube) == []
+
+
 @pytest.mark.parametrize("action,kind", [
     ("delete", "Secret"), ("delete", "ConfigMap"), ("delete", "PersistentVolumeClaim"), ("delete", "pvc"),
     ("delete", "PersistentVolume"), ("delete", "Namespace"), ("delete", "ServiceAccount"), ("delete", "Role"),
@@ -274,6 +337,7 @@ def test_resume_of_what_a_human_suspended_is_409(env):
     ("delete", "Kustomization"), ("delete", "HelmRelease"), ("delete", "GitRepository"),
     ("restart", "Pod"), ("restart", "HelmRelease"), ("force", "Kustomization"), ("suspend", "Deployment"),
     ("suspend", "GitRepository"), ("reconcile", "Deployment"),
+    ("uninstall-without-hooks", "Kustomization"), ("uninstall-without-hooks", "Deployment"),
 ])
 def test_refused_kinds_are_400(env, action, kind):
     status, answer = env.act(action, kind, "voters", "x")
