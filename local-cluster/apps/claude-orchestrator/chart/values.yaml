@@ -7,7 +7,7 @@
 # Docker Hub when it merges.
 image: ""
 imageRepository: paulcarltondae/claude-orchestrator
-imageTag: 0.6.0
+imageTag: 0.7.0
 # Optional pull secret. If empty, global.corp.imagePullSecretName is used when supplied by the parent release.
 imagePullSecretName: ""
 
@@ -68,7 +68,7 @@ config:
   # Alert issues, labelled alertLabel as well as label, issue #144: when the alert workflow's still firing comment shows
   # the alert fired more than alertRenudgeMinutes after the agent last answered, with no agent run going or queued and
   # no open pull request referring to the issue, the server nudges the agent to check whether its fix worked and carry
-  # on, once per still firing count. 60 minutes lets the recovery actions' per-object rate limit pass. After
+  # on, once per still firing count. 60 minutes gives a fix time to clear the alert. After
   # alertRenudgeMax nudges on an issue it posts a notice asking a human to look instead. 0 turns it off
   alertLabel: alert
   alertRenudgeMinutes: 60
@@ -103,9 +103,13 @@ config:
       - vault
       - external-secrets
       - kyverno
-    # Per repository, and per object, so a loop of restarts can't hide a real fault
+    # Per repository, and per object, so a loop of restarts can't hide a real fault. maxPerHour actions an hour for a
+    # repository, and maxPerObject actions on one object in perObjectWindowMinutes, by default once a minute, issue
+    # #144. A resume counts only against maxPerHour. The older maxPerObjectPerHour: N still works, as maxPerObject: N
+    # in a 60 minute window, but not together with these two
     maxPerHour: 10
-    maxPerObjectPerHour: 2
+    maxPerObject: 1
+    perObjectWindowMinutes: 1
     # A suspend that lasts longer than this gets a reminder on its issue, then again every this many hours
     suspendReminderHours: 24
 
