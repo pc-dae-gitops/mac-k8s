@@ -316,7 +316,7 @@ what a change touches and CI runs the checks for it:
 | `terraform`, `local-cluster/targets/eks/infra`, `resources/eks-config.yaml` | `bin/ci-terraform.sh`: `tofu fmt -check`, `tofu init -backend=false` and `tofu validate` on each module, and checks the Claude agent's role in `terraform/aws/eks/claude-agent.tf` only describes, lists and gets, denies the Terraform state and secret values, and has EKS's view policy, and that `terraform/aws/eks/main.tf` installs the `snapshot-controller` add-on, not `before_compute`, with the EBS CSI driver |
 | `.github/actions/alert-issues`, `.github/workflows/alert-issues.yaml`, `alerts`, `local-cluster/templates/namespace` | `bin/ci-alert-issues.sh`: tests `alert_issues.py` against a stub GitHub API and on Grafana's rendered payloads in its `testdata`, `kubeconform` on the Flux `Provider` and `Alert` and a check that its address comes from `cluster-config`, checks the namespace template's per-namespace `Alert` matches flux-system's and every app namespace gets one, and `actionlint` on the configuration repositories' alerts workflow |
 | `local-cluster/bases/flux/alerts.yaml`, `local-cluster/templates/namespace`, `local-cluster/resourcesets/apps.yaml`, `bin/secrets.sh`, `bin/lib.sh`, `bin/test/eso-template` | `bin/ci-commit-status.sh`: builds Flux's `github` commit status Providers and their ExternalSecrets, the apps ResourceSet with `flux-operator build rset`, `kubeconform` on them, checks each Provider's secret comes from an ExternalSecret of its own, and renders its template, as External Secrets Operator does, with only the token, and with the commit status App, checking it gives the token or the App with the Provider's repository's owner, never both, see Flux commit statuses |
-| `images/claude-orchestrator`, `local-cluster/apps/claude-orchestrator`, `.github/actions/claude-agent/agent-session` | `bin/ci-claude-orchestrator.sh`: the orchestration server's pytest tests, `hadolint`, `helm lint`, `helm template` and `kubeconform` on its chart, checks the `config.json` the chart renders loads, its NetworkPolicy, image and RBAC, runs the agent's `agent-session` against its session store, and `bin/ci-arc-runner-version.sh` checks `images/claude-orchestrator/VERSION` is the chart's `imageTag` and raised when the image changes |
+| `images/claude-orchestrator`, `local-cluster/apps/claude-orchestrator`, `.github/actions/claude-agent/agent-session` | `bin/ci-claude-orchestrator.sh`: the orchestration server's pytest tests, `hadolint`, `helm lint`, `helm template` and `kubeconform` on its chart, checks the `config.json` the chart renders loads, its NetworkPolicy, image and RBAC, runs the agent's `agent-session` against its session store, and `bin/ci-arc-runner-version.sh` checks `images/claude-orchestrator/VERSION` is the chart's `appVersion` and raised when the image changes, and that the chart's default `imageTag` is `latest`, which the configuration repositories pin |
 | `bin/ci-*.sh`, `ci.yaml` | all of the above, `shellcheck`, `bin/ci-changes-test.sh` and `bin/ci-arc-runner-version-test.sh` |
 
 ### CD
@@ -342,8 +342,12 @@ rather than `localhost:5001/arc-runner:<version>`, it pulls it through its Docke
 
 CD builds the Claude orchestration server's image, `images/claude-orchestrator`, the same way, as
 `docker.io/paulcarltondae/claude-orchestrator`, when it or `cd.yaml` changes. Its version is
-`images/claude-orchestrator/VERSION`, which must match its chart's `imageTag`, see
-[Claude orchestration server](#claude-orchestration-server).
+`images/claude-orchestrator/VERSION`, which must match its chart's `appVersion`, see
+[Claude orchestration server](#claude-orchestration-server). The chart's default `imageTag` is `latest`, which CD
+moves only once a release is on Docker Hub. The configuration repositories pin it, the `claude-orchestrator` app's
+`imageTag` in `apps.yaml`, as they pin the arc-runner image's `runnerImage` and the voters images' tag, and raise it by
+pull request once CD has pushed the new version. So a merge here never deploys an image CD hasn't pushed yet, which
+left the orchestrator's pod in `ImagePullBackOff` and its Helm upgrade and rollback timing out, issue #153.
 
 ## Claude agent
 
