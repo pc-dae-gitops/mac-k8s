@@ -1,5 +1,6 @@
-**Confidentiality:** Public
-**Status:** DRAFT - REVIEWED BY AI
+**Classification:** Public
+**Document Status:** Draft v0.2
+**Review Status:** Unreviewed AI output
 
 # Alerts to issues
 
@@ -145,8 +146,12 @@ checks 3 minutes, not 30 seconds, so one whose GitRepositories or ExternalSecret
 bootstrap or when Vault or the External Secrets Operator restarts, doesn't send an error event at all.
 
 The issue asks the agent to investigate and fix the cause, or raise an issue on the repository the fix belongs in, and
-allows it to judge: to say the alert is transient, already being fixed or not worth a change, or to remove the `claude`
-label when a human should look at it.
+allows it to judge: to say the alert is transient, already being fixed or not worth a change. The aim is that humans
+only approve pull requests, issue #143, so the agent resolves alerts itself: it recovers what is stuck now with the
+orchestration server's recovery actions, `cluster-action`, see `images/claude-orchestrator/README.md`, and fixes the
+cause with a pull request. It removes the `claude` label for a human only for a step that neither can do, e.g. writing
+to Vault with its root token, and then raises an issue to automate that kind of step, see Alert issues in
+`.github/actions/claude-agent/agent-policy.md`.
 
 **Duplicates.** The workflow's concurrency group is the Grafana or Alertmanager notification group, or the Flux object, so two
 notifications for the same alert are handled one after the other and the second finds the first's issue. GitHub keeps
@@ -261,3 +266,28 @@ that waits gives its health checks at least 2 minutes, and that the action resto
 at the path the script writes it to. CI runs it when any of these files change, or `bin/secrets.sh`, `bin/lib.sh`,
 `local-cluster/release.yaml`, `local-cluster/resourcesets/apps.yaml`, `local-cluster/core/charts/crc/release.yaml`,
 `resources/flux.yaml`, `resources/*-ks.yaml` or `local-cluster/templates/namespace`.
+
+## AI Generation Disclosure
+
+| Field | Value |
+| --- | --- |
+| AI Involvement | Co-authored, issue #143 edited "The issue asks the agent" under What happens to an alert |
+| AI Model | Claude Opus 5.5 (`claude-opus-5-5`) |
+| AI Platform | Claude Code, in the Claude agent's GitHub Actions workflow |
+| Human Accountable | Paul Carlton |
+| Date of Generation | 27 December 2026 |
+| Document Status | Draft v0.2 |
+| Review Status | Unreviewed AI output |
+| Classification | Public |
+| Intended Audience and Distribution Scope | Maintainers of this repository and the configuration repositories it serves |
+| Personal Data | No |
+| Known Limitations | Describes the agent's intended behaviour, which depends on the model following its policy |
+
+## Input Document Register
+
+| Ref | Title | Type | Author/Source | Date | Classification | How Used |
+| --- | --- | --- | --- | --- | --- | --- |
+| IDR-001 | Self healing automation, issue #143 | Conversation | Paul Carlton | 27 December 2026 | Internal | The requirement |
+| IDR-002 | Alert issues in pc-dae-gitops/aws-eks-voters, e.g. #223, #255, #256, #257, #261, #264, #265 | Conversation | Claude agent and alert workflow | 26 and 27 December 2026 | Internal | Why the agent handed alerts to humans |
+| IDR-003 | `images/claude-orchestrator/README.md` | Repository document | This repository | 27 December 2026 | Internal | The recovery actions available |
+| IDR-004 | AI Training Data / General Knowledge | AI Training Data / General Knowledge | Anthropic | June 2026 | Public | Flux HelmRelease and Kustomization fields |

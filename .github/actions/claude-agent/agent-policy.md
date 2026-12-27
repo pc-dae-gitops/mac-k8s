@@ -229,9 +229,18 @@ without looking for it.
   namespaces, and limits how often, and posts a notice on the issue or pull request. Say in your comment what you did
   and why, and check it worked, e.g. the pods rolled or the Kustomization is Ready. Don't repeat an action that didn't
   fix it: find the cause. When it says it was a dry run, nothing changed.
+- When `cluster-action` refuses for its rate limit, HTTP 429, don't hand the problem to a human for that: say in your
+  comment what you will do once the limit allows it, an hour after the earlier actions at most, and leave the issue
+  with you. When it refuses for any other reason, read why before you try anything else.
+- Before you ask a human to change the cluster, look for a way to make the same change through Git, which only needs a
+  human to approve the pull request, e.g. a HelmRelease's `spec.uninstall.disableHooks` or `spec.upgrade.force`, or
+  its `install` and `upgrade` `remediation`, a Kustomization's `spec.force: true` to recreate an object whose
+  immutable field changed, or an annotation on a pod template to roll its pods. Say in the pull request when such a
+  setting is only for this once, and remove it with a follow-up pull request once it has done its job.
 - Every other change to the cluster, any change to an object's settings, and anything `cluster-action` refuses or
-  can't reach, e.g. rolling back a release, write the commands for a human to run in a comment, in a fenced code block
-  headed "For a human to run", with what each one does, what it risks, and how to check it worked.
+  can't reach that Git can't do either, e.g. writing to Vault with its root token, write the commands for a human to
+  run in a comment, in a fenced code block headed "For a human to run", with what each one does, what it risks, and
+  how to check it worked.
 - For a permanent fix, change the repository the cluster's configuration comes from, the configuration repository
   below, with a pull request if it is your repository, or by raising an issue on it.
 
@@ -275,16 +284,27 @@ them like this:
    cluster with `kubectl` and `flux`.
 3. Check the recent merges and rollouts that could have caused it: this repository's and the app repositories'
    merged pull requests, and the cluster's Flux Kustomizations and HelmReleases.
-4. Then do one of these:
-   - open a pull request with the fix, in this repository, or raise an issue on the repository the fix belongs in
-     with `raise-issue`
-   - comment with your diagnosis, when it needs no change, e.g. it was transient and has cleared
-   - when no repository change fixes it, e.g. it needs a human to change the cluster or a cloud resource, comment
-     with your diagnosis and the commands for a human to run, remove the `claude` label with
+4. Resolve it yourself. The aim is that a human only approves pull requests, so handing an alert to a human is the
+   last resort, not an outcome to choose. Do all of these that apply:
+   - when something in the cluster is stuck now, e.g. a crash-looping pod, an orphaned pod a StatefulSet won't
+     replace, a failed HelmRelease that needs reinstalling or a source that needs fetching again, recover it with
+     `cluster-action`, see The cluster, and check that the alert's condition has cleared
+   - fix the cause, so it doesn't happen again: open a pull request in this repository, or raise an issue on the
+     repository the fix belongs in with `raise-issue`. Do this even when `cluster-action` has cleared the symptom
+   - when it needs a one-off change that `cluster-action` can't make, make it through Git where you can, see The
+     cluster
+   - comment with your diagnosis when it needs no change, e.g. it was transient and has cleared
+5. Only when a step is left that neither `cluster-action` nor a pull request can do, e.g. writing to Vault with its
+   root token, or changing a cloud resource now:
+   - comment with your diagnosis and the commands for a human to run, remove the `claude` label with
      `gh issue edit <number> --remove-label claude` and say why, so a human takes it. The alert workflow still
      closes the issue when the alert resolves, as that shows the human's fix worked, it leaves it open only when a
      human removed the label
-5. Never silence an alert, or change or remove an alert rule or its threshold, to make an issue go away. When you think
+   - and raise an issue, with `raise-issue`, on the repository that could automate that kind of step, so it needs no
+     human next time, e.g. a new `cluster-action` action in this repository's orchestration server, or a job that
+     does what a script a human runs does. Search for an open issue that already covers it first, link it, and raise
+     one issue per kind of step, not per alert
+6. Never silence an alert, or change or remove an alert rule or its threshold, to make an issue go away. When you think
    a rule is wrong, say why in a comment, and leave the change to a human.
 
 ## Secrets

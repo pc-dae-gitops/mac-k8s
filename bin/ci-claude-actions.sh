@@ -18,9 +18,11 @@
 # from a /model line or model: label, model-trailer, which records it on the agent's commits, and the reviewer's
 # reviewer-model, which picks a model that wrote none of them, and agent-session, which sends the agent's session to
 # the cluster's session store and fetches it for the next run, issue #116, against a stub store, Python's http.server.
+# Checks agent-policy.md keeps its self healing rules, issue #143: the agent recovers alerts with cluster-action and
+# pull requests, doesn't hand a rate limited action to a human, and raises an issue to automate any step it hands over.
 # Needs jq, curl and python3, installs shellcheck and mcp-grafana with bin/ci-tools.sh.
 # Usage: bin/ci-claude-actions.sh
-# Version: 2.10
+# Version: 2.11
 
 set -euo pipefail
 
@@ -689,6 +691,19 @@ else
         *"steps.trust.outputs.restrict-untrusted-prs || 'true'"* ]] ||
         fail "action.yml: Run Claude doesn't get restrict_untrusted_prs from pr-trust, defaulting to true"
 fi
+
+echo "--- agent-policy.md: self healing, issue #143"
+# Humans only approve pull requests: the policy must keep telling the agent to heal alerts itself and hand over last
+policy="$(tr -s ' \n' ' ' < "${AGENT}/agent-policy.md")"
+for rule in \
+    "handing an alert to a human is the last resort" \
+    "recover it with \`cluster-action\`" \
+    "Do this even when \`cluster-action\` has cleared the symptom" \
+    "When \`cluster-action\` refuses for its rate limit, HTTP 429, don't hand the problem to a human for that" \
+    "Before you ask a human to change the cluster, look for a way to make the same change through Git" \
+    "raise an issue, with \`raise-issue\`, on the repository that could automate that kind of step"; do
+    grep -qF -- "${rule}" <<< "${policy}" || fail "agent-policy.md no longer says: ${rule}"
+done
 
 echo "--- action.yml: the prompt for a new issue"
 # The prompt step runs with each case's event and labels: an issue the agent's App opens gets the new-issue prompt,
