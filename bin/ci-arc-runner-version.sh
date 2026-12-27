@@ -7,7 +7,7 @@
 # workflow's release on main doesn't reuse a version already on Docker Hub, see Image versions in
 # .github/actions/claude-agent/agent-policy.md.
 # IMAGE_DIR, VALUES and VALUES_KEY check another image the same way, e.g. bin/ci-claude-orchestrator.sh's
-# images/claude-orchestrator, whose chart's imageTag is its version.
+# images/claude-orchestrator, whose chart's appVersion is its version.
 # Usage: bin/ci-arc-runner-version.sh [<base commit> [<head commit>]]
 # Version: 1.2
 

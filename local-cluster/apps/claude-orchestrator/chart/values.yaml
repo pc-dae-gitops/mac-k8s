@@ -2,12 +2,14 @@
 
 # The image. If set it is used as is, e.g. a kind-local localhost:5001/claude-orchestrator:0.1.0. Otherwise it is
 # <registry>/<imageRepository>:<imageTag>, where <registry> is global.corp.registry (CORP_REGISTRY), else
-# global.corp.mirrorRegistry (CORP_MIRROR), else none, i.e. Docker Hub. Keep the tag in step with
-# images/claude-orchestrator/VERSION, bin/ci-claude-orchestrator.sh checks it. The CD workflow pushes each version to
-# Docker Hub when it merges.
+# global.corp.mirrorRegistry (CORP_MIRROR), else none, i.e. Docker Hub. imageTag is latest, the newest release the CD
+# workflow has pushed to Docker Hub, which it tags latest only once the image is there. The configuration repositories
+# pin it, the claude-orchestrator app's imageTag in apps.yaml, as they do the arc-runner and voters images, and raise it
+# by pull request once CD has pushed the new version. So a merge here never deploys an image that isn't pushed yet,
+# issue #153. The chart's appVersion is images/claude-orchestrator/VERSION, bin/ci-claude-orchestrator.sh checks it.
 image: ""
 imageRepository: paulcarltondae/claude-orchestrator
-imageTag: 0.7.0
+imageTag: latest
 # Optional pull secret. If empty, global.corp.imagePullSecretName is used when supplied by the parent release.
 imagePullSecretName: ""
 

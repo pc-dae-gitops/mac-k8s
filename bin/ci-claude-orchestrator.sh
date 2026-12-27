@@ -8,10 +8,11 @@
 # actions API, issue #136. Checks the chart's actions RBAC grants only the actions' verbs, and runs
 # bin/test/claude-orchestrator-admission-test.sh, which checks the RBAC and admission policy against a real API server.
 # Checks the image's version, images/claude-orchestrator/VERSION, is the
-# chart's imageTag and appVersion, and, given a base commit, that a change to the image raises it, with
-# bin/ci-arc-runner-version.sh. Installs hadolint and kubeconform with bin/ci-tools.sh. Needs python3, helm, yq and jq.
+# chart's appVersion, and, given a base commit, that a change to the image raises it, with bin/ci-arc-runner-version.sh,
+# and that the chart's default imageTag is latest, which the configuration repositories override, issue #153.
+# Installs hadolint and kubeconform with bin/ci-tools.sh. Needs python3, helm, yq and jq.
 # Usage: bin/ci-claude-orchestrator.sh [<base commit> [<head commit>]]
-# Version: 1.5
+# Version: 1.6
 
 set -euo pipefail
 
@@ -111,10 +112,17 @@ assert config.load(sys.argv[1]).runner_prefix == "aws"
     fail "without repositories the NetworkPolicy lets something in"
 grep -q "kind: NetworkPolicy" "${work}/no-policy.yaml" && fail "networkPolicy.enabled=false still renders one"
 version="$(tr -d '[:space:]' < "${IMAGE_DIR}/VERSION")"
+# The chart's default tag is latest, which CD moves only once a release is on Docker Hub. The configuration
+# repositories pin imageTag, so a merge here doesn't deploy an image CD hasn't pushed yet, issue #153
+[[ "$(yq '.imageTag' "${CHART}/values.yaml")" == "latest" ]] ||
+    fail "the chart's default imageTag isn't latest, a merge would deploy an image CD may not have pushed yet"
 [[ "$(yq 'select(.kind == "StatefulSet") | .spec.template.spec.containers[0].image' "${work}/default.yaml")" == \
-    "paulcarltondae/claude-orchestrator:${version}" ]] || fail "the default image isn't Docker Hub's, at VERSION"
+    "paulcarltondae/claude-orchestrator:latest" ]] || fail "the default image isn't Docker Hub's latest"
 [[ "$(yq 'select(.kind == "StatefulSet") | .spec.template.spec.containers[0].image' "${work}/repos-out.yaml")" == \
-    "registry.example.com/paulcarltondae/claude-orchestrator:${version}" ]] || fail "the image isn't the CORP_REGISTRY's"
+    "registry.example.com/paulcarltondae/claude-orchestrator:latest" ]] || fail "the image isn't the CORP_REGISTRY's"
+[[ "$(helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator --set imageTag=0.6.0 |
+    yq 'select(.kind == "StatefulSet") | .spec.template.spec.containers[0].image')" == \
+    "paulcarltondae/claude-orchestrator:0.6.0" ]] || fail "the configuration repositories' imageTag doesn't pin the image"
 [[ "$(yq '.appVersion' "${CHART}/Chart.yaml")" == "${version}" ]] || fail "the chart's appVersion isn't ${version}"
 [[ "$(yq 'select(.kind == "ClusterRole") | .rules | to_json(0)' "${work}/default.yaml")" == \
     '[{"apiGroups":["authentication.k8s.io"],"resources":["tokenreviews"],"verbs":["create"]}]' ]] ||
@@ -292,7 +300,8 @@ else
 fi
 
 echo "--- the image's version"
-IMAGE_DIR=images/claude-orchestrator VALUES=local-cluster/apps/claude-orchestrator/chart/values.yaml VALUES_KEY=imageTag \
+# The chart's appVersion is the version, its imageTag is latest, see above
+IMAGE_DIR=images/claude-orchestrator VALUES=local-cluster/apps/claude-orchestrator/chart/Chart.yaml VALUES_KEY=appVersion \
     "${ROOT_DIR}/bin/ci-arc-runner-version.sh" "$@" || fail "the image's version"
 
 if [[ "${failures}" -gt 0 ]]; then
