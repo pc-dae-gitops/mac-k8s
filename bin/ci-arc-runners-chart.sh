@@ -9,10 +9,11 @@
 # registry, with and without a CORP_REGISTRY, and with an unrelated REGISTRY in the environment. Renders targetReader, the
 # Claude agent's read-only EKS and AWS access, off and on, and checks its ExternalSecret, volume and environment, and
 # sessionStore, the agent's session store, off and on, its projected token, mount and environment, and runner.priorityClass
-# off, created and named, its PriorityClass and the runner pod's priorityClassName. Needs helm, yq and jq,
+# off, created and named, its PriorityClass and the runner pod's priorityClassName, and runner.hostAliases off and set,
+# on the runner pod and kubernetes mode's job pods. Needs helm, yq and jq,
 # installs kubeconform with bin/ci-tools.sh and envsubst with bin/test/install-ci-tools.sh.
 # Usage: bin/ci-arc-runners-chart.sh
-# Version: 1.6
+# Version: 1.7
 
 set -euo pipefail
 
@@ -311,6 +312,41 @@ helm template cd "${CHART}" --namespace cd-example -f "${work}/base.yaml" \
     fail "priorityClass name only: the chart renders a PriorityClass"
 [[ "$(yq 'select(.kind == "HelmRelease") | .spec.values.template.spec.priorityClassName' "${rendered}")" == "existing-class" ]] ||
     fail "priorityClass name only: the runner pod doesn't use the named class"
+
+# runner.hostAliases, issue #158: none by default. Set, as aws-eks-voters sets it for the kind cluster's Claude runners so
+# they reach the ingress domain, the runner pod, and kubernetes mode's job pods, get the pod spec's hostAliases
+[[ "$(yq '.spec.hostAliases // [] | length' "${work}/pod-off.yaml")" == "0" ]] ||
+    fail "hostAliases off: the runner pod has hostAliases"
+cat > "${work}/host-aliases.yaml" <<'VALUES'
+runner:
+  hostAliases:
+    - ip: 10.96.244.79
+      hostnames:
+        - grafana.kubernetes.local.internal
+        - vault.kubernetes.local.internal
+VALUES
+helm lint "${CHART}" -f "${work}/base.yaml" -f "${work}/host-aliases.yaml"
+rendered="${work}/wrapper-host-aliases.yaml"
+helm template claude "${CHART}" --namespace example -f "${work}/base.yaml" -f "${work}/host-aliases.yaml" > "${rendered}"
+echo "--- hostAliases on: the wrapper chart"
+kubeconform_check "${rendered}"
+yq 'select(.kind == "HelmRelease") | .spec.values' "${rendered}" > "${work}/upstream-values-host-aliases.yaml"
+helm template example-upstream "${work}/upstream/${upstream_chart}" --namespace example \
+    --kube-version "${KUBERNETES_VERSION}" -f "${work}/upstream-values-host-aliases.yaml" > "${work}/upstream-host-aliases.yaml"
+yq 'select(.kind == "AutoscalingRunnerSet") | {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "runner"}, "spec": .spec.template.spec}' \
+    "${work}/upstream-host-aliases.yaml" > "${work}/pod-host-aliases.yaml"
+echo "--- hostAliases on: the runner pod"
+kubeconform_check "${work}/upstream-host-aliases.yaml" "${work}/pod-host-aliases.yaml"
+[[ "$(yq '.spec.hostAliases | map(.ip + "=" + (.hostnames | join(","))) | join(" ")' "${work}/pod-host-aliases.yaml")" == "10.96.244.79=grafana.kubernetes.local.internal,vault.kubernetes.local.internal" ]] ||
+    fail "hostAliases on: the runner pod's hostAliases aren't the values', $(yq -o=json -I=0 '.spec.hostAliases' "${work}/pod-host-aliases.yaml")"
+[[ "$(helm template claude "${CHART}" --namespace example -f "${work}/base.yaml" -f "${work}/host-aliases.yaml" \
+        --set containerMode.type=kubernetes | yq 'select(.kind == "ConfigMap" and .metadata.name == "arc-container-hook-template") | .data."pod-template.yaml"' |
+        yq '.spec.hostAliases | map(.ip + "=" + (.hostnames | join(","))) | join(" ")')" == "10.96.244.79=grafana.kubernetes.local.internal,vault.kubernetes.local.internal" ]] ||
+    fail "hostAliases on: kubernetes mode's job pods don't get the hostAliases"
+[[ "$(helm template claude "${CHART}" --namespace example -f "${work}/base.yaml" \
+        --set containerMode.type=kubernetes | yq 'select(.kind == "ConfigMap" and .metadata.name == "arc-container-hook-template") | .data."pod-template.yaml"' |
+        yq '.spec.hostAliases // [] | length')" == "0" ]] ||
+    fail "hostAliases off: kubernetes mode's job pods have hostAliases"
 
 if [[ "${failures}" -gt 0 ]]; then
     echo "${failures} check(s) failed" >&2

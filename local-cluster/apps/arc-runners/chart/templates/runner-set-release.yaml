@@ -92,6 +92,11 @@ spec:
 {{- with include "arc-runners.priorityClassName" . }}
         priorityClassName: {{ . | quote }}
 {{- end }}
+{{- with .Values.runner.hostAliases }}
+        # Names the pod resolves to the given IPs, see runner.hostAliases in values.yaml
+        hostAliases:
+{{ toYaml . | indent 10 }}
+{{- end }}
 {{- if $imagePullSecretName }}
         imagePullSecrets:
           - name: {{ $imagePullSecretName | quote }}

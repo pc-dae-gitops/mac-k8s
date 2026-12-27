@@ -18,6 +18,10 @@ data:
 {{- with include "arc-runners.priorityClassName" . }}
       priorityClassName: {{ . | quote }}
 {{- end }}
+{{- with .Values.runner.hostAliases }}
+      hostAliases:
+{{ toYaml . | indent 8 }}
+{{- end }}
       securityContext:
         runAsUser: {{ .Values.runner.uid }}
         fsGroup: {{ .Values.runner.fsGroup }}

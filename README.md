@@ -300,6 +300,11 @@ own, `arc-runner-<namespace>-<release>`, value `1000` and `preemptionPolicy: Nev
 the other runner pods, priority `0`, in its queue, but never evicts a running job for them. Turn it on for the `cd-*`
 apps only, or set `runner.priorityClass.name` to use an existing class.
 
+Inside a kind cluster's pods, the ingress domain, `*.${dnsSuffix}`, resolves to the Mac's loopback, so a runner that
+calls an ingress URL, e.g. the Claude agent's `https://grafana.${dnsSuffix}`, gets connection refused, issue #158.
+`runner.hostAliases` adds the pod spec's `hostAliases` to the runner pods, and kubernetes mode's job pods, e.g. mapping
+`grafana.${dnsSuffix}` to the ingress Service's ClusterIP, `${clusterIP}`, as the vault chart does. None by default.
+
 `bin/ci-arc-runners-chart.sh` and `bin/ci-arc-runner-image.sh` check the chart and the image, see CI below.
 
 ### Runner resources and caches
