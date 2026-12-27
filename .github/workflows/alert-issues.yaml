@@ -5,10 +5,13 @@
 #   name: Alerts
 #   on:
 #     repository_dispatch:
+#     schedule:
+#       - cron: "*/15 * * * *"
+#     workflow_dispatch:
 #   permissions: {}
 #   jobs:
 #     alert-issues:
-#       if: github.event.action == 'grafana-alert' || github.event.action == 'alertmanager-alert' || contains(github.event.action, '/')
+#       if: github.event_name != 'repository_dispatch' || github.event.action == 'grafana-alert' || github.event.action == 'alertmanager-alert' || contains(github.event.action, '/')
 #       uses: pc-dae-gitops/mac-k8s/.github/workflows/alert-issues.yaml@main
 #       secrets:
 #         CLAUDE_AGENT_APP_ID: ${{ secrets.CLAUDE_AGENT_APP_ID }}
@@ -20,6 +23,12 @@
 # RUNNER_PREFIX variable is set and isn't local, unless the runner input names another, never on GitHub-hosted runners. Run that
 # scale set on the cluster that runs the agent's runners, the Kind cluster, not on a cluster being watched, so alerts
 # about a broken cluster are still handled. It only calls the GitHub API, so the scale set needs no cluster access.
+#
+# On schedule and workflow_dispatch the flux-recovery job closes the open Flux issues whose objects are Ready again, as
+# Flux sends no recovery event the workflow gets for some failures, see alerts/README.md. It reads the objects with
+# kubectl, so it runs on the Claude agent's scale set, [<RUNNER_PREFIX>-]claude-<owner>-<repository>, or
+# CLAUDE_AGENT_RUNNER, unless the recovery-runner input names another: it has read access to the Kind cluster, and to
+# the EKS target cluster through TARGET_KUBECONFIG. Those events only run the default branch's workflow, reviewed code.
 name: Alert issues
 
 on:
@@ -42,6 +51,14 @@ on:
         description: Raise an issue for a Flux object only when it is still failing this many minutes after its first error event, 0 to raise one on the first
         type: number
         default: 5
+      flux-recovered-minutes:
+        description: The flux-recovery job closes a Flux object's issue when it has been Ready, and its alert hasn't fired, for this many minutes
+        type: number
+        default: 15
+      recovery-runner:
+        description: The flux-recovery job's self-hosted runner scale set, which needs read access to the clusters, the Claude agent's, CLAUDE_AGENT_RUNNER or [<RUNNER_PREFIX>-]claude-<owner>-<repository>, when empty
+        type: string
+        default: ""
       runner:
         description: The self-hosted runner scale set, [<RUNNER_PREFIX>-]<owner>-<repository>-runners of the calling repository when empty, with no prefix when its RUNNER_PREFIX variable is unset or local
         type: string
@@ -88,3 +105,24 @@ jobs:
           close-on-resolve: ${{ inputs.close-on-resolve }}
           max-open-issues: ${{ inputs.max-open-issues }}
           flux-grace-minutes: ${{ inputs.flux-grace-minutes }}
+
+  flux-recovery:
+    # Closes the open Flux issues whose objects have recovered without a recovery event, e.g. a GitRepository that
+    # failed before it had an artifact, or PatchOperationFailed, see alerts/README.md
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ inputs.recovery-runner != '' && inputs.recovery-runner || vars.CLAUDE_AGENT_RUNNER || format('{0}claude-{1}-{2}', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}
+    timeout-minutes: 10
+    concurrency:
+      group: alert-issues-${{ github.repository }}-flux-recovery
+      cancel-in-progress: false
+    steps:
+      - name: Close the issues of Flux objects that have recovered
+        uses: pc-dae-gitops/mac-k8s/.github/actions/alert-issues@main
+        with:
+          command: recover
+          app-id: ${{ secrets.CLAUDE_AGENT_APP_ID }}
+          app-private-key: ${{ secrets.CLAUDE_AGENT_APP_PRIVATE_KEY }}
+          alert-label: ${{ inputs.alert-label }}
+          agent-label: ${{ inputs.agent-label }}
+          close-on-resolve: ${{ inputs.close-on-resolve }}
+          flux-recovered-minutes: ${{ inputs.flux-recovered-minutes }}

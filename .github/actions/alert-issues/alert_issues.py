@@ -31,6 +31,14 @@ message starts "Health check passed", which kustomize-controller sends, with the
 Kustomization's health check passes after failing. Its ReconciliationSucceeded events carry commit status metadata, so
 notification-controller doesn't send them to a githubdispatch Provider.
 
+Not every Flux object sends a recovery event the workflow gets: a source that failed before it had an artifact
+recovers with a NewArtifact event, "stored artifact for commit ...", which the Flux Alert excludes, a failed status
+patch, PatchOperationFailed, never sets Ready to False, so there is no recovery to send, and a Kustomization that
+recovers from a build failure sends none. So recover, which the reusable workflow runs on a schedule, reads each open
+Flux issue's object with kubectl, from the cluster named in its metadata, and closes the issue, with the same rules as a
+resolved alert, when the object has been Ready, with its latest generation, for FLUX_RECOVERED_MINUTES, and no error
+event has fired for it for as long. Issues for clusters it can't read are left alone.
+
 Each issue's body holds the alert's fingerprint in an HTML comment, which finds it again. Only the standard library is
 used, so it runs on any runner with Python 3.
 
@@ -39,6 +47,7 @@ there diagnoses the alert, and raises issues on other repositories, e.g. an appl
 
 Usage:
   alert_issues.py handle      raises, updates and closes the issues on TARGET_REPO
+  alert_issues.py recover     closes the open Flux issues on TARGET_REPO whose objects have recovered
   alert_issues.py state-key   prints key=<the Actions cache key of the event's grace period record>, for
                               $GITHUB_OUTPUT, key= when the event is not from Flux or FLUX_GRACE_MINUTES is 0
 
@@ -54,6 +63,10 @@ Environment:
   FLUX_GRACE_MINUTES default 5, 0 to raise an issue on a Flux object's first error event
   STATE_FILE         the grace period records, JSON, read when it exists and written when they change, when set
   GITHUB_OUTPUT      handle appends state-changed=true to it when it wrote STATE_FILE
+  FLUX_RECOVERED_MINUTES  recover's, default 15: how long a Flux object must have been Ready, and its issue had no
+                     error event, before it closes the issue
+  TARGET_KUBECONFIG  recover's, a kubeconfig of another cluster to read, besides the runner's own, when the file exists
+                     and isn't empty. Each cluster's name is its flux-system/cluster-config ConfigMap's clusterName
 """
 
 import datetime
@@ -61,12 +74,13 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.3"
+VERSION = "2.4"
 
 MARKER = "<!-- alert-fingerprint: {} -->"
 MARKER_RE = re.compile(r"<!-- alert-fingerprint: ([A-Za-z0-9_.:-]{1,128}) -->")
@@ -82,6 +96,19 @@ FLUX_RECOVERED = re.compile(r"(Succeeded|Ready)$")
 FLUX_HEALTH_PASSED = re.compile(r"^Health check passed")
 # A grace period record whose last error event is older than this is started again
 STALE_MINUTES = 15
+# A Flux issue's object, its kind, namespace and name, and its cluster, as flux_alerts writes them in the issue's body
+FLUX_OBJECT_RE = re.compile(r"^\*\*Object:\*\* `([A-Za-z]+)` `([a-z0-9.-]*)/([a-z0-9.-]+)`$", re.M)
+FLUX_CLUSTER_RE = re.compile(r"^\| `cluster` \| ([A-Za-z0-9._-]+) \|$", re.M)
+# The resources of the kinds the Flux Alerts send events for, see alerts/flux/provider.yaml
+FLUX_RESOURCES = {
+    "GitRepository": "gitrepositories.source.toolkit.fluxcd.io",
+    "OCIRepository": "ocirepositories.source.toolkit.fluxcd.io",
+    "HelmRepository": "helmrepositories.source.toolkit.fluxcd.io",
+    "HelmChart": "helmcharts.source.toolkit.fluxcd.io",
+    "Bucket": "buckets.source.toolkit.fluxcd.io",
+    "Kustomization": "kustomizations.kustomize.toolkit.fluxcd.io",
+    "HelmRelease": "helmreleases.helm.toolkit.fluxcd.io",
+}
 # The sources that send alerts in the webhook format, Alertmanager's, with an alerts list, and their names in issues
 WEBHOOK_SOURCES = {"grafana": "Grafana", "alertmanager": "Alertmanager"}
 MAX_TITLE = 200
@@ -365,9 +392,9 @@ def issue_body(alert, previous):
     return body if len(body) <= MAX_BODY else body[: MAX_BODY - 200] + "\n\n_Truncated_\n" + MARKER.format(alert.fingerprint)
 
 
-def comment_body(heading, alert):
+def comment_body(heading, details):
     run = run_url()
-    body = f"{heading}\n\n{alert.details}" + (f"\n\n---\nAlert workflow run: {run}" if run else "")
+    body = f"{heading}\n\n{details}" + (f"\n\n---\nAlert workflow run: {run}" if run else "")
     return body[:MAX_BODY]
 
 
@@ -389,7 +416,7 @@ def still_firing_body(alert, first, count, last):
     heading = (f"{FIRING_HEADING}\n\n**Last fired:** {last.isoformat()}\n"
                f"**Still firing since:** {first.isoformat()}, {count} notification{'' if count == 1 else 's'}")
     marker = FIRING_MARKER.format(first.isoformat(), count)
-    return comment_body(heading, alert)[: MAX_BODY - len(marker) - 1] + "\n" + marker
+    return comment_body(heading, alert.details)[: MAX_BODY - len(marker) - 1] + "\n" + marker
 
 
 def still_firing(gh, number, alert):
@@ -431,6 +458,39 @@ def pending(alert, state, grace_minutes):
     print(f"::notice::Not raising {alert.fingerprint}, {alert.title}, yet: failing since {first.isoformat()}, "
           f"it is raised when it is still failing after {grace_minutes} minutes")
     return True
+
+
+def resolve_issue(gh, issue, agent_label, close_on_resolve, word, details, comment_open):
+    """Closes the issue of an alert that resolved, or a Flux object that recovered, with a comment saying so, unless
+    closing is turned off, an open pull request refers to it, or a human removed the agent's label, so a human is
+    looking at it. When the agent, or another App, removed its own label, to hand the issue to a human for a fix outside
+    the repositories, the alert resolving shows that fix has been made, so it closes it. Comments that it is leaving the
+    issue open when comment_open. Returns closed, or resolved when it is left open."""
+    n = issue["number"]
+    labels = {(l.get("name") if isinstance(l, dict) else l) for l in issue.get("labels") or []}
+    reasons = []
+    if not close_on_resolve:
+        reasons.append("closing on resolve is turned off")
+    handed_over = agent_label not in labels
+    if handed_over and gh.label_removed_by_human(n, agent_label):
+        reasons.append(f"a human removed the `{agent_label}` label, so a human is looking at it")
+        handed_over = False
+    prs = gh.open_prs_referring_to(n)
+    if prs:
+        reasons.append("open pull requests refer to it: " + ", ".join(f"#{p['number']}" for p in prs))
+    if reasons:
+        print(f"::notice::{word}, leaving #{n} open, as " + "; ".join(reasons))
+        if comment_open:
+            heading = f"{word}. Leaving this issue open, as " + "; ".join(reasons) + "."
+            gh.request("POST", f"/issues/{n}/comments", {"body": comment_body(heading, details)})
+        return "resolved"
+    heading = f"{word}, closing."
+    if handed_over:
+        heading = (f"{word}, closing. The agent removed the `{agent_label}` label for a human to act, the "
+                   f"{'alert resolving' if word == 'Resolved' else 'object recovering'} shows that has been done.")
+    gh.request("POST", f"/issues/{n}/comments", {"body": comment_body(heading, details)})
+    gh.request("PATCH", f"/issues/{n}", {"state": "closed", "state_reason": "completed"})
+    return "closed"
 
 
 def handle(event, gh, alert_label, agent_label, close_on_resolve, max_open=10, grace_minutes=0, state=None):
@@ -489,34 +549,152 @@ def handle(event, gh, alert_label, agent_label, close_on_resolve, max_open=10, g
         elif issue is None:
             actions.append(("ignored", alert.fingerprint, None))
         else:
-            n = issue["number"]
-            labels = {(l.get("name") if isinstance(l, dict) else l) for l in issue.get("labels") or []}
-            reasons = []
-            if not close_on_resolve:
-                reasons.append("closing on resolve is turned off")
-            handed_over = agent_label not in labels
-            if handed_over and gh.label_removed_by_human(n, agent_label):
-                reasons.append(f"a human removed the `{agent_label}` label, so a human is looking at it")
-                handed_over = False
-            prs = gh.open_prs_referring_to(n)
-            if prs:
-                reasons.append("open pull requests refer to it: " + ", ".join(f"#{p['number']}" for p in prs))
-            if reasons:
-                heading = "Resolved. Leaving this issue open, as " + "; ".join(reasons) + "."
-                gh.request("POST", f"/issues/{n}/comments", {"body": comment_body(heading, alert)})
-                actions.append(("resolved", alert.fingerprint, n))
-            else:
-                heading = "Resolved, closing."
-                if handed_over:
-                    heading = (f"Resolved, closing. The agent removed the `{agent_label}` label for a human to act, the "
-                               "alert resolving shows that has been done.")
-                gh.request("POST", f"/issues/{n}/comments", {"body": comment_body(heading, alert)})
-                gh.request("PATCH", f"/issues/{n}", {"state": "closed", "state_reason": "completed"})
+            action = resolve_issue(gh, issue, agent_label, close_on_resolve, "Resolved", alert.details, comment_open=True)
+            if action == "closed":
                 del open_issues[alert.fingerprint]
                 open_count -= 1
-                actions.append(("closed", alert.fingerprint, n))
+            actions.append((action, alert.fingerprint, issue["number"]))
     for action, fingerprint, number in actions:
         print(f"{action} {fingerprint}" + (f" #{number}" if number else ""))
+    return actions
+
+
+class Kubectl:
+    """Reads a cluster with kubectl, the runner's own, in-cluster, or the one a kubeconfig names."""
+
+    def __init__(self, kubeconfig=None, run=subprocess.run):
+        self.kubeconfig = kubeconfig
+        self.run = run
+
+    def get(self, resource, name, namespace):
+        """The object, as a dict, None when it doesn't exist."""
+        cmd = ["kubectl"] + (["--kubeconfig", self.kubeconfig] if self.kubeconfig else [])
+        # No --request-timeout, or any other connection flag: with one, kubectl ignores the in-cluster config
+        cmd += ["get", resource, name, "-n", namespace, "-o", "json"]
+        try:
+            out = self.run(cmd, capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise RuntimeError(f"kubectl get {resource} {namespace}/{name}: {e}") from None
+        if out.returncode != 0:
+            if "NotFound" in out.stderr or "not found" in out.stderr:
+                return None
+            raise RuntimeError(f"kubectl get {resource} {namespace}/{name}: {out.stderr.strip()[:300]}")
+        return json.loads(out.stdout)
+
+
+def clusters(target_kubeconfig=None, run=subprocess.run):
+    """The clusters recover can read, by their cluster-config's clusterName: the runner's own, and the one
+    target_kubeconfig names when the file exists and isn't empty."""
+    found = {}
+    configs = [None]
+    if target_kubeconfig and os.path.isfile(target_kubeconfig) and os.path.getsize(target_kubeconfig) > 0:
+        configs.append(target_kubeconfig)
+    for config in configs:
+        kubectl = Kubectl(config, run)
+        where = "the target cluster" if config else "the runner's cluster"
+        try:
+            cm = kubectl.get("configmap", "cluster-config", "flux-system")
+        except (RuntimeError, ValueError) as e:
+            print(f"::warning::Can't read {where}'s cluster-config: {e}")
+            continue
+        name = ((cm or {}).get("data") or {}).get("clusterName") or ""
+        if not name:
+            print(f"::warning::{where.capitalize()} has no flux-system/cluster-config clusterName")
+            continue
+        print(f"Reading {name}, {where}")
+        found.setdefault(name, kubectl)
+    return found
+
+
+def flux_ready(obj, now, minutes):
+    """(True, since) when the Flux object has been Ready, with its latest generation and not suspended, for minutes,
+    otherwise (False, why)."""
+    meta, spec, status = obj.get("metadata") or {}, obj.get("spec") or {}, obj.get("status") or {}
+    if spec.get("suspend"):
+        return False, "it is suspended"
+    generation, observed = meta.get("generation"), status.get("observedGeneration")
+    if generation is not None and observed != generation:
+        return False, f"it hasn't reconciled generation {generation} yet, its status is for {observed}"
+    ready = next((c for c in status.get("conditions") or [] if c.get("type") == "Ready"), None)
+    if ready is None:
+        return False, "it has no Ready condition"
+    if ready.get("status") != "True":
+        return False, f"it isn't Ready: {ready.get('reason')}: {text(ready.get('message'), 200)}"
+    if not ready.get("lastTransitionTime"):
+        return False, "its Ready condition has no lastTransitionTime"
+    since = timestamp(ready.get("lastTransitionTime"))
+    if now - since < datetime.timedelta(minutes=minutes):
+        return False, f"it has only been Ready since {since.isoformat()}"
+    return True, since
+
+
+def last_error(gh, issue):
+    """When the issue's alert last fired: the latest of the issue's creation and the workflow's still firing comments,
+    which are edited each time it fires again."""
+    last = timestamp(issue.get("created_at"))
+    for comment in gh.paged(f"/issues/{issue['number']}/comments?per_page=100"):
+        if still_firing_record(comment):
+            last = max(last, timestamp(comment.get("updated_at") or comment.get("created_at")))
+    return last
+
+
+def recover(gh, alert_label, agent_label, close_on_resolve, minutes, readable, now=None):
+    """Closes the open Flux issues whose objects have recovered without a recovery event reaching the workflow, see the
+    module's docstring. readable is clusters()'s result. Returns the actions, as handle does."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    actions = []
+    for issue in gh.issues("open", alert_label):
+        body = issue.get("body") or ""
+        marker = MARKER_RE.search(body)
+        if not marker or not marker.group(1).startswith("flux-"):
+            continue
+        fingerprint, n = marker.group(1), issue["number"]
+        obj, cluster = FLUX_OBJECT_RE.search(body), FLUX_CLUSTER_RE.search(body)
+        if not obj or flux_fingerprint(*obj.groups()) != fingerprint:
+            print(f"::notice::#{n}: no Flux object matching its fingerprint in its body, skipping it")
+            actions.append(("skipped", fingerprint, n))
+            continue
+        kind, namespace, name = obj.groups()
+        if kind not in FLUX_RESOURCES:
+            print(f"::notice::#{n}: {kind} isn't a Flux kind it reads, skipping it")
+            actions.append(("skipped", fingerprint, n))
+            continue
+        if not cluster or cluster.group(1) not in readable:
+            where = f"cluster {cluster.group(1)}" if cluster else "no cluster in its metadata"
+            print(f"::notice::#{n}: {kind} {namespace}/{name}, {where}, isn't a cluster it can read, skipping it")
+            actions.append(("skipped", fingerprint, n))
+            continue
+        what = f"{kind} {namespace}/{name} on {cluster.group(1)}"
+        try:
+            current = readable[cluster.group(1)].get(FLUX_RESOURCES[kind], name, namespace)
+        except (RuntimeError, ValueError) as e:
+            print(f"::warning::#{n}: can't read {what}: {e}")
+            actions.append(("skipped", fingerprint, n))
+            continue
+        if current is None:
+            print(f"::notice::#{n}: {what} doesn't exist, leaving the issue for the agent or a human")
+            actions.append(("missing", fingerprint, n))
+            continue
+        ok, since = flux_ready(current, now, minutes)
+        if not ok:
+            print(f"#{n}: {what} hasn't recovered, {since}")
+            actions.append(("failing", fingerprint, n))
+            continue
+        fired = last_error(gh, issue)
+        if now - fired < datetime.timedelta(minutes=minutes):
+            print(f"#{n}: {what} is Ready, but its alert last fired at {fired.isoformat()}, less than {minutes} "
+                  "minutes ago")
+            actions.append(("failing", fingerprint, n))
+            continue
+        details = (f"Flux `{kind}` `{namespace}/{name}` on `{cluster.group(1)}` has been Ready since "
+                   f"{since.isoformat()}, and no error event has fired for it since {fired.isoformat()}. Flux sent no "
+                   "recovery event the alert workflow acts on, e.g. a source that failed before it had an artifact "
+                   "only sends NewArtifact, which the Flux Alert excludes, and a failed status patch, "
+                   "PatchOperationFailed, never set Ready to False, so the scheduled check read its Ready condition.")
+        action = resolve_issue(gh, issue, agent_label, close_on_resolve, "Recovered", details, comment_open=False)
+        actions.append(("closed" if action == "closed" else "recovered", fingerprint, n))
+    for action, fingerprint, number in actions:
+        print(f"{action} {fingerprint} #{number}")
     return actions
 
 
@@ -542,10 +720,33 @@ def save_state(path, state):
             f.write("state-changed=true\n")
 
 
+def target_repo():
+    repo = os.environ.get("TARGET_REPO") or os.environ.get("GITHUB_REPOSITORY") or ""
+    if not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", repo):
+        raise ValueError(f"TARGET_REPO or GITHUB_REPOSITORY, {repo!r}, isn't owner/repo")
+    return GitHub(os.environ.get("GITHUB_API_URL", "https://api.github.com"), os.environ["GH_TOKEN"], repo)
+
+
 def main(argv):
-    if len(argv) != 2 or argv[1] not in ("handle", "state-key"):
+    if len(argv) != 2 or argv[1] not in ("handle", "state-key", "recover"):
         print(__doc__, file=sys.stderr)
         return 2
+    if argv[1] == "recover":
+        try:
+            minutes = int(os.environ.get("FLUX_RECOVERED_MINUTES") or "15")
+            gh = target_repo()
+            recover(
+                gh,
+                os.environ.get("ALERT_LABEL") or "alert",
+                os.environ.get("AGENT_LABEL") or "claude",
+                (os.environ.get("CLOSE_ON_RESOLVE") or "true").lower() == "true",
+                minutes,
+                clusters(os.environ.get("TARGET_KUBECONFIG")),
+            )
+        except (ValueError, RuntimeError) as e:
+            print(f"::error::{e}", file=sys.stderr)
+            return 1
+        return 0
     with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
         event = json.load(f)
     try:
@@ -560,10 +761,7 @@ def main(argv):
     state = load_state(state_file)
     before = json.dumps(state, sort_keys=True)
     try:
-        repo = os.environ.get("TARGET_REPO") or os.environ.get("GITHUB_REPOSITORY") or ""
-        if not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", repo):
-            raise ValueError(f"TARGET_REPO or GITHUB_REPOSITORY, {repo!r}, isn't owner/repo")
-        gh = GitHub(os.environ.get("GITHUB_API_URL", "https://api.github.com"), os.environ["GH_TOKEN"], repo)
+        gh = target_repo()
         handle(
             event,
             gh,

@@ -112,6 +112,7 @@ the search API, which lags.
 | firing | yes | When the issue's most recent comment is the workflow's "Still firing." comment, edits it with the time the alert last fired, when it started firing again and how many notifications it has had, and the latest details, rather than adding another. Otherwise, e.g. the agent or a human has commented since, comments "Still firing.", so the latest status always follows the discussion. A still firing comment is the workflow App's comment that starts "Still firing.", or holds its `alert-still-firing` marker. When the edit fails it comments instead |
 | resolved | yes | Comments and closes it, unless an open pull request refers to the issue, a human removed the `claude` label, so a human is looking at it, or `close-on-resolve` is false. Then it comments and leaves the issue open. When the agent removed its own label, to hand the issue to a human for a fix outside the repositories, e.g. unsealing Vault, it closes the issue: the alert resolving shows the fix has been made. It reads who removed the label from the issue's events |
 | resolved | none | Nothing |
+| a Flux object Ready again, on schedule | yes | The `flux-recovery` job closes it, with the same rules as a resolved alert, when the object has been `Ready` for `flux-recovered-minutes`, 15 by default, and its alert hasn't fired for as long, see Objects that recover without a recovery event. When it leaves the issue open it doesn't comment, as it runs every 15 minutes |
 
 No new issue is opened while `max-open-issues`, 10 by default, alert issues are open, so an alert storm can't flood
 the agent. The workflow logs a warning for each alert it skips, and raises it on its next notification once there is
@@ -127,8 +128,32 @@ a Kustomization applies, dozens an hour, and each held one of the repository's g
 generic providers, so a `githubdispatch` Provider never gets it. `Health check passed in ...` is sent only after a
 failed health check, with the reason `Progressing`, and is what closes a Kustomization's issue, so the `Alert` in
 [`flux/provider.yaml`](flux/provider.yaml) mustn't exclude it. A Kustomization that recovers from a failure other than
-its health check, e.g. a build failure, sends no recovery event the workflow gets, and its issue stays open for the
-agent or a human to close.
+its health check, e.g. a build failure, sends no recovery event the workflow gets, see below.
+
+**Objects that recover without a recovery event.** Some Flux objects never send a recovery event the workflow gets:
+
+- a source, e.g. a `GitRepository`, that failed before it had an artifact, e.g. with `AuthenticationFailed` until
+  Vault had its namespace's role, recovers with a `NewArtifact` event, `stored artifact for commit ...`, which the
+  `Alert` excludes, as every new commit on every source would start a runner
+- a `PatchOperationFailed` error, e.g. an etcd timeout, is a failed status patch, so `Ready` never became `False` and
+  there is no recovery to send
+- a Kustomization that recovers from a failure other than its health check, e.g. a build failure
+
+So the configuration repository's workflow also runs every 15 minutes, and on `workflow_dispatch`, and its
+`flux-recovery` job runs `alert_issues.py recover`: for each open Flux issue it reads the object, from the cluster in
+the issue's metadata, with `kubectl get`, and closes the issue when the object is `Ready`, has reconciled its latest
+generation, isn't suspended, has been `Ready` for `flux-recovered-minutes`, 15 by default, and its alert hasn't fired
+for as long, the issue's creation or its "Still firing." comment's last edit, so a `PatchOperationFailed` object whose
+stale `Ready` condition is still `True` stays open while its errors continue. The rules are a resolved alert's: an
+open pull request referring to the issue, or a human having removed the `claude` label, keeps it open. Issues for an
+object that no longer exists, or for a cluster the job can't read, are left for the agent or a human.
+
+The job reads the runner's own cluster, and the EKS target cluster through `TARGET_KUBECONFIG` when the runner has
+one, matching the issue's `cluster` to each cluster's `flux-system/cluster-config` `clusterName`. So it runs on the
+Claude agent's scale set, `claude-<owner>-<repository>`, or `CLAUDE_AGENT_RUNNER`, which has `clusterReader` and
+`targetReader`, not the repository's general one, which runs pull requests' CI and has no cluster access. Set the
+reusable workflow's `recovery-runner` input to use another. `schedule` and `workflow_dispatch` only run the default
+branch's workflow, so only reviewed code runs there.
 
 **Grace period.** Flux `Alert`s have no "for" duration: notification-controller sends each event as it happens. So a
 Flux error event for an object without an open issue only raises one when the object is still failing
@@ -170,7 +195,9 @@ These are for a human, the agent can't create secrets or tokens. For each config
    `<owner>-<repository>-runners`, e.g. `pc-dae-gitops-aws-eks-voters-runners`, or the scale set in its `runner`
    input, never on GitHub-hosted runners. That scale set already runs on the Kind cluster, which runs the agent's
    runners and isn't a cluster being watched. The job only calls the GitHub API, so it needs no `clusterReader`,
-   `envFromSecrets` or BuildKit.
+   `envFromSecrets` or BuildKit. The scheduled `flux-recovery` job reads the Flux objects, so it runs on the Claude
+   agent's scale set, `claude-<owner>-<repository>`, which the repository already has for the agent, see Objects that
+   recover without a recovery event.
 3. **The GitHub App for Grafana, Flux and Alertmanager.** A dedicated App, e.g. `pc-dae-claude-mon`, with only the
    Repository permission **Contents: read and write**, which `repository_dispatch` needs, no webhook, installed only on
    the configuration repositories alerts go to. Not the Claude agent's App: that one can also write issues and pull
@@ -261,7 +288,7 @@ payloads in its `testdata`. It also builds
 `flux/` with kustomize and checks the result with `kubeconform`, after substituting the `cluster-config` variables,
 checks that the `Provider`'s address comes from `cluster-config`, that the namespace template's `Alert` matches it and every app namespace gets one, that the `flux-alerts` Kustomization applies `flux/`
 without waiting, and that `bin/secrets.sh` writes the secret and the `flux-system` Vault policy reads it. It lints the configuration repositories' alerts workflow with `actionlint`, and checks it accepts Grafana's,
-Alertmanager's and Flux's events. It checks the `Alert` doesn't exclude `Health check passed`, that every Kustomization
+Alertmanager's and Flux's events, and is scheduled for the `flux-recovery` job, which runs `alert_issues.py recover` on the Claude agent's scale set. The tests check `recover` closes an issue whose object is `Ready`, and leaves open one that isn't, one whose alert fired recently, one a human took or an open pull request refers to, and one for a cluster it can't read. It checks the `Alert` doesn't exclude `Health check passed`, that every Kustomization
 that waits gives its health checks at least 2 minutes, and that the action restores and saves the grace period record
 at the path the script writes it to. CI runs it when any of these files change, or `bin/secrets.sh`, `bin/lib.sh`,
 `local-cluster/release.yaml`, `local-cluster/resourcesets/apps.yaml`, `local-cluster/core/charts/crc/release.yaml`,

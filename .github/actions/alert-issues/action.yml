@@ -1,12 +1,21 @@
 name: Alert issues
 description: >-
   Turns the alerts in a repository_dispatch event, from Grafana, Alertmanager or Flux, into issues for the Claude agent: opens an
-  issue for a new alert, keeps a comment up to date with when it last fired while it is still firing and closes the issue when it resolves. The issues are opened
+  issue for a new alert, keeps a comment up to date with when it last fired while it is still firing and closes the issue when it resolves.
+  With command recover, closes the open Flux issues whose objects are Ready again, reading them with kubectl, as Flux sends
+  no recovery event for some failures. The issues are opened
   by the Claude agent's GitHub App, so they start the agent, on the repository the events were sent to, the cluster's
   configuration repository. Used by the reusable workflow .github/workflows/alert-issues.yaml, see alerts/README.md in
   pc-dae-gitops/mac-k8s.
 
 inputs:
+  command:
+    description: >-
+      handle, the default, raises, updates and closes the issues of the repository_dispatch event's alerts. recover closes
+      the open Flux issues whose objects have been Ready for flux-recovered-minutes, reading them with kubectl from the
+      runner's cluster, and the cluster TARGET_KUBECONFIG names when it is set, so the runner needs read access to them
+    required: false
+    default: handle
   app-id:
     description: The Claude agent GitHub App's ID
     required: true
@@ -36,6 +45,12 @@ inputs:
       Actions cache
     required: false
     default: "5"
+  flux-recovered-minutes:
+    description: >-
+      recover closes a Flux object's issue when the object has been Ready, and its alert hasn't fired, for this many
+      minutes
+    required: false
+    default: "15"
 
 runs:
   using: composite
@@ -57,6 +72,7 @@ runs:
     # Flux object, keeps two runs from racing on it
     - name: Find the Flux object's grace period record
       id: state
+      if: inputs.command != 'recover'
       shell: bash
       env:
         FLUX_GRACE_MINUTES: ${{ inputs.flux-grace-minutes }}
@@ -72,6 +88,7 @@ runs:
 
     - name: Raise, update and close the alerts' issues
       id: handle
+      if: inputs.command != 'recover'
       shell: bash
       env:
         FLUX_GRACE_MINUTES: ${{ inputs.flux-grace-minutes }}
@@ -90,3 +107,17 @@ runs:
       with:
         path: ${{ runner.temp }}/alert-issues-state
         key: ${{ steps.state.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+    # Flux sends no recovery event the workflow gets for some failures, e.g. a source that failed before it had an
+    # artifact, or PatchOperationFailed, see alerts/README.md
+    - name: Close the issues of Flux objects that have recovered
+      if: inputs.command == 'recover'
+      shell: bash
+      env:
+        FLUX_RECOVERED_MINUTES: ${{ inputs.flux-recovered-minutes }}
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        TARGET_REPO: ${{ github.repository }}
+        ALERT_LABEL: ${{ inputs.alert-label }}
+        AGENT_LABEL: ${{ inputs.agent-label }}
+        CLOSE_ON_RESOLVE: ${{ inputs.close-on-resolve }}
+      run: python3 -I "${GITHUB_ACTION_PATH}/alert_issues.py" recover

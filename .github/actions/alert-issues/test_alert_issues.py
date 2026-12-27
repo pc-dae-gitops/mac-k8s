@@ -570,6 +570,186 @@ class AlertIssuesTest(unittest.TestCase):
             ai.parse({"action": "x", "client_payload": {"foo": 1}})
 
 
+def flux_object(kind="GitRepository", ready="True", since="2026-12-27T10:26:29Z", generation=1, observed=1,
+                suspend=False):
+    return {"kind": kind, "metadata": {"name": "mac-k8s-config", "namespace": "mimir", "generation": generation},
+            "spec": {"suspend": suspend} if suspend else {},
+            "status": {"observedGeneration": observed, "conditions": [
+                {"type": "Ready", "status": ready, "reason": "Succeeded" if ready == "True" else "AuthenticationFailed",
+                 "message": "stored artifact" if ready == "True" else "failed to get secret", "lastTransitionTime": since}]}}
+
+
+class FakeKubectl:
+    """A cluster's Flux objects, by (resource, namespace, name), for recover."""
+
+    def __init__(self, objects=None, error=None):
+        self.objects = objects or {}
+        self.error = error
+        self.calls = []
+
+    def get(self, resource, name, namespace):
+        self.calls.append((resource, namespace, name))
+        if self.error:
+            raise RuntimeError(self.error)
+        return self.objects.get((resource, namespace, name))
+
+
+GITREPO = "gitrepositories.source.toolkit.fluxcd.io"
+CLUSTER = "k8s-paul-carlton-pauls-macbook-air"
+NOW = ai.timestamp("2026-12-27T17:00:00Z")
+
+
+class RecoverTest(unittest.TestCase):
+    """recover closes the open Flux issues whose objects are Ready again, which sent no recovery event the workflow
+    gets, e.g. pc-dae-gitops/aws-eks-voters#256's GitRepository, which recovered from AuthenticationFailed with only a
+    NewArtifact event, and #170's, whose PatchOperationFailed never set Ready to False."""
+
+    def setUp(self):
+        self.stub = Stub()
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(self.stub))
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.gh = ai.GitHub(f"http://127.0.0.1:{self.server.server_port}", "test-token", REPO)
+        self.kubectl = FakeKubectl({(GITREPO, "mimir", "mac-k8s-config"): flux_object()})
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def open_issue(self, kind="GitRepository", namespace="mimir", name="mac-k8s-config", cluster=CLUSTER,
+                   created="2026-12-27T09:54:00Z", labels=("alert", "claude")):
+        """An open issue as handle raises it for a Flux error event."""
+        event = flux("error", "AuthenticationFailed", cluster=cluster, message="failed to get secret")
+        event["client_payload"]["involvedObject"] = {"kind": kind, "namespace": namespace, "name": name}
+        with redirect_stdout(io.StringIO()):
+            alert = ai.parse(event)[0]
+        number = 100 + len(self.stub.issues)
+        self.stub.issues.append({"number": number, "title": alert.title, "body": ai.issue_body(alert, None),
+                                 "state": "open", "created_at": created, "labels": [{"name": l} for l in labels]})
+        return number
+
+    def recover(self, close=True, minutes=15, readable=None):
+        with redirect_stdout(io.StringIO()):
+            return ai.recover(self.gh, "alert", "claude", close, minutes,
+                              {CLUSTER: self.kubectl} if readable is None else readable, NOW)
+
+    def test_ready_object_closes_its_issue(self):
+        n = self.open_issue()
+        self.assertEqual(self.recover(), [("closed", ai.flux_fingerprint("GitRepository", "mimir", "mac-k8s-config"), n)])
+        self.assertEqual(self.stub.issues[0]["state"], "closed")
+        self.assertEqual(self.stub.issues[0]["state_reason"], "completed")
+        self.assertTrue(self.stub.comments[n][0].startswith("Recovered, closing."))
+        self.assertIn("has been Ready since 2026-12-27T10:26:29+00:00", self.stub.comments[n][0])
+        self.assertEqual(self.kubectl.calls, [(GITREPO, "mimir", "mac-k8s-config")])
+
+    def test_object_that_isnt_ready_stays_open(self):
+        self.kubectl.objects[(GITREPO, "mimir", "mac-k8s-config")] = flux_object(ready="False")
+        n = self.open_issue()
+        self.assertEqual(self.recover()[0][0], "failing")
+        self.assertEqual(self.stub.issues[0]["state"], "open")
+        self.assertNotIn(n, self.stub.comments)
+
+    def test_recently_ready_object_stays_open(self):
+        self.kubectl.objects[(GITREPO, "mimir", "mac-k8s-config")] = flux_object(since="2026-12-27T16:50:00Z")
+        self.open_issue()
+        self.assertEqual(self.recover()[0][0], "failing")
+        self.assertEqual(self.recover(minutes=5)[0][0], "closed")
+
+    def test_unobserved_generation_or_suspended_object_stays_open(self):
+        for obj in (flux_object(generation=2, observed=1), flux_object(suspend=True)):
+            self.kubectl.objects[(GITREPO, "mimir", "mac-k8s-config")] = obj
+            self.open_issue()
+            self.assertEqual(self.recover()[0][0], "failing")
+            self.stub.issues.clear()
+
+    def test_recent_error_event_keeps_it_open(self):
+        """A PatchOperationFailed object's Ready condition can be stale: while its alert still fires it stays open."""
+        n = self.open_issue()
+        comment = self.stub.add_comment(n, ai.still_firing_body(
+            ai.Alert("flux", "x", "firing", "t", "d"), NOW, 3, NOW), created_at="2026-12-27T12:00:00Z")
+        comment["updated_at"] = "2026-12-27T16:55:00Z"
+        self.assertEqual(self.recover()[0][0], "failing")
+        comment["updated_at"] = "2026-12-27T16:40:00Z"
+        self.assertEqual(self.recover()[0][0], "closed")
+
+    def test_new_issue_stays_open(self):
+        self.open_issue(created="2026-12-27T16:55:00Z")
+        self.assertEqual(self.recover()[0][0], "failing")
+
+    def test_human_took_it_stays_open_without_commenting(self):
+        n = self.open_issue()
+        self.stub.remove_label(n, "claude", "someone")
+        self.assertEqual(self.recover()[0][0], "recovered")
+        self.assertEqual(self.stub.issues[0]["state"], "open")
+        self.assertNotIn(n, self.stub.comments)  # every scheduled run would comment again
+
+    def test_open_pull_request_keeps_it_open(self):
+        n = self.open_issue()
+        self.stub.pulls.append({"number": 7, "body": f"Fixes #{n}"})
+        self.assertEqual(self.recover()[0][0], "recovered")
+        self.assertEqual(self.stub.issues[0]["state"], "open")
+
+    def test_agent_handed_over_closes(self):
+        n = self.open_issue()
+        self.stub.remove_label(n, "claude", "pc-dae-claude-agent[bot]")
+        self.assertEqual(self.recover()[0][0], "closed")
+        self.assertIn("object recovering shows that has been done", self.stub.comments[n][0])
+
+    def test_close_on_resolve_off(self):
+        self.open_issue()
+        self.assertEqual(self.recover(close=False)[0][0], "recovered")
+        self.assertEqual(self.stub.issues[0]["state"], "open")
+
+    def test_other_clusters_and_missing_objects_are_left(self):
+        self.open_issue(cluster="eks-voters")
+        self.open_issue(name="gone")
+        self.open_issue(cluster=None)
+        self.assertEqual([a[0] for a in self.recover()], ["skipped", "missing", "skipped"])
+        self.assertEqual({i["state"] for i in self.stub.issues}, {"open"})
+
+    def test_target_cluster_is_read_by_name(self):
+        self.open_issue(cluster="eks-voters")
+        self.assertEqual(self.recover(readable={"eks-voters": self.kubectl})[0][0], "closed")
+
+    def test_unreadable_cluster_is_skipped(self):
+        self.open_issue()
+        self.assertEqual(self.recover(readable={CLUSTER: FakeKubectl(error="forbidden")})[0][0], "skipped")
+
+    def test_other_alerts_and_tampered_bodies_are_ignored(self):
+        self.stub.issues.append({"number": 90, "body": "<!-- alert-fingerprint: aaaa000000000001 -->",
+                                 "state": "open", "created_at": "2026-12-27T09:00:00Z", "labels": [{"name": "alert"}]})
+        n = self.open_issue()
+        self.stub.issues[1]["body"] = self.stub.issues[1]["body"].replace("mimir/mac-k8s-config", "mimir/other")
+        self.assertEqual(self.recover(), [("skipped", ai.flux_fingerprint("GitRepository", "mimir", "mac-k8s-config"), n)])
+        self.assertEqual(self.kubectl.calls, [])
+
+    def test_every_kind_the_alert_sends(self):
+        for kind in ("GitRepository", "OCIRepository", "HelmRepository", "HelmChart", "Kustomization", "HelmRelease"):
+            self.assertIn(kind, ai.FLUX_RESOURCES)
+
+    def test_kubectl_reads_in_cluster_without_connection_flags(self):
+        """kubectl ignores the in-cluster config when given a connection flag, e.g. --request-timeout."""
+        seen = []
+
+        def run(cmd, **kwargs):
+            seen.append(cmd)
+            if "configmap" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {"clusterName": CLUSTER}}), "")
+            return subprocess.CompletedProcess(cmd, 1, "", 'Error from server (NotFound): x "y" not found')
+        with tempfile.NamedTemporaryFile("w") as target, redirect_stdout(io.StringIO()):
+            target.write("apiVersion: v1\n")
+            target.flush()
+            readable = ai.clusters(target.name, run)
+            self.assertEqual(list(readable), [CLUSTER])  # both are the same cluster, the first is kept
+            self.assertIsNone(readable[CLUSTER].get(GITREPO, "n", "ns"))
+            self.assertEqual(seen[1][:3], ["kubectl", "--kubeconfig", target.name])
+        self.assertEqual(seen[0], ["kubectl", "get", "configmap", "cluster-config", "-n", "flux-system", "-o", "json"])
+        self.assertFalse([c for c in seen if any(a.startswith("--request-timeout") or a.startswith("--server") for a in c)])
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(ai.clusters("/nonexistent", run), {CLUSTER: mock.ANY})
+            failing = ai.clusters(None, lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "forbidden"))
+        self.assertEqual(failing, {})
+
+
 class CliTest(unittest.TestCase):
     """alert_issues.py handle, as the action runs it, raises the issues on the repository the event was sent to."""
 
@@ -605,6 +785,35 @@ class CliTest(unittest.TestCase):
         self.assertEqual(out.returncode, 1)
         self.assertIn("::error::", out.stderr)
         self.assertEqual(self.stub.calls, [])
+
+    def test_recover_reads_the_cluster_with_kubectl(self):
+        """As the scheduled job runs it, with a kubectl on PATH that returns the cluster's objects."""
+        bindir = tempfile.mkdtemp()
+        with open(os.path.join(bindir, "kubectl"), "w") as f:
+            f.write("#!/bin/sh\n"
+                    'case "$*" in\n'
+                    f"  *configmap*) echo '{json.dumps({'data': {'clusterName': CLUSTER}})}' ;;\n"
+                    f"  *gitrepositories*) echo '{json.dumps(flux_object(since='2000-01-01T00:00:00Z'))}' ;;\n"
+                    '  *) echo "Error from server (NotFound)" >&2; exit 1 ;;\n'
+                    "esac\n")
+        os.chmod(os.path.join(bindir, "kubectl"), 0o755)
+        event = flux("error", "AuthenticationFailed", cluster=CLUSTER)
+        event["client_payload"]["involvedObject"] = {"kind": "GitRepository", "namespace": "mimir",
+                                                     "name": "mac-k8s-config"}
+        with redirect_stdout(io.StringIO()):
+            alert = ai.parse(event)[0]
+        self.stub.issues.append({"number": 100, "title": alert.title, "body": ai.issue_body(alert, None),
+                                 "state": "open", "created_at": "2000-01-01T00:00:00Z",
+                                 "labels": [{"name": "alert"}, {"name": "claude"}]})
+        self.env["PATH"] = bindir + os.pathsep + self.env["PATH"]
+        self.env.pop("GITHUB_EVENT_PATH")
+        self.env["TARGET_KUBECONFIG"] = "/nonexistent"
+        out = self.run_cli("recover")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.strip().splitlines()[-1], f"closed {alert.fingerprint} #100")
+        self.assertEqual(self.stub.issues[0]["state"], "closed")
+        self.env["FLUX_RECOVERED_MINUTES"] = "soon"
+        self.assertEqual(self.run_cli("recover").returncode, 1)
 
     def test_usage(self):
         self.assertEqual(self.run_cli("target").returncode, 2)

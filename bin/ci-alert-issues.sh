@@ -21,13 +21,16 @@
 # - checks the alert-issues job's if lets through every Flux event alert_issues.py acts on, and that the script's rule
 #   is still the one the if copies
 # - checks the action keeps the Flux grace period record in the Actions cache, restoring and saving the same path
+# - checks the flux-recovery job, which closes the issues of Flux objects that recovered without a recovery event, runs
+#   recover on schedule and workflow_dispatch, on the Claude agent's scale set, which can read the clusters, and that
+#   the configuration repositories' workflow is scheduled and lets those events through
 # - renders resources/cluster-config.yaml with a8m envsubst, as setup.sh does, and checks it puts the pc-dae-claude-mon
 #   App's IDs, GITHUB_CLAUDE_MON_APP_ID and GITHUB_CLAUDE_MON_APP_INSTALL_ID, in claudeMonAppId and
 #   claudeMonAppInstallId, empty when they aren't set, for the configuration repositories' grafana app
 # Needs Python 3, kubectl and yq, installs kubeconform, actionlint, shellcheck and flux-operator with bin/ci-tools.sh and envsubst-a8m with
 # bin/test/install-ci-tools.sh.
 # Usage: bin/ci-alert-issues.sh
-# Version: 1.10
+# Version: 1.11
 
 set -euo pipefail
 
@@ -274,6 +277,42 @@ if ! grep -qF 'FLUX_RECOVERED = re.compile(r"(Succeeded|Ready)$")' "${script}" |
     ! grep -qF 'FLUX_HEALTH_PASSED = re.compile(r"^Health check passed")' "${script}"; then
     fail "alert_issues.py's Flux recovery rule changed, update the alert-issues job's if to match"
 fi
+
+echo "--- Check the flux-recovery job closes recovered Flux objects' issues"
+# Flux sends no recovery event the workflow gets for some failures, e.g. a GitRepository that failed before it had an
+# artifact, or PatchOperationFailed, so a scheduled job reads the objects with kubectl, see alerts/README.md
+reusable="${ROOT_DIR}/.github/workflows/alert-issues.yaml"
+config_workflow="${ROOT_DIR}/alerts/config-repo-workflow.yaml"
+[[ "$(yq '.jobs.flux-recovery.if' "${reusable}")" == "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'" ]] ||
+    fail ".github/workflows/alert-issues.yaml's flux-recovery job doesn't run on schedule and workflow_dispatch only"
+[[ "$(yq '.jobs.alert-issues.if' "${reusable}")" == *"github.event_name == 'repository_dispatch' &&"* ]] ||
+    fail ".github/workflows/alert-issues.yaml's alert-issues job runs on events other than repository_dispatch"
+step='.jobs.flux-recovery.steps[0]'
+[[ "$(yq "${step}.uses" "${reusable}")" == pc-dae-gitops/mac-k8s/.github/actions/alert-issues@main &&
+    "$(yq "${step}.with.command" "${reusable}")" == recover ]] ||
+    fail ".github/workflows/alert-issues.yaml's flux-recovery job doesn't run the action's recover command"
+# shellcheck disable=SC2016
+for input in alert-label agent-label close-on-resolve flux-recovered-minutes; do
+    [[ "$(yq "${step}.with.${input}" "${reusable}")" == "\${{ inputs.${input} }}" ]] ||
+        fail ".github/workflows/alert-issues.yaml's flux-recovery job doesn't pass its ${input} input to the action"
+done
+# The general scale set has no cluster access, the Claude agent's reads the Kind cluster, and the EKS cluster through
+# TARGET_KUBECONFIG. bin/ci-runs-on-test.sh evaluates it with RUNNER_PREFIX unset, local and aws
+expected="\${{ inputs.recovery-runner != '' && inputs.recovery-runner || vars.CLAUDE_AGENT_RUNNER || format('{0}claude-{1}-{2}', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}"
+[[ "$(yq '.jobs.flux-recovery.runs-on' "${reusable}")" == "${expected}" ]] ||
+    fail ".github/workflows/alert-issues.yaml's flux-recovery job doesn't run on the recovery-runner input or the Claude agent's scale set"
+action="${ROOT_DIR}/.github/actions/alert-issues/action.yml"
+[[ "$(yq '.runs.steps[] | select(.if == "inputs.command == '"'"'recover'"'"'") | .run' "${action}")" == *"alert_issues.py\" recover"* ]] ||
+    fail "${action#"${ROOT_DIR}/"} doesn't run alert_issues.py recover for the recover command"
+[[ "$(yq '[.runs.steps[] | select(.id == "state" or .id == "handle") | .if] | join(",")' "${action}")" == \
+    "inputs.command != 'recover',inputs.command != 'recover'" ]] ||
+    fail "${action#"${ROOT_DIR}/"} runs handle's steps for the recover command"
+[[ "$(yq '.on.schedule[0].cron' "${config_workflow}")" != null && "$(yq '.on | has("workflow_dispatch")' "${config_workflow}")" == true ]] ||
+    fail "alerts/config-repo-workflow.yaml isn't scheduled, or has no workflow_dispatch, so recovered Flux objects' issues never close"
+[[ "$(yq '.jobs.alert-issues.if' "${config_workflow}")" == "github.event_name != 'repository_dispatch' || "* ]] ||
+    fail "alerts/config-repo-workflow.yaml's if doesn't let schedule and workflow_dispatch through"
+grep -qF "#       - cron: \"$(yq '.on.schedule[0].cron' "${config_workflow}")\"" "${reusable}" ||
+    fail ".github/workflows/alert-issues.yaml's example caller's schedule isn't alerts/config-repo-workflow.yaml's"
 
 echo "--- Check cluster-config has the alerts App's IDs"
 # The configuration repositories' grafana app's GitHub contact point needs the pc-dae-claude-mon App's App ID and

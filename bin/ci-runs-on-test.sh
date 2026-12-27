@@ -6,7 +6,7 @@
 # README's Where the runners run. Installs the test's npm packages, pinned by bin/ci-runs-on/package-lock.json, in a
 # scratch directory. Needs node and npm.
 # Usage: bin/ci-runs-on-test.sh
-# Version: 1.0
+# Version: 1.1
 
 set -euo pipefail
 
