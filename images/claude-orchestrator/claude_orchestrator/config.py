@@ -78,6 +78,13 @@ class Config:
     # How long an agent run's job can stay queued, with none of its jobs in progress, before it is cancelled and rerun,
     # up to max_reruns attempts, e.g. when GitHub holds a job back from a runner scale set. 0 turns it off
     queued_rerun_minutes: int = 10
+    # Issues with this label as well as the agent's are alerts, issue #144: when the alert workflow's still firing
+    # comment shows it fired more than alert_renudge_minutes after the agent last answered, with no agent run going and
+    # no open pull request referring to it, the agent is nudged, once per still firing count, up to alert_renudge_max
+    # times per issue, then a notice asks a human to look. alert_renudge_max 0 turns it off
+    alert_label: str = "alert"
+    alert_renudge_minutes: int = 60
+    alert_renudge_max: int = 3
     merge_wait_minutes: int = 60
     merge_watch_minutes: int = 60
     settle_polls: int = 4
@@ -128,6 +135,9 @@ _KEYS = {
     "lookbackHours": "lookback_hours",
     "maxReruns": "max_reruns",
     "queuedRerunMinutes": "queued_rerun_minutes",
+    "alertLabel": "alert_label",
+    "alertRenudgeMinutes": "alert_renudge_minutes",
+    "alertRenudgeMax": "alert_renudge_max",
     "mergeWaitMinutes": "merge_wait_minutes",
     "mergeWatchMinutes": "merge_watch_minutes",
     "settlePolls": "settle_polls",
@@ -182,6 +192,10 @@ def parse(data: dict) -> Config:
     config = Config(repositories=repos, **kwargs)
     if config.trigger_phrase == "":
         raise ValueError("triggerPhrase is empty")
+    for key in ("alert_renudge_minutes", "alert_renudge_max"):
+        value = getattr(config, key)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            raise ValueError(f"{key} must be a whole number, 0 or above, not {value!r}")
     config.runner_prefix = runner_prefix(str(config.runner_prefix))
     if not RUNNER_PREFIX.match(config.runner_prefix):
         raise ValueError(f"runnerPrefix {config.runner_prefix!r} isn't a runner prefix, e.g. local or aws")

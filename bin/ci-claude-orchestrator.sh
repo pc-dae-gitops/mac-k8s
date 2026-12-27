@@ -3,7 +3,7 @@
 # Checks the Claude agent's orchestration server and session store, issue #118: its pytest tests, in a virtual
 # environment, its Dockerfile with hadolint, its chart, local-cluster/apps/claude-orchestrator/chart, with helm lint,
 # helm template and kubeconform, that the config.json the chart renders is one the server loads, with its runnerPrefix,
-# and queuedRerunMinutes, local by default and aws when set, and its NetworkPolicy and image. Runs the agent's own session client, .github/actions/claude-agent/agent-session, against the server's
+# queuedRerunMinutes and the alert re-nudge values, issue #144, local by default and aws when set, and its NetworkPolicy and image. Runs the agent's own session client, .github/actions/claude-agent/agent-session, against the server's
 # session store, so the two agree on the API, and the agent's recovery actions client, cluster-action, against its
 # actions API, issue #136. Checks the chart's actions RBAC grants only the actions' verbs, and runs
 # bin/test/claude-orchestrator-admission-test.sh, which checks the RBAC and admission policy against a real API server.
@@ -11,7 +11,7 @@
 # chart's imageTag and appVersion, and, given a base commit, that a change to the image raises it, with
 # bin/ci-arc-runner-version.sh. Installs hadolint and kubeconform with bin/ci-tools.sh. Needs python3, helm, yq and jq.
 # Usage: bin/ci-claude-orchestrator.sh [<base commit> [<head commit>]]
-# Version: 1.3
+# Version: 1.4
 
 set -euo pipefail
 
@@ -82,6 +82,8 @@ assert c.dry_run is True, "the chart must default to a dry run"
 assert c.data_dir == "/data" and c.listen_port == 8080
 assert c.runner_prefix == "local", "the chart must default to the kind cluster, runnerPrefix: local"
 assert c.queued_rerun_minutes == 10, "the chart must set queuedRerunMinutes, 10, issue #128"
+assert (c.alert_label, c.alert_renudge_minutes, c.alert_renudge_max) == ("alert", 60, 3), \
+    "the chart must set alertLabel alert, alertRenudgeMinutes 60 and alertRenudgeMax 3, issue #144"
 assert [(r.repo, r.namespace, r.merge) for r in c.repositories] == [
     ("pc-dae-gitops/mac-k8s", "claude-pc-dae-gitops-mac-k8s", True),
     ("pc-dae-voters/voters", "claude-pc-dae-voters-voters", False)], c.repositories

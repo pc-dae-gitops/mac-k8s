@@ -1,5 +1,5 @@
 **Classification:** Internal
-**Document Status:** Draft v0.3
+**Document Status:** Draft v0.4
 **Review Status:** Unreviewed AI output
 
 # Claude orchestration server
@@ -113,6 +113,25 @@ open pull requests the agent opened:
    - When it was approved, the nudge asks the agent to say a human must approve it again, as the rebase changes its
      head. A merge in progress for it is stopped with a notice, rather than waiting for checks it can't merge after.
    - In a dry run, it logs `dry run, would nudge <repo>#<number> to resolve conflicts with <base> at <sha>`.
+5. **An alert still firing after the agent answered, for a repository with `watch` on, issue #144.** This is an open
+   issue labelled `alertLabel` (`alert`) as well as `claude`. The alert workflow edits its "Still firing." comment
+   each time the alert fires again rather than adding one, and its comments are an App's, so neither starts the agent.
+   Without this, an alert stays stuck when a recovery action was refused by its per-object rate limit, or the agent's
+   fix didn't clear it.
+   - It reads the newest still firing comment, an App's comment with the workflow's
+     `<!-- alert-still-firing: first=... count=... -->` marker, and takes its updated time as when the alert last fired.
+   - When that is more than `alertRenudgeMinutes` (60 by default, so the per-object rate limit has passed) after the
+     latest `handled-through` time in the agent's status comments, it nudges the agent to check whether its fix worked
+     and carry on.
+   - Not while an agent run is going or queued for the issue, by its status comments or a `claude.yaml` run with its
+     title, nor while an open pull request's description refers to the issue, `#<number>`, `<owner>/<repo>#<number>`
+     or its URL, as waiting for a merge isn't stuck. Nor before the agent has first answered, nor when a human's
+     comment has no answer, as item 1 nudges for that.
+   - It nudges once per still firing comment and count, its marker `nudge still-firing <comment id>-<count>`, and at
+     most `alertRenudgeMax` times per issue (3 by default). After that it posts one notice, with the trigger phrase
+     broken up, saying a human should look, and doesn't nudge about it again. `alertRenudgeMax: 0` turns it off.
+   - In a dry run, it logs `dry run, would nudge <repo>#<number>, its alert still firing at <time> since the agent
+     answered at <time>`.
 
 The merges in progress are kept in `/data/state.json`, so a restart carries on. Everything else comes from GitHub's
 markers each poll. The GET requests are conditional on their last ETag, so the repeated polls barely touch the rate
@@ -254,6 +273,7 @@ The chart's `config` values become `/etc/claude-orchestrator/config.json`. The m
 | `nudgeAfterMinutes`, `lookbackHours` | `15`, `72` | How long a comment can go unanswered, and how far back it looks |
 | `maxReruns`, `mergeWaitMinutes`, `mergeWatchMinutes` | `2`, `60`, `60` | As the merge job's inputs. `maxReruns` also caps the reruns of a queued run |
 | `queuedRerunMinutes` | `10` | How long the agent's run for an unanswered comment can have a job queued before it is cancelled and rerun. `0` turns it off |
+| `alertLabel`, `alertRenudgeMinutes`, `alertRenudgeMax` | `alert`, `60`, `3` | Alert issues still firing this long after the agent answered are nudged, up to this many times per issue, then a notice asks a human to look. `alertRenudgeMax: 0` turns it off |
 | `actions.enabled`, `actions.dryRun` | `false`, `true` | The recovery actions API, and whether it only says what it would do |
 | `actions.deniedNamespaces` | the system's, Flux's, Vault's, External Secrets' and Kyverno's | Namespaces it never acts in, as well as its own and the runners' |
 | `actions.maxPerHour`, `actions.maxPerObjectPerHour` | `10`, `2` | Its rate limits, per repository and per object |
@@ -349,8 +369,8 @@ make test                      # pytest in a virtual environment
 | AI Model | Claude Opus 5.5 (`claude-opus-5-5`) |
 | AI Platform | Claude Code, through claude-code-action in GitHub Actions |
 | Human Accountable | Paul Carlton |
-| Date of Generation | 22 December 2026, updated 23 December 2026 and 26 December 2026 |
-| Document Status | Draft v0.3 |
+| Date of Generation | 22 December 2026, updated 23, 26 and 27 December 2026 |
+| Document Status | Draft v0.4 |
 | Review Status | Unreviewed AI output |
 | Classification | Internal |
 | Intended Audience and Distribution Scope | The maintainers of pc-dae-gitops/mac-k8s and its configuration repositories |
@@ -369,4 +389,6 @@ make test                      # pytest in a virtual environment
 | IDR-004 | `local-cluster/apps/inputs/apps.yaml` | Configuration | pc-dae-gitops/aws-eks-voters | 22 December 2026 | Internal | The Claude agent apps' entries, for the deployment example |
 | IDR-008 | Issue #136, Claude orchestrator: an audited recovery-actions API for the agent, raised from pc-dae-gitops/aws-eks-voters#230 | Conversation | pc-dae-gitops/mac-k8s, the Claude agent, for Paul Carlton's request in pc-dae-gitops/aws-eks-voters#230 | 26 December 2026 | Internal | The recovery actions' design, allowlist and guard rails |
 | IDR-009 | The kind cluster's Flux, Kyverno and Kubernetes versions and API resources | Cluster state | `kubectl` in the kind cluster, read only | 26 December 2026 | Internal | The Flux API versions the actions use, and the Kubernetes version envtest runs |
+| IDR-010 | Issue #144, Claude orchestrator: nudge the agent when an alert issue is still firing after it answered, raised from #143 | Conversation | pc-dae-gitops/mac-k8s, the Claude agent | 27 December 2026 | Internal | The re-nudge rules, its limits and the cases its tests cover |
+| IDR-011 | `.github/actions/alert-issues/alert_issues.py` and `alerts/README.md` | Source code | pc-dae-gitops/mac-k8s | 27 December 2026 | Internal | The still firing comment's marker, its edits and which App posts it |
 | IDR-005 | AI Training Data / General Knowledge | AI Training Data / General Knowledge | Anthropic | June 2026 | Public | GitHub's REST API, Kubernetes TokenReviews, RBAC, ValidatingAdmissionPolicy and CEL, Flux's reconcile annotations and Python's standard library |

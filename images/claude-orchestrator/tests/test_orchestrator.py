@@ -346,6 +346,176 @@ def test_a_running_or_finished_run_isnt_rerun():
     assert fake.writes() == []
 
 
+# --- an alert still firing after the agent answered, issue #144
+
+ANSWERED = status(10, 100, "2026-12-22T09:00:00Z", handled="2026-12-22T10:00:00Z")
+
+
+def alert_issue(labels=("claude", "alert")):
+    return dict(issue(1, title="Alert: web down"), labels=[{"name": n} for n in labels])
+
+
+def firing(cid=20, count=4, first="2026-12-22T09:30:00Z", last="2026-12-22T11:30:00Z"):
+    """The alert workflow's still firing comment, posted by the agent's App, edited each time the alert fires again."""
+    c = comment(cid, AGENT, first, f"Still firing.\n\n**Last fired:** {last}\n<!-- alert-still-firing: "
+                f"first={first} count={count} -->", "Bot")
+    c["updated_at"] = last
+    return c
+
+
+def alert_watched(fake, comments, runs=(), pulls=(), labels=("claude", "alert")):
+    watched(fake, comments, runs or [run(100, created="2026-12-22T09:00:00Z", title="Alert: web down")],
+            issues=[alert_issue(labels)])
+    fake.replace("GET", f"{R}/pulls", list(pulls))
+
+
+def test_an_alert_still_firing_after_the_agent_answered_nudges_once_per_count():
+    fake = FakeGitHub()
+    alert_watched(fake, [ANSWERED, firing()])
+    o, _ = make(fake)
+    o.poll()
+    [body] = fake.comments()
+    assert body.startswith("<!-- claude-orchestrator: nudge still-firing 20-4 -->\n@claude, ")
+    assert "still firing" in body and "2026-12-22T10:00:00Z" in body and "Nudge 1 of 3" in body
+
+    # The next poll sees the nudge, the count hasn't changed, it isn't nudged again
+    fake.requests.clear()
+    nudge = comment(30, ORCHESTRATOR, "2026-12-22T12:00:00Z", body, "Bot")
+    alert_watched(fake, [ANSWERED, firing(), nudge])
+    o.poll()
+    assert fake.writes() == []
+
+    # The alert fires again, the workflow edits its comment with a higher count, and the agent hasn't answered
+    fake.requests.clear()
+    alert_watched(fake, [ANSWERED, firing(count=5, last="2026-12-22T11:55:00Z"), nudge])
+    o.poll()
+    [body] = fake.comments()
+    assert body.startswith("<!-- claude-orchestrator: nudge still-firing 20-5 -->\n@claude, ")
+    assert "Nudge 2 of 3" in body
+
+
+def test_an_alert_still_firing_within_alert_renudge_minutes_of_the_answer_isnt_nudged():
+    fake = FakeGitHub()
+    alert_watched(fake, [ANSWERED, firing(last="2026-12-22T10:59:00Z")])
+    o, _ = make(fake)
+    o.poll()
+    assert fake.writes() == []
+    # alertRenudgeMinutes lowers it
+    o, _ = make(fake, alertRenudgeMinutes=30)
+    o.poll()
+    assert [b.split("\n")[0] for b in fake.comments()] == ["<!-- claude-orchestrator: nudge still-firing 20-4 -->"]
+
+
+def test_an_alert_still_firing_after_alert_renudge_max_nudges_gets_one_notice():
+    fake = FakeGitHub()
+    earlier = [comment(30 + i, ORCHESTRATOR, "2026-12-22T11:00:00Z",
+                       f"<!-- claude-orchestrator: nudge still-firing 20-{i} -->\n@claude, still firing", "Bot")
+               for i in (1, 2, 3)]
+    alert_watched(fake, [ANSWERED, firing(), *earlier])
+    o, _ = make(fake)
+    o.poll()
+    [body] = fake.comments()
+    assert body.startswith("<!-- claude-orchestrator: notice still-firing -->\n")
+    assert "A human should look" in body and "3 times" in body
+
+    fake.requests.clear()
+    notice = comment(40, ORCHESTRATOR, "2026-12-22T12:00:00Z", body, "Bot")
+    alert_watched(fake, [ANSWERED, firing(count=9, last="2026-12-22T11:58:00Z"), *earlier, notice])
+    o.poll()
+    assert fake.writes() == []
+
+
+@pytest.mark.parametrize("comments, runs", [
+    # The agent's status comment says a run is going
+    ([status(11, 101, "2026-12-22T11:50:00Z")],
+     [run(100, created="2026-12-22T09:00:00Z", title="Alert: web down"),
+      run(101, status_="in_progress", conclusion=None, created="2026-12-22T11:50:00Z", title="Alert: web down")]),
+    # A run is queued for it, before its status comment
+    ([], [run(100, created="2026-12-22T09:00:00Z", title="Alert: web down"),
+          run(101, status_="queued", conclusion=None, created="2026-12-22T11:50:00Z", title="Alert: web down")]),
+])
+def test_an_alert_with_an_agent_run_going_isnt_nudged(comments, runs):
+    fake = FakeGitHub()
+    alert_watched(fake, [ANSWERED, firing(), *comments], runs)
+    o, _ = make(fake)
+    o.poll()
+    assert fake.comments() == []
+
+
+@pytest.mark.parametrize("body, waits", [
+    ("Restarts the web Deployment.\n\nCloses #1", True),
+    (f"Fixes {REPO}#1", True),
+    (f"For https://github.com/{REPO}/issues/1", True),
+    ("Closes #12", False),
+    ("Closes other/repository#1", False),
+])
+def test_an_alert_with_an_open_pull_request_referring_to_it_waits_for_it(body, waits):
+    fake = FakeGitHub()
+    pull = {"number": 7, "title": "Fix web", "body": body, "user": user("someone"), "state": "open",
+            "head": {"ref": "fix", "sha": SHA, "repo": {"full_name": REPO}},
+            "html_url": f"https://github.com/{REPO}/pull/7"}
+    alert_watched(fake, [ANSWERED, firing()], pulls=[pull])
+    o, _ = make(fake)
+    o.poll()
+    assert (fake.comments() == []) == waits
+
+
+def test_still_firing_is_only_for_alert_issues_the_agent_has_answered():
+    # No alert label
+    fake = FakeGitHub()
+    alert_watched(fake, [ANSWERED, firing()], labels=("claude",))
+    o, _ = make(fake)
+    o.poll()
+    assert fake.writes() == []
+    # The agent hasn't answered yet, its run is still to finish
+    alert_watched(fake, [status(10, 100, "2026-12-22T09:00:00Z"), firing()])
+    o.poll()
+    assert fake.comments() == []
+    # A human's comment, not the workflow's App's, with the marker
+    human = firing()
+    human["user"] = user("human")
+    alert_watched(fake, [ANSWERED, human])
+    o.poll()
+    assert fake.comments() == []
+    # alertRenudgeMax 0 turns it off
+    alert_watched(fake, [ANSWERED, firing()])
+    o, _ = make(fake, alertRenudgeMax=0)
+    o.poll()
+    assert fake.comments() == []
+
+
+def test_an_unanswered_human_comment_is_nudged_rather_than_the_alert():
+    fake = FakeGitHub()
+    human = comment(21, "human", "2026-12-22T11:00:00Z", "Is this still broken?")
+    alert_watched(fake, [ANSWERED, firing(), human])
+    o, _ = make(fake)
+    o.poll()
+    assert [b.split("\n")[0] for b in fake.comments()] == ["<!-- claude-orchestrator: nudge comment-21 -->"]
+
+
+def test_an_alert_still_firing_in_a_dry_run_is_only_logged(caplog):
+    fake = FakeGitHub()
+    alert_watched(fake, [ANSWERED, firing()])
+    o, _ = make(fake, dry=True)
+    caplog.set_level("INFO")
+    o.poll()
+    o.poll()
+    assert fake.writes() == []
+    lines = [m for m in caplog.messages if m.startswith("dry run, would nudge") and "still firing" in m]
+    assert len(lines) == 1, caplog.messages
+
+
+@pytest.mark.parametrize("bad", [{"alertRenudgeMinutes": -1}, {"alertRenudgeMax": "3"}, {"alertRenudgeMax": True}])
+def test_config_rejects_bad_alert_renudge_values(bad):
+    with pytest.raises(ValueError):
+        parse({"repositories": [], **bad})
+
+
+def test_alert_renudge_config_defaults():
+    c = parse({"repositories": []})
+    assert (c.alert_label, c.alert_renudge_minutes, c.alert_renudge_max) == ("alert", 60, 3)
+
+
 # --- a pull request that conflicts with its base branch, issue #135
 
 BASE_SHA = "c" * 40

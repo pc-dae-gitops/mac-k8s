@@ -7,7 +7,7 @@
 # Docker Hub when it merges.
 image: ""
 imageRepository: paulcarltondae/claude-orchestrator
-imageTag: 0.5.1
+imageTag: 0.6.0
 # Optional pull secret. If empty, global.corp.imagePullSecretName is used when supplied by the parent release.
 imagePullSecretName: ""
 
@@ -65,6 +65,14 @@ config:
   # attempts. GitHub sometimes holds a job back from a runner scale set until another job arrives for it, issue #128.
   # When authorise is the job queued, it cancels the run and nudges the agent instead. 0 turns it off
   queuedRerunMinutes: 10
+  # Alert issues, labelled alertLabel as well as label, issue #144: when the alert workflow's still firing comment shows
+  # the alert fired more than alertRenudgeMinutes after the agent last answered, with no agent run going or queued and
+  # no open pull request referring to the issue, the server nudges the agent to check whether its fix worked and carry
+  # on, once per still firing count. 60 minutes lets the recovery actions' per-object rate limit pass. After
+  # alertRenudgeMax nudges on an issue it posts a notice asking a human to look instead. 0 turns it off
+  alertLabel: alert
+  alertRenudgeMinutes: 60
+  alertRenudgeMax: 3
   mergeWaitMinutes: 60
   mergeWatchMinutes: 60
   sessionAudience: claude-session-store
