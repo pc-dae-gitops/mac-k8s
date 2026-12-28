@@ -6,6 +6,8 @@
 # functions, and a stub vault command, which logs its calls, so it runs without a cluster or Vault.
 # An arc-runners release with targetReader enabled gets read access to the Claude agent's EKS credentials and
 # kubeconfig in its app's Vault policy, and a key that isn't a plain path is rejected.
+# A { pushed: true } secret is not written and its app's policy may create, update and read only its data and metadata,
+# and a pushed or external secret name that isn't a plain path, or a secret that is both, is rejected.
 # usage: bin/test/deploy-apps-test.sh, needs yq
 
 set -euo pipefail
@@ -164,6 +166,74 @@ else
     ! grep -q "${key}" "${test_dir}/policy-b" || fail "targetReader disabled: the policy grants ${key}"
   done
   ! grep -q "^vault policy write app-claude-c " "${test_dir}/calls.log" || fail "targetReader: the invalid key's policy was written"
+fi
+
+echo "Test: a pushed secret isn't written, and its app's policy may write only its path"
+if run_case "spec:
+  defaultValues:
+    apps:
+      - name: grafana
+        namespace: grafana
+        secrets:
+          claude-grafana-viewer-token: { pushed: true }
+          grafana-admin:
+            admin-user: admin
+          apps/other/shared: { external: true }"; then
+  ! grep -q "claude-grafana-viewer-token" "${test_dir}/output" || fail "pushed: it should be neither written nor warned about"
+  ! grep -q "^vault kv put .*claude-grafana-viewer-token" "${test_dir}/calls.log" || fail "pushed: it was written to Vault"
+  grep -q "^vault kv put -mount=secret apps/grafana/grafana-admin -$" "${test_dir}/calls.log" ||
+    fail "pushed: the app's other secret wasn't written"
+  sed -n '/^vault policy write app-grafana /,/^vault /p' "${test_dir}/calls.log" | grep '^  ' > "${test_dir}/policy"
+  cat > "${test_dir}/policy-want" <<'EOT'
+  path "secret/data/apps/grafana/*" {
+    capabilities = ["read"]
+  }
+  path "secret/data/apps/other/shared" {
+    capabilities = ["read"]
+  }
+  path "secret/data/apps/grafana/claude-grafana-viewer-token" {
+    capabilities = ["create", "update", "read"]
+  }
+  path "secret/metadata/apps/grafana/claude-grafana-viewer-token" {
+    capabilities = ["create", "update", "read"]
+  }
+EOT
+  diff -u "${test_dir}/policy-want" "${test_dir}/policy" >&2 || fail "pushed: the app's policy isn't as expected"
+else
+  fail "pushed: deploy-apps.sh failed"; cat "${test_dir}/output" >&2
+fi
+
+for bad in 'bad*name' 'bad+name' '../other/x' 'a/../b' './x' 'bad"name' "bad'name"; do
+  for marker in pushed external; do
+    echo "Test: the ${marker} secret name ${bad} is rejected"
+    if run_case "spec:
+  defaultValues:
+    apps:
+      - name: app1
+        namespace: ns1
+        secrets:
+          '${bad//\'/\'\'}': { ${marker}: true }"; then
+      fail "${marker} ${bad}: deploy-apps.sh should fail"
+    else
+      grep -qF "${marker} secret ${bad} may only contain" "${test_dir}/output" ||
+        { fail "${marker} ${bad}: expected the invalid name error"; cat "${test_dir}/output" >&2; }
+      ! grep -q "^vault policy write " "${test_dir}/calls.log" || fail "${marker} ${bad}: a policy was written"
+    fi
+  done
+done
+
+echo "Test: a secret that is both external and pushed is rejected"
+if run_case "spec:
+  defaultValues:
+    apps:
+      - name: app1
+        namespace: ns1
+        secrets:
+          both: { external: true, pushed: true }"; then
+  fail "both markers: deploy-apps.sh should fail"
+else
+  grep -q "secret both can't be both external and pushed" "${test_dir}/output" ||
+    { fail "both markers: expected the error"; cat "${test_dir}/output" >&2; }
 fi
 
 echo "Test: a failure configuring an app fails the script and doesn't report the apps configured"

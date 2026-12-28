@@ -23,6 +23,32 @@ Apps are described in `local-cluster/apps/inputs/apps.yaml` in the cluster repos
 
 Add them to `local-cluster/apps/inputs/apps.yaml` in the cluster repository, then run `deploy-apps.sh`, which writes each app's `secrets` to Vault. The examples' `sourceSecret` is `observability-git-token`, so each app needs its own copy of the observability repository token template at `resources/secrets/apps/<app>/observability-git-token.json`; `secrets.sh` loads it into Vault.
 
+### App secrets
+
+Each of an app's `secrets` gets an ExternalSecret, named after the secret name's lowercased basename, in the app's namespace. Its value says where the Vault secret comes from:
+
+| Value | Vault path | Written by | The app's Vault policy | ExternalSecret |
+| --- | --- | --- | --- | --- |
+| The secret's keys, e.g. `password: ${MY_PASSWORD}` | `<vaultSecretsPrefix>apps/<app>/<name>` | `deploy-apps.sh`, from your environment | read | yes |
+| `{ external: true }` | `<name>`, verbatim, without `vaultSecretsPrefix` | whoever owns that path, e.g. another app's PushSecret | read | yes |
+| `{ pushed: true }` | `<vaultSecretsPrefix>apps/<app>/<name>` | the app's own PushSecret | `create`, `update` and `read` on that path's `data` and `metadata` only | no, its Secret is the PushSecret's source |
+
+For example, the grafana chart's PushSecret writes the Claude agent's Grafana Viewer token, and the Claude agent apps read it:
+
+```yaml
+      - name: grafana
+        namespace: grafana
+        secrets:
+          # Written to Vault by the grafana chart's PushSecret, not by deploy-apps.sh
+          claude-grafana-viewer-token: { pushed: true }
+      - name: claude-example
+        namespace: claude-example
+        secrets:
+          apps/grafana/claude-grafana-viewer-token: { external: true }
+```
+
+A pushed secret's PushSecret must use the namespace's `vault` SecretStore, write to `apps/<app>/<name>`, with the cluster's `vaultSecretsPrefix` in front when it has one, and keep `deletionPolicy: None`, the default, as the policy grants no `delete`. An `{ external: true }` path is used verbatim, so on a cluster with a `vaultSecretsPrefix`, include the prefix in the secret name. The names may only contain letters, digits, `.`, `_`, `-` and `/`, with no `.` or `..` segments, and a secret can't be both external and pushed. When `VAULT_POLICY` is set, `deploy-apps.sh` writes no app policies, so the shared policy must grant these paths. Run `deploy-apps.sh` after adding a marker, so the app's policy is written.
+
 ### App infrastructure
 
 An app's `infra` deploys its infrastructure, e.g. `Terraform` objects applied by tofu-controller on an EKS cluster, from the app's source repository and branch, so the infrastructure and the app use the same branch:

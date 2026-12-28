@@ -125,7 +125,10 @@ external-only entry and prevent its ExternalSecret from being created. The
 marker survives input export and creates an ExternalSecret that extracts its
 `<vault-path>` key verbatim, without an `apps/<app>/` or per-cluster prefix, and
 names its Kubernetes Secret after the lowercased basename of that path. The
-`external` key is reserved as the marker field in a secret value.
+`external` and `pushed` keys are reserved as marker fields in a secret value. A
+`{ pushed: true }` entry is written to Vault by the app's own PushSecret, gets no
+ExternalSecret, and gets write access to its one `apps/<app>/<name>` path, see
+App secrets in the top level README.
 `githubConfigSecret` must equal the derived ExternalSecret name; for example,
 the path `arc-runners/example-org-example-repo` yields the Secret
 name `example-org-example-repo`. `deploy-apps.sh` does not seed

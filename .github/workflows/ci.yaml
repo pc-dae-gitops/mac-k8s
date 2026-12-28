@@ -105,6 +105,8 @@ jobs:
         run: bin/test/mac-cleanup-test.sh
       - name: Test deploy-apps.sh's handling of the apps list
         run: bin/test/deploy-apps-test.sh
+      - name: Test deploy-apps.sh's Vault policies against a Vault dev server
+        run: bin/test/deploy-apps-vault-test.sh
       - name: Test aws-creds.sh's Claude agent credentials and kubeconfig
         run: bin/test/aws-creds-test.sh
       - name: Test runner-prefix.sh, the RUNNER_PREFIX organisation variables

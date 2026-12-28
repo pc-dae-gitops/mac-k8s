@@ -7,8 +7,12 @@
 # - an ExternalSecret for each of the app's secrets and its sourceSecret, deploy-apps.sh writes them to Vault at
 #   apps/<app>/<secret name>. The ExternalSecret and its Secret are named after the secret name's lowercased basename,
 #   e.g. arc-runners/<org>-gha is <org>-gha. A secret whose value is the marker { external: true } is external-only, its
-#   ExternalSecret extracts the secret name as the Vault path verbatim and it is not written to Vault (matches deploy-apps.sh's .value.external filter). A null value cannot be used, the
-#   ResourceSetInputProvider drops null-valued keys from its exported inputs
+#   ExternalSecret extracts the secret name as the Vault path verbatim, without the vaultSecretsPrefix, and it is not
+#   written to Vault (matches deploy-apps.sh's .value.external filter). A secret whose value is the marker
+#   { pushed: true } is written to Vault at apps/<app>/<secret name> by the app's own PushSecret, deploy-apps.sh gives
+#   the app's Vault policy write access to that one path and does not write it, and it gets no ExternalSecret, as its
+#   Secret is the PushSecret's source, not a target. A null value cannot be used, the ResourceSetInputProvider drops
+#   null-valued keys from its exported inputs
 # - a chain of Flux Kustomizations:
 #   namespace-<namespace> -> app-source-<app> -> app-config-<app> (if clusterConfig) -> app-<app> and release-<release>
 #   app-source-<app>: the GitRepository the app is deployed from, see local-cluster/templates/app-source
@@ -102,6 +106,8 @@ spec:
     <<- range $s := $secretNames >>
     <<- $secretVal := get $secrets $s >>
     <<- $external := and (kindIs "map" $secretVal) (eq (toString (dig "external" false $secretVal)) "true") >>
+    <<- $pushed := and (kindIs "map" $secretVal) (eq (toString (dig "pushed" false $secretVal)) "true") >>
+    <<- if not $pushed >>
     ---
     apiVersion: external-secrets.io/v1beta1
     kind: ExternalSecret
@@ -123,6 +129,7 @@ spec:
             <<- else >>
             key: ${vaultSecretsPrefix:=}apps/<< $app >>/<< $s >>
             <<- end >>
+    <<- end >>
     <<- end >>
     ---
     apiVersion: kustomize.toolkit.fluxcd.io/v1

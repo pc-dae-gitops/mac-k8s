@@ -4,7 +4,7 @@
 # The ResourceSet (local-cluster/resourcesets/apps.yaml) creates the namespaces and Flux Kustomizations,
 # this script writes each app's secrets to Vault and the Vault policies and roles used by External Secrets, and
 # creates the image pull secret, proxy-config and custom-ca ConfigMaps used by the apps in a corporate environment
-# Version: 2.1
+# Version: 2.2
 # Author: Paul Carlton (mailto:paul.carlton@dae.mn)
 
 set -euo pipefail
@@ -47,19 +47,20 @@ function add_secrets()
     # Output is captured first so set -e catches a yq failure, one line per secret: <secret name> <json data>
     # stdin is redirected so yq and vault do not consume the app list being read by the while loop
     # A secret whose value is the marker { external: true } is external-only, it is read from the Vault path named by the
-    # secret name and is not written, see local-cluster/resourcesets/apps.yaml
+    # secret name and is not written, see local-cluster/resourcesets/apps.yaml. One whose value is the marker
+    # { pushed: true } is written to Vault by the app's own PushSecret, so it is not written here either
     local app_secrets literals secret_name secret_data xtrace_was_enabled=false
     [[ $- == *x* ]] && xtrace_was_enabled=true
     # Command substitution traces include the secret values, so tracing is off while they are read and written
     set +x
     literals="$(yq '.spec.defaultValues.apps[] | select(.name == strenv(appName)) | (.secrets // {}) | to_entries[] |
-      select(.value != null and (.value.external // false) != true) | .key as $s | .value | to_entries[] | select((.value | tostring) | test("^\\$\\{[A-Za-z_][A-Za-z0-9_]*\\}$") | not) |
+      select(.value != null and (.value.external // false) != true and (.value.pushed // false) != true) | .key as $s | .value | to_entries[] | select((.value | tostring) | test("^\\$\\{[A-Za-z_][A-Za-z0-9_]*\\}$") | not) |
       $s + "." + .key' "${apps_file}" </dev/null)"
     if [ -n "${literals}" ]; then
       echo "Warning: ${appName} secret values not set from environment variables, check they are not sensitive: ${literals//$'\n'/, }" >&2
     fi
     app_secrets="$(yq '.spec.defaultValues.apps[] | select(.name == strenv(appName)) | (.secrets // {}) | to_entries[] |
-      select(.value != null and (.value.external // false) != true) | .key + " " + (.value | with_entries(.value |= (tostring | envsubst(nu,ne))) | to_json(0))' \
+      select(.value != null and (.value.external // false) != true and (.value.pushed // false) != true) | .key + " " + (.value | with_entries(.value |= (tostring | envsubst(nu,ne))) | to_json(0))' \
       "${apps_file}" </dev/null)"
     while read -r secret_name secret_data; do
       [ -z "${secret_name}" ] && continue
@@ -83,12 +84,23 @@ function add_corp_config()
     proxy_cert "${nameSpace}" </dev/null
 }
 
+function check_secret_path()
+{
+    # check_secret_path <description> <path>, the path is interpolated into a Vault policy, reject glob (* +) and
+    # quoting characters, and . and .. segments, so it can't grant more than the path
+    if [[ ! "${2}" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ || "/${2}/" =~ /\.\.?/ ]]; then
+      echo "ERROR: ${appName} ${1} ${2} may only contain letters, digits, '.', '_', '-' and '/', and no . or .. segments" >&2
+      exit 1
+    fi
+}
+
 function add_vault_auth()
 {
     # Give the namespace's vault-secrets service account, used by External Secrets, read access to its apps' secrets,
     # and arc-runner-sa, used by ARC runner job pods that read Vault directly with vault-action, if the namespace has an
     # ARC runner set, the arc-runners chart creates it, see local-cluster/apps/arc-runners/chart
-    # One policy per app, covering apps/<app name>/* and the app's external-only secrets
+    # One policy per app, covering apps/<app name>/* and the app's external-only secrets, and write access to the app's
+    # pushed secrets, { pushed: true }, each only at apps/<app name>/<secret name>
     # One role per namespace, bound to the service accounts, with the policies of every app in that namespace plus
     # namespace-common, so namespaces shared by apps work
     # With an external Vault the policies are named after the cluster, see configure_vault_environment in lib.sh
@@ -111,24 +123,45 @@ function add_vault_auth()
         return
     fi
 
-    local policies external_paths external_path policy
+    local policies external_paths external_path pushed_paths pushed_path both policy
     external_paths="$(yq '.spec.defaultValues.apps[] | select(.name == strenv(appName)) | (.secrets // {}) | to_entries[] |
       select(.value != null and (.value.external // false) == true) | .key' "${apps_file}" </dev/null)"
+    pushed_paths="$(yq '.spec.defaultValues.apps[] | select(.name == strenv(appName)) | (.secrets // {}) | to_entries[] |
+      select(.value != null and (.value.pushed // false) == true) | .key' "${apps_file}" </dev/null)"
+    both="$(yq '.spec.defaultValues.apps[] | select(.name == strenv(appName)) | (.secrets // {}) | to_entries[] |
+      select(.value != null and (.value.external // false) == true and (.value.pushed // false) == true) | .key' \
+      "${apps_file}" </dev/null)"
+    if [ -n "${both}" ]; then
+      echo "ERROR: ${appName} secret ${both//$'\n'/, } can't be both external and pushed" >&2
+      exit 1
+    fi
     policy="path \"${VAULT_KV_MOUNT}/data/${VAULT_SECRETS_PREFIX}apps/${appName}/*\" {
   capabilities = [\"read\"]
 }"
     while read -r external_path; do
       [ -z "${external_path}" ] && continue
-      # Interpolated into the policy, reject glob (* +) and quoting characters, so it can't grant more than the path
-      if [[ ! "${external_path}" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]]; then
-        echo "ERROR: ${appName} external secret ${external_path} may only contain letters, digits, '.', '_', '-' and '/'" >&2
-        exit 1
-      fi
+      check_secret_path "external secret" "${external_path}"
+      # Verbatim, without VAULT_SECRETS_PREFIX, as the ResourceSet's ExternalSecret reads it
       policy="${policy}
 path \"${VAULT_KV_MOUNT}/data/${external_path}\" {
   capabilities = [\"read\"]
 }"
     done <<< "${external_paths}"
+    # A pushed secret is written by the app's PushSecret, through the namespace's vault SecretStore, as the vault-secrets
+    # service account. External Secrets' Vault provider, v0.12.1, reads the secret and, for KV v2, its metadata, to check
+    # its managed-by custom metadata, then writes the metadata and the secret. No delete, the PushSecret's
+    # deletionPolicy must be None, the default, and no glob, only the one path
+    while read -r pushed_path; do
+      [ -z "${pushed_path}" ] && continue
+      check_secret_path "pushed secret" "${pushed_path}"
+      policy="${policy}
+path \"${VAULT_KV_MOUNT}/data/${VAULT_SECRETS_PREFIX}apps/${appName}/${pushed_path}\" {
+  capabilities = [\"create\", \"update\", \"read\"]
+}
+path \"${VAULT_KV_MOUNT}/metadata/${VAULT_SECRETS_PREFIX}apps/${appName}/${pushed_path}\" {
+  capabilities = [\"create\", \"update\", \"read\"]
+}"
+    done <<< "${pushed_paths}"
     # The Claude agent's read-only access to the EKS target cluster, an arc-runners release with targetReader enabled
     # reads the credentials and kubeconfig aws-creds.sh writes, at <prefix><key>, see the chart's values.yaml
     local target_paths target_path
