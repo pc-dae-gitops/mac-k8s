@@ -717,6 +717,8 @@ class Orchestrator:
             "repo": repo, "number": number, "review": approval["id"], "sha": head["sha"], "ref": head["ref"],
             "approver": approval["user"]["login"], "phase": "agent", "started": self.clock(),
             "deadline": self.clock() + self.config.merge_wait_minutes * 60,
+            "give_up": self.clock() + self.config.merge_give_up_minutes * 60, "waiting_noted": False,
+            "timed_out": False,
             "issues": self.closing_issues(gh, repo, number), "reran": {}, "notes": [], "settled": False, "empty": 0,
             "dry": self.config.dry_run,
         }
@@ -744,7 +746,10 @@ class Orchestrator:
                 if self.clock() - m.get("started", 0) > 7 * 86400:
                     del self.state.merges[key]
                     self.state.save()
-                continue
+                    continue
+                # A merge that gave up only on time is looked at again, it merges once its runs pass, issue #165
+                if not (m["phase"] == "failed" and m.get("timed_out")):
+                    continue
             repository = self.config.repository(m["repo"])
             if not repository or not repository.merge:
                 continue
@@ -760,6 +765,8 @@ class Orchestrator:
             self.state.save()
 
     def advance(self, gh: GitHub, m: Dict) -> None:
+        if m["phase"] == "failed":
+            self.resume(gh, m)
         if m["phase"] == "agent":
             self.wait_agent(gh, m)
         if m["phase"] == "checks":
@@ -769,7 +776,8 @@ class Orchestrator:
         if m["phase"] == "watch":
             self.watch(gh, m)
 
-    def wait_agent(self, gh: GitHub, m: Dict) -> None:
+    def agent_going(self, gh: GitHub, m: Dict) -> List[tuple]:
+        """The agent's runs still going on the pull request and the issues it closes, (number, run) pairs."""
         repo = m["repo"]
         going = []
         runs: Dict[int, Dict] = {}
@@ -779,17 +787,42 @@ class Orchestrator:
                     r = self.run(gh, repo, s["run"], runs)
                     if r and r.get("status") != "completed":
                         going.append((number, r))
+        return going
+
+    def give_up_at(self, m: Dict) -> float:
+        # A merge recorded before issue #165 has no give_up
+        return m.get("give_up") or m.get("started", 0) + self.config.merge_give_up_minutes * 60
+
+    def note_waiting(self, gh: GitHub, m: Dict, what: str) -> None:
+        """Past merge_wait_minutes, one notice that the merge is still waiting, not a failure, issue #165."""
+        if m.get("waiting_noted"):
+            return
+        self.comment(gh, m["repo"], m["number"], "merge waiting",
+                     f"@{m['approver']} approved {m['sha']}. It isn't merged yet, as {what}\n\nThe orchestration "
+                     f"server keeps waiting, and merges it once they have passed, with no new approval, for up to "
+                     f"{self.config.merge_give_up_minutes} minutes after the approval. Waiting isn't a failure, the "
+                     f"runs may only be queued for a runner.")
+        m["waiting_noted"] = True
+
+    def wait_agent(self, gh: GitHub, m: Dict) -> None:
+        repo = m["repo"]
+        going = self.agent_going(gh, m)
         if not going:
             m["phase"] = "checks"
             return
         if self.clock() < m["deadline"]:
             return
         listing = "\n".join(f"- #{n}: {r['html_url']}" for n, r in going)
+        if self.clock() < self.give_up_at(m):
+            self.note_waiting(gh, m, f"the Claude agent is still working on it, or on the issue it closes:\n\n{listing}")
+            return
         self.comment(gh, repo, m["number"], "merge",
                      f"@{m['approver']} approved #{m['number']}, but it wasn't merged, as the Claude agent was still "
-                     f"working on it, or on the issue it closes:\n\n{listing}\n\nApprove again once the agent has "
-                     f"finished, or merge it yourself.")
-        m["phase"] = "failed"
+                     f"working on it, or on the issue it closes, {self.config.merge_give_up_minutes} minutes after the "
+                     f"approval:\n\n{listing}\n\nThe orchestration server still merges it once they have finished "
+                     f"and every workflow run on it has passed, while the approval stands on its head commit. Or "
+                     f"approve again, or merge it yourself.")
+        m.update(phase="failed", timed_out=True, resume_settled=False)
 
     def commit_runs(self, gh: GitHub, repo: str, sha: str) -> List[Dict]:
         return gh.get(f"/repos/{repo}/actions/runs", {"head_sha": sha, "per_page": 100}).get("workflow_runs", [])
@@ -817,6 +850,18 @@ class Orchestrator:
         return "\n".join(f"- [{r['name']}]({r['html_url']}), {r['event']}, attempt {r.get('run_attempt', 1)}: "
                          f"{r['conclusion'] if r['status'] == 'completed' else r['status']}" for r in runs)
 
+    def approved_runs(self, gh: GitHub, repo: str, sha: str) -> List[Dict]:
+        """The latest workflow run on the commit of each workflow and event, but the agent's own."""
+        own = f".github/workflows/{self.config.agent_workflow}"
+        latest: Dict[tuple, Dict] = {}
+        for r in self.commit_runs(gh, repo, sha):
+            if r.get("path", "").split("@")[0] == own or r.get("event") in AGENT_EVENTS:
+                continue
+            k = (r.get("workflow_id"), r.get("event"))
+            if k not in latest or r["id"] > latest[k]["id"]:
+                latest[k] = r
+        return sorted(latest.values(), key=lambda r: r["id"])
+
     def wait_checks(self, gh: GitHub, m: Dict) -> None:
         repo, number, sha = m["repo"], m["number"], m["sha"]
         pull = gh.get(f"/repos/{repo}/pulls/{number}")
@@ -827,15 +872,7 @@ class Orchestrator:
                          f"{pull['head']['sha']}, so it wasn't merged. Review and approve its head commit.")
             m["phase"] = "failed"
             return
-        own = f".github/workflows/{self.config.agent_workflow}"
-        latest: Dict[tuple, Dict] = {}
-        for r in self.commit_runs(gh, repo, sha):
-            if r.get("path", "").split("@")[0] == own or r.get("event") in AGENT_EVENTS:
-                continue
-            k = (r.get("workflow_id"), r.get("event"))
-            if k not in latest or r["id"] > latest[k]["id"]:
-                latest[k] = r
-        runs = sorted(latest.values(), key=lambda r: r["id"])
+        runs = self.approved_runs(gh, repo, sha)
         pending = sum(1 for r in runs if r["status"] != "completed")
         stuck = 0
         for r in runs:
@@ -879,13 +916,55 @@ class Orchestrator:
             m["settled"] = True
         else:
             m["settled"] = False
-        if self.clock() >= m["deadline"]:
-            text = (f"@{m['approver']} approved {sha}, but it wasn't merged, as workflow runs on it were still going "
-                    f"after {self.config.merge_wait_minutes} minutes:\n\n{listing}\n\nApprove again once they have "
-                    f"passed, or merge it yourself.")
-            self.comment(gh, repo, number, "merge", text)
-            self.note_issues(gh, m, text)
-            m["phase"] = "failed"
+        if self.clock() < m["deadline"]:
+            return
+        # Runs only queued or in progress aren't a failure, e.g. when the runners are busy, issue #165
+        if self.clock() < self.give_up_at(m):
+            self.note_waiting(gh, m, f"workflow runs on it are still going:\n\n{listing}")
+            return
+        text = (f"@{m['approver']} approved {sha}, but it wasn't merged, as workflow runs on it were still going "
+                f"{self.config.merge_give_up_minutes} minutes after the approval:\n\n{listing}\n\nThe orchestration "
+                f"server still merges it once they have passed, while the approval stands on its head commit. Or "
+                f"approve again, or merge it yourself.")
+        self.comment(gh, repo, number, "merge", text)
+        self.note_issues(gh, m, text)
+        m.update(phase="failed", timed_out=True, resume_settled=False)
+
+    def resume(self, gh: GitHub, m: Dict) -> None:
+        """A merge that gave up only on time, issue #165: merges it once the agent has finished and every workflow run
+        on the approved commit has passed, on two polls in a row, while the pull request is open at that commit and the
+        approval still stands. Stops looking when one of those no longer holds, or a run failed."""
+        repo, number, sha = m["repo"], m["number"], m["sha"]
+        pull = gh.get(f"/repos/{repo}/pulls/{number}")
+        if pull["state"] != "open" or pull["head"]["sha"] != sha or not self.still_approved(gh, m):
+            log.info("%s#%s: no longer open at %s with its approval, not resuming its merge", repo, number, sha)
+            m["timed_out"] = False
+            return
+        runs = self.approved_runs(gh, repo, sha)
+        failed = [r for r in runs if r["status"] == "completed" and r.get("conclusion") in FAILED]
+        if failed:
+            self.report_checks(gh, m, self.listing(runs))
+            m["timed_out"] = False
+            return
+        if self.agent_going(gh, m) or any(r["status"] != "completed" for r in runs):
+            m["resume_settled"] = False
+            return
+        if not m.get("resume_settled"):
+            m["resume_settled"] = True
+            return
+        log.info("%s#%s: every run on %s has passed since its merge gave up waiting, merging", repo, number, sha)
+        m.update(phase="merge", timed_out=False)
+
+    def still_approved(self, gh: GitHub, m: Dict) -> bool:
+        """Whether the approver's latest review is still the approval the merge is for, not dismissed or replaced."""
+        latest = None
+        for r in gh.paginate(f"/repos/{m['repo']}/pulls/{m['number']}/reviews"):
+            if (r.get("user") or {}).get("login") != m["approver"] or r.get("state") in ("COMMENTED", "PENDING"):
+                continue
+            if latest is None or r["id"] > latest["id"]:
+                latest = r
+        return bool(latest and latest["id"] == m["review"] and latest["state"] == "APPROVED"
+                    and latest.get("commit_id") == m["sha"])
 
     def note_issues(self, gh: GitHub, m: Dict, text: str) -> None:
         for issue in m["issues"]:
@@ -918,7 +997,7 @@ class Orchestrator:
             self.comment(gh, repo, number, "merge",
                          f"Approved by @{m['approver']}, but it can't be merged yet:\n\n```\n{e}\n```\n\n"
                          f"Approve it again once that's fixed, or merge it yourself.")
-            m["phase"] = "failed"
+            m.update(phase="failed", timed_out=False)
             return
         try:
             self._act(f"delete {repo}'s branch {m['ref']}", gh.send, "DELETE", f"/repos/{repo}/git/refs/heads/{m['ref']}")
@@ -969,7 +1048,57 @@ class Orchestrator:
         else:
             outcome = "Every workflow run the merge started on the default branch passed."
         self.report_merge(gh, m, outcome)
+        self.verify_rollout(gh, m)
         m["phase"] = "done"
+
+    def verify_rollout(self, gh: GitHub, m: Dict) -> None:
+        """When the merged pull request touched the orchestrator's own release, the repository's selfPaths, raises an
+        issue for the agent to check the new orchestrator rolled out and works, issue #165. The server that merged it
+        may just have been replaced, so an agent, not only the server, confirms the new one works."""
+        repository = self.config.repository(m["repo"])
+        if not repository or not repository.self_paths:
+            return
+        repo, number = m["repo"], m["number"]
+        try:
+            files = [f.get("filename", "") for f in gh.paginate(f"/repos/{repo}/pulls/{number}/files")]
+            touched = sorted({f for f in files for p in repository.self_paths
+                              if f == p.rstrip("/") or f.startswith(p.rstrip("/") + "/")})
+            if not touched:
+                return
+            if m.get("rollout_issue"):
+                return
+            marker = f"<!-- claude-rollout-check: {repo}#{number} -->"
+            listing = "\n".join(f"- `{f}`" for f in touched[:20])
+            if len(touched) > 20:
+                listing += f"\n- and {len(touched) - 20} more"
+            title = f"Verify the Claude orchestrator's rollout after merging #{number}"
+            body = (f"#{number}, merged as {m.get('merge_sha') or 'its merge commit'}, changed the Claude "
+                    f"orchestration server's own release:\n\n{listing}\n\nThe server that merged it may since have "
+                    f"been replaced, so check the new one rolled out and works, read only:\n\n"
+                    f"- its HelmRelease is `Ready`, `flux get hr -A | grep claude-orchestrator`, once Flux has applied "
+                    f"the merge\n"
+                    f"- its pod runs the image tag the change set, and has restarted since the merge, `kubectl get pods "
+                    f"-A -l app.kubernetes.io/name=claude-orchestrator -o wide` and the pod's image\n"
+                    f"- its log has the startup lines, `watching ...` and, with the recovery actions on, `recovery "
+                    f"actions on ...`, and no tracebacks since\n"
+                    f"- the merges in progress recorded in `/data` before the restart carry on: the pull requests "
+                    f"approved before it are merged or still being watched, see their orchestrator comments\n\n"
+                    f"Comment with what you found. When something is wrong, fix it with a pull request, or a "
+                    f"recovery action, or raise an issue on the repository it belongs to, following your policy.\n\n"
+                    f"---\nRaised by the Claude orchestration server.\n{marker}\n")
+            issue = self._act(f"raise an issue on {repo}: {title}", gh.send, "POST", f"/repos/{repo}/issues",
+                              {"title": title, "body": self.safe(body)})
+            if not issue:
+                return
+            m["rollout_issue"] = issue["html_url"]
+            self.state.save()
+            # After it is opened, so the agent starts once, on the issue being opened
+            gh.send("POST", f"/repos/{repo}/issues/{issue['number']}/labels", {"labels": [self.config.label]})
+            self.comment(gh, repo, number, "merge rollout",
+                         f"This changed the orchestration server's own release, {issue['html_url']} asks the Claude "
+                         f"agent to check the new server rolled out and works.")
+        except GitHubError as e:
+            log.warning("couldn't raise the rollout check for %s#%s: %s", repo, number, e)
 
     def raise_failure(self, gh: GitHub, m: Dict, title: str, listing: str) -> str:
         repo, sha = m["repo"], m["merge_sha"]

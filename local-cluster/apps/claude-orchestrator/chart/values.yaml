@@ -75,7 +75,13 @@ config:
   alertLabel: alert
   alertRenudgeMinutes: 60
   alertRenudgeMax: 3
+  # How long after an approval the agent's runs and the workflow runs on the approved commit can still be going before
+  # one notice says the merge is still waiting, issue #165. Waiting isn't a failure, the runs may only be queued for a
+  # runner: it fails at once only on a failed run, and gives up when runs are still going mergeGiveUpMinutes after the
+  # approval. A merge that gave up still merges on a later poll once every run has passed, while the approval stands
+  # on the head commit
   mergeWaitMinutes: 60
+  mergeGiveUpMinutes: 360
   mergeWatchMinutes: 60
   sessionAudience: claude-session-store
   # The arc-runners chart's agent-session sends sessions of up to 50MB uncompressed, CLAUDE_AGENT_SESSION_MAX_MB
@@ -87,6 +93,10 @@ config:
   #   - repo: pc-dae-gitops/mac-k8s
   #     namespace: claude-pc-dae-gitops-mac-k8s
   #     merge: false
+  # selfPaths lists the repository's path prefixes that make up this server's own release, e.g. the configuration
+  # repository's apps.yaml that pins its imageTag. After merging a pull request that touches one, and watching its runs
+  # on the default branch, the server raises an issue asking the agent to check the new server rolled out and works,
+  # issue #165, for example selfPaths: [local-cluster/apps/claude-orchestrator/]
   repositories: []
   # The recovery actions API, issue #136: the agent's cluster-action asks the server to restart a Deployment,
   # StatefulSet or DaemonSet, delete something Flux or a controller recreates, reconcile a Flux object, force a

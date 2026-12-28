@@ -25,6 +25,10 @@ class Repository:
     watch: bool = True
     # Merge the agent's approved pull requests, only once the repository's claude.yaml passes merge-on-approval: false
     merge: bool = False
+    # Path prefixes in this repository that make up the orchestrator's own release, e.g. its chart or the apps.yaml that
+    # pins its imageTag. Once a pull request touching one is merged and its runs on the default branch are watched, an
+    # issue asks the agent to check the new orchestrator rolled out and works, issue #165
+    self_paths: List[str] = field(default_factory=list)
 
     @property
     def owner(self) -> str:
@@ -88,7 +92,12 @@ class Config:
     alert_label: str = "alert"
     alert_renudge_minutes: int = 60
     alert_renudge_max: int = 3
+    # How long after an approval the agent's runs and the workflow runs on the approved commit can still be going before
+    # a notice says the merge is still waiting, issue #165. It keeps waiting, and fails only on a failed run, or when
+    # they are still going merge_give_up_minutes after the approval. A merge that gave up merges on a later poll once
+    # every run has passed, while the approval still stands on the head commit
     merge_wait_minutes: int = 60
+    merge_give_up_minutes: int = 360
     merge_watch_minutes: int = 60
     settle_polls: int = 4
     transient_pattern: str = (
@@ -142,6 +151,7 @@ _KEYS = {
     "alertRenudgeMinutes": "alert_renudge_minutes",
     "alertRenudgeMax": "alert_renudge_max",
     "mergeWaitMinutes": "merge_wait_minutes",
+    "mergeGiveUpMinutes": "merge_give_up_minutes",
     "mergeWatchMinutes": "merge_watch_minutes",
     "settlePolls": "settle_polls",
     "transientPattern": "transient_pattern",
@@ -179,6 +189,9 @@ def parse(data: dict) -> Config:
         if repo.lower() in seen:
             raise ValueError(f"repository {repo} is listed twice")
         seen.add(repo.lower())
+        self_paths = item.get("selfPaths") or []
+        if not isinstance(self_paths, list) or not all(isinstance(x, str) and x.strip() for x in self_paths):
+            raise ValueError(f"repository {repo}'s selfPaths must be a list of paths")
         repos.append(
             Repository(
                 repo=repo,
@@ -186,6 +199,7 @@ def parse(data: dict) -> Config:
                 service_account=item.get("serviceAccount", "claude-runner-sa"),
                 watch=bool(item.get("watch", True)),
                 merge=bool(item.get("merge", False)),
+                self_paths=[x.strip().lstrip("/") for x in self_paths],
             )
         )
     kwargs = {"actions": parse_actions(data.get("actions") or {})}
@@ -199,6 +213,13 @@ def parse(data: dict) -> Config:
         value = getattr(config, key)
         if not isinstance(value, int) or isinstance(value, bool) or value < 0:
             raise ValueError(f"{key} must be a whole number, 0 or above, not {value!r}")
+    for key in ("merge_wait_minutes", "merge_give_up_minutes"):
+        value = getattr(config, key)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+            raise ValueError(f"{key} must be a whole number above 0, not {value!r}")
+    if config.merge_give_up_minutes < config.merge_wait_minutes:
+        raise ValueError(f"mergeGiveUpMinutes, {config.merge_give_up_minutes}, is less than mergeWaitMinutes, "
+                         f"{config.merge_wait_minutes}")
     config.runner_prefix = runner_prefix(str(config.runner_prefix))
     if not RUNNER_PREFIX.match(config.runner_prefix):
         raise ValueError(f"runnerPrefix {config.runner_prefix!r} isn't a runner prefix, e.g. local or aws")
