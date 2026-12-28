@@ -453,3 +453,45 @@ spec:
     certs: "${certs:=false}"
     kindCluster: "${kindCluster:=false}"
     kubeletInsecureTLS: "${kubeletInsecureTLS:=false}"
+---
+# The kind cluster's storage classes and local-path-provisioner's paths, issue #172, renders nothing on other clusters.
+# The release doesn't wait for its Job, so a failed or slow Job doesn't hold up core-k8s and the Kustomizations that
+# depend on it, the Job's status and logs in local-path-storage show the outcome
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: kind-storage
+  namespace: flux-system
+spec:
+  interval: 5m0s
+  timeout: 5m
+  targetNamespace: flux-system
+  install:
+    disableWaitForJobs: true
+    remediation:
+      retries: -1
+  upgrade:
+    disableWaitForJobs: true
+    remediation:
+      retries: -1
+      remediateLastFailure: true
+  chart:
+    spec:
+      chart: ./local-cluster/core/charts/k8s/kind-storage
+      reconcileStrategy: Revision
+      sourceRef:
+        kind: GitRepository
+        name: mac-k8s-config
+        namespace: flux-system
+  # Cluster settings from the cluster-config ConfigMap, substituted by the core Kustomizations, see lib/addon-lib
+  values:
+    clusterType: ${clusterType}
+    dnsSuffix: "${dnsSuffix}"
+    clusterIP: "${clusterIP:=}"
+    storageClass: "${storageClass:=}"
+    mirrorRegistry: "${mirrorRegistry:=}"
+    imagePullSecretName: "${imagePullSecretName:=}"
+    proxy: "${proxy:=false}"
+    certs: "${certs:=false}"
+    kindCluster: "${kindCluster:=false}"
+    kubeletInsecureTLS: "${kubeletInsecureTLS:=false}"

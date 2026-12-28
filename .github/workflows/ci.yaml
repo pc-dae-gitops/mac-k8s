@@ -90,6 +90,7 @@ jobs:
         run: |
           shellcheck bin/ci-changes.sh bin/test/*.sh bin/registry-gc.sh bin/mac-cleanup.sh bin/runner-prefix.sh
           shellcheck -s bash resources/kind-extras/host-data.sh resources/kind-extras/image-gc.sh
+          shellcheck local-cluster/core/charts/k8s/kind-storage/files/kind-storage.sh
           # The older scripts have warnings, so only errors fail them
           shellcheck -S error -s bash bin/kind-cluster.sh bin/deploy-apps.sh bin/aws-creds.sh bin/eks-teardown.sh bin/eks-target.sh resources/kind-extras/*.sh
       - name: Render the kind configuration
@@ -169,6 +170,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: bin/ci-core-charts.sh
+      # The kind-storage chart's script and RBAC against a real API server, issue #172
+      - run: bin/test/kind-storage-test.sh
 
   # The Claude agent's orchestration server and session store, its image and chart, see bin/ci-claude-orchestrator.sh
   claude-orchestrator:

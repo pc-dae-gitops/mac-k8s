@@ -71,39 +71,19 @@ export KIND_LISTEN_ADDRESS="${KIND_LISTEN_ADDRESS:-127.0.0.1}"
 export KIND_DATA_DIR="${KIND_DATA_DIR:-${HOME}/.kind/${KIND_CLUSTER_NAME}}"
 export KIND_CERTS_DIR="${KIND_DATA_DIR}/certs.d"
 export KIND_EXTRAS="${KIND_EXTRAS-ca metrics registry mirror image-gc}"
-# Where local-path-provisioner puts volumes on the nodes, the Mac's ${KIND_DATA_DIR}/storage, see resources/kind.yaml,
-# and the node container's own disk, for the local-node storage class
-KIND_HOST_STORAGE_PATH=/var/local-path-provisioner
-KIND_NODE_STORAGE_PATH=/var/local-path-node
+# The storage classes and local-path-provisioner's paths, applied by ensure_storage and, in the cluster, by its chart
+KIND_STORAGE_DIR=local-cluster/core/charts/k8s/kind-storage/files
 
 if [ "$delete" == "1" ]; then
   kind delete cluster --name "${KIND_CLUSTER_NAME}"
   exit
 fi
 
-# Storage classes on the local-path-provisioner kind installs, resources/kind-storageclass.yaml, and where it puts each
-# class's volumes. local-node volumes are on the node container's own disk, /var/local-path-node, which supports
-# extended attributes, the other classes' are on /var/local-path-provisioner, the Mac's ${KIND_DATA_DIR}/storage. Once
-# config.json has storageClassConfigs, the provisioner refuses to create or delete a volume for a class that isn't in
-# it, so it lists every local-path class and every class a local-path volume has. It reloads the ConfigMap itself,
-# within 30 seconds. Safe to run more than once, it only changes the ConfigMap when the paths differ
+# Storage classes on the local-path-provisioner kind installs, and where it puts each class's volumes, see
+# local-cluster/core/charts/k8s/kind-storage/files/kind-storage.sh. The kind-storage chart runs the same script in the
+# cluster, so a change to it, or to its storageclasses.yaml, reaches a running cluster without running this again
 function ensure_storage() {
-  kubectl apply -f "$(local_or_global resources/kind-storageclass.yaml)"
-  local classes config new_config
-  classes="$( (kubectl get storageclass -o json | jq '[.items[] | select(.provisioner == "rancher.io/local-path") | .metadata.name]'
-    kubectl get pv -o json | jq '[.items[] | select(.metadata.annotations["pv.kubernetes.io/provisioned-by"] == "rancher.io/local-path") |
-      .spec.storageClassName // empty]') | jq -cs 'add | unique')"
-  config="$(kubectl -n local-path-storage get configmap local-path-config -o jsonpath='{.data.config\.json}')"
-  new_config="$(jq --argjson classes "${classes}" --arg node_path "${KIND_NODE_STORAGE_PATH}" --arg host_path "${KIND_HOST_STORAGE_PATH}" '
-    del(.sharedFileSystemPath) | .nodePathMap = [] | .storageClassConfigs = ($classes | map({key: ., value: {nodePathMap: [
-      {node: "DEFAULT_PATH_FOR_NON_LISTED_NODES", paths: [if . == "local-node" then $node_path else $host_path end]}]}}) | from_entries)
-    ' <<< "${config}")"
-  if [ "$(jq -cS . <<< "${config}")" == "$(jq -cS . <<< "${new_config}")" ]; then
-    return
-  fi
-  echo "Setting local-path-provisioner's paths for storage classes $(jq -r 'join(", ")' <<< "${classes}")"
-  kubectl -n local-path-storage patch configmap local-path-config --type merge \
-    -p "$(jq -n --arg config "${new_config}" '{data: {"config.json": $config}}')"
+  bash "$(local_or_global "${KIND_STORAGE_DIR}/kind-storage.sh")" "$(local_or_global "${KIND_STORAGE_DIR}/storageclasses.yaml")"
 }
 
 # Functions available to extras scripts

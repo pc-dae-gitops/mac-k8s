@@ -169,6 +169,17 @@ for file in local-cluster/core/charts/k8s/kubelet-csr-approver/values.yaml local
     expect "${base}" "${head}" "$(outputs false false false false false false false false false false false true)"
 done
 
+# The kind-storage chart's script and storage classes, which bin/kind-cluster.sh runs too, and its test, issue #172
+base="${head}"
+head="$(commit local-cluster/core/charts/k8s/kind-storage/files/kind-storage.sh)"
+expect "${base}" "${head}" "$(outputs false false true false false false false false false false false true)"
+base="${head}"
+head="$(commit bin/test/kind-storage-test.sh)"
+expect "${base}" "${head}" "$(outputs false false true false false false false false false false false true)"
+base="${head}"
+head="$(commit local-cluster/core/charts/k8s/kind-storage/templates/kind-storage.yaml)"
+expect "${base}" "${head}" "$(outputs false false false false false false false false false false false true)"
+
 # The app HelmRelease templates and the FluxInstance's size, issue #91
 for file in local-cluster/templates/helm-release/helm-release.yaml local-cluster/templates/helm-release-oci/helm-release.yaml \
         local-cluster/templates/helm-release-helm/helm-release.yaml resources/flux-instance.yaml; do

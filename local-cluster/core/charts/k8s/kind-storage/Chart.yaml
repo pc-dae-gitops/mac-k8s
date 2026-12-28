@@ -1,0 +1,9 @@
+apiVersion: v2
+name: kind-storage
+description: Applies the kind cluster's storage classes and local-path-provisioner's paths for each, from the cluster
+version: 0.1.0
+appVersion: "0.1.0"
+dependencies:
+  - name: addon-lib
+    version: 0.1.0
+    repository: file://../../lib/addon-lib

@@ -1,6 +1,7 @@
 # Provides a hostpath storage class on kind clusters, matching the storage class name used by Docker Kubernetes
 # so that workloads specifying storageClass: hostpath work on either cluster type.
-# Uses the local-path-provisioner that kind installs by default.
+# Uses the local-path-provisioner that kind installs by default. Applied by kind-storage.sh, from bin/kind-cluster.sh and
+# the kind-storage chart's Job and CronJob in the cluster.
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
@@ -11,8 +12,8 @@ volumeBindingMode: WaitForFirstConsumer
 ---
 # Volumes on the node container's own disk, /var/local-path-node, rather than the Mac's ${KIND_DATA_DIR}/storage, for
 # workloads that need extended attributes, which Docker Desktop's file sharing doesn't support, e.g. Mimir's filesystem
-# bucket. They're kept while the node container exists, and lost when the cluster is recreated. kind-cluster.sh sets
-# local-path-provisioner's paths for each class, see ensure_storage
+# bucket. They're kept while the node container exists, and lost when the cluster is recreated. kind-storage.sh sets
+# local-path-provisioner's paths for each class
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:

@@ -1,0 +1,23 @@
+# Cluster settings, set from the cluster-config ConfigMap by the HelmRelease, see lib/addon-lib
+clusterType: k8s
+mirrorRegistry: ""
+imagePullSecretName: ""
+proxy: false
+certs: false
+# Only rendered on kind clusters, whose local-path-provisioner is in the local-path-storage namespace. A Job applies
+# files/storageclasses.yaml and sets local-path-provisioner's paths with files/kind-storage.sh, the script
+# bin/kind-cluster.sh runs, when either file or the image changes, its name has their checksum, and a CronJob runs it
+# again on a schedule, for classes and volumes added since, and a ConfigMap reset by the provisioner's reinstall
+kindCluster: false
+namespace: local-path-storage
+schedule: "*/15 * * * *"
+# Has kubectl, jq and bash, pulled from the mirror when mirrorRegistry is set
+image:
+  repository: alpine/k8s
+  tag: 1.37.4
+resources:
+  requests:
+    cpu: 10m
+    memory: 32Mi
+  limits:
+    memory: 128Mi

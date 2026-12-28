@@ -9,6 +9,9 @@
 # the labels the Flux readiness alerts need, for every Flux kind, and that the upstream chart renders the config, its
 # argument and the ClusterRole rules for those kinds. For Kyverno, issues #130 and #134, checks the upstream chart renders
 # the kind cluster's controller CPU requests and the cleanup, background and reports controllers' raised memory limits.
+# For kind-storage, issue #172, checks it renders only on a kind cluster, in local-path-storage, its image with and
+# without a mirror, that its ConfigMap has the script and storage classes, and that its Job's name changes when they do,
+# so a merge runs it again, bin/test/kind-storage-test.sh runs the script against a real API server.
 # Validates everything with kubeconform against the Kubernetes and CRD schemas. Needs helm, yq and python3, installs
 # kubeconform with bin/ci-tools.sh.
 # Usage: bin/ci-core-charts.sh
@@ -224,6 +227,35 @@ else
 fi
 [[ "$(kyverno_values --set kindCluster=false | yq '[.cleanupController, .backgroundController, .reportsController] | map(select(. != null)) | length')" == "0" ]] ||
     fail "kyverno: controller resources are overridden on a cluster that isn't kind"
+
+# kind-storage, issue #172
+storage="${CHARTS}/k8s/kind-storage"
+grep -q 'chart: ./local-cluster/core/charts/k8s/kind-storage$' "${CHARTS}/k8s/release.yaml" ||
+    fail "kind-storage: no HelmRelease in local-cluster/core/charts/k8s/release.yaml"
+[[ "$(yq -N 'select(.metadata.name == "kind-storage") | (.spec.install.disableWaitForJobs, .spec.upgrade.disableWaitForJobs)' \
+    "${CHARTS}/k8s/release.yaml" | tr '\n' ' ')" == "true true " ]] || fail "kind-storage: the HelmRelease waits for its Job, which can hold up core-k8s"
+[[ -z "$(helm template addon "${storage}" --set kindCluster=false)" ]] || fail "kind-storage renders on a cluster that isn't kind"
+helm template addon "${storage}" "${kind_values[@]}" > "${work}/kind-storage.yaml"
+kinds="$(yq -N 'select(.kind) | .kind' "${work}/kind-storage.yaml" | sort | tr '\n' ' ')"
+[[ "${kinds}" == "ClusterRole ClusterRoleBinding ConfigMap CronJob Job Role RoleBinding ServiceAccount " ]] ||
+    fail "kind-storage: renders [${kinds}]"
+[[ "$(yq -N 'select(.metadata.namespace) | .metadata.namespace' "${work}/kind-storage.yaml" | sort -u)" == "local-path-storage" ]] ||
+    fail "kind-storage: not everything is in local-path-storage"
+for key in kind-storage.sh storageclasses.yaml; do
+    diff <(KEY="${key}" yq 'select(.kind == "ConfigMap") | .data[strenv(KEY)]' "${work}/kind-storage.yaml") "${storage}/files/${key}" >/dev/null ||
+        fail "kind-storage: the ConfigMap's ${key} isn't files/${key}"
+done
+images="$(yq -N '.. | select(has("image")) | .image' "${work}/kind-storage.yaml" | sort -u)"
+[[ "${images}" == "docker.io/$(yq '.image.repository' "${storage}/values.yaml"):$(yq '.image.tag' "${storage}/values.yaml")" ]] ||
+    fail "kind-storage images: ${images}"
+images="$(helm template addon "${storage}" "${kind_values[@]}" "${mirror_values[@]}" | yq -N '.. | select(has("image")) | .image' | sort -u)"
+[[ "${images}" == mirror.example.com/alpine/k8s:* ]] || fail "kind-storage images with a mirror: ${images}"
+job="$(yq -N 'select(.kind == "Job") | .metadata.name' "${work}/kind-storage.yaml")"
+cp -R "${storage}" "${work}/kind-storage-changed"
+echo "# changed" >> "${work}/kind-storage-changed/files/storageclasses.yaml"
+changed="$(helm template addon "${work}/kind-storage-changed" "${kind_values[@]}" | yq -N 'select(.kind == "Job") | .metadata.name')"
+[[ "${job}" == kind-storage-* && "${changed}" == kind-storage-* && "${job}" != "${changed}" ]] ||
+    fail "kind-storage: the Job's name, ${job}, doesn't change when the storage classes do, ${changed}"
 
 if [[ "${failures}" -gt 0 ]]; then
     echo "${failures} check(s) failed" >&2

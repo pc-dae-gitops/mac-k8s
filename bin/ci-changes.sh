@@ -22,7 +22,8 @@
 # apps ResourceSet, local-cluster/resourcesets/apps.yaml, its HelmRelease templates, local-cluster/templates/helm-release*,
 # and resources/flux-instance.yaml.
 # core_charts is the core addon charts and the HelmReleases that deploy them, local-cluster/core/charts,
-# bin/ci-core-charts.sh.
+# bin/ci-core-charts.sh, and the kind-storage chart's test against a real API server, bin/test/kind-storage-test.sh.
+# kind includes the kind-storage chart's script and storage classes, which bin/kind-cluster.sh runs too.
 # claude_orchestrator is the Claude agent's orchestration server and session store, images/claude-orchestrator, its
 # chart, local-cluster/apps/claude-orchestrator, and the agent's session client, which bin/ci-claude-orchestrator.sh
 # runs against it, .github/actions/claude-agent/agent-session and cluster-action, and the test of its recovery actions'
@@ -32,7 +33,7 @@
 # arc_runner_build is for the CD workflow, .github/workflows/cd.yaml, which builds and pushes the arc-runner image when
 # images/arc-runner or cd.yaml changes, but not for a change to the CI scripts, which doesn't change the image.
 # Usage: bin/ci-changes.sh <base commit> [<head commit>]
-# Version: 1.19
+# Version: 1.20
 
 set -euo pipefail
 
@@ -57,7 +58,7 @@ function check() {
 
 echo "arc_runners_chart=$(check '^(local-cluster/apps/arc-runners/|resources/cluster-config\.yaml$)')"
 echo "arc_runner_image=$(check '^images/arc-runner/')"
-echo "kind=$(check '^(bin/kind-cluster\.sh|bin/setup\.sh|bin/envs\.sh|bin/lib\.sh|bin/registry-gc\.sh|bin/mac-cleanup\.sh|bin/deploy-apps\.sh|bin/aws-creds\.sh|bin/runner-prefix\.sh|bin/eks-teardown\.sh|bin/eks-target\.sh|bin/test/|resources/kind)')"
+echo "kind=$(check '^(bin/kind-cluster\.sh|bin/setup\.sh|bin/envs\.sh|bin/lib\.sh|bin/registry-gc\.sh|bin/mac-cleanup\.sh|bin/deploy-apps\.sh|bin/aws-creds\.sh|bin/runner-prefix\.sh|bin/eks-teardown\.sh|bin/eks-target\.sh|bin/test/|resources/kind|local-cluster/core/charts/k8s/kind-storage/files/)')"
 echo "workflows=$(check '^(\.github/(workflows/|actions/|actionlint\.yaml$)|bin/ci-runs-on/)')"
 echo "claude_actions=$(check '^(\.github/actions/|\.github/workflows/claude-agent\.yaml$)')"
 echo "ci_scripts=${ci}"
@@ -66,6 +67,6 @@ echo "terraform=$(check '^(terraform/|local-cluster/targets/eks/infra/|resources
 echo "arc_runner_build=$(changed '^(images/arc-runner/|\.github/workflows/cd\.yaml$)')"
 echo "commit_status=$(check '^(local-cluster/bases/flux/alerts\.yaml$|local-cluster/templates/namespace/|local-cluster/resourcesets/apps\.yaml$|bin/secrets\.sh$|bin/lib\.sh$|bin/test/eso-template/)')"
 echo "helm_release_wait=$(check '^(local-cluster/resourcesets/apps\.yaml$|local-cluster/templates/helm-release[^/]*/|resources/flux-instance\.yaml$)')"
-echo "core_charts=$(check '^local-cluster/core/charts/')"
+echo "core_charts=$(check '^(local-cluster/core/charts/|bin/test/kind-storage-test\.sh$)')"
 echo "claude_orchestrator=$(check '^(images/claude-orchestrator/|local-cluster/apps/claude-orchestrator/|\.github/actions/claude-agent/(agent-session|cluster-action)$|bin/test/claude-orchestrator-admission-test\.sh$)')"
 echo "claude_orchestrator_build=$(changed '^(images/claude-orchestrator/|\.github/workflows/cd\.yaml$)')"
