@@ -7,13 +7,14 @@
 # mac-cleanup.sh, deploy-apps.sh, aws-creds.sh, runner-prefix.sh and eks-teardown.sh, which runs it, eks-target.sh, and bin/test), workflows
 # (.github/workflows, .github/actions, .github/actionlint.yaml and bin/ci-runs-on, the runs-on test), claude_actions (.github/actions and
 # .github/workflows/claude-agent.yaml, whose authorise step it tests) and
-# ci_scripts (bin/ci-*.sh) and alert_issues (the alert issues action and workflow, alerts/, and
+# ci_scripts (bin/ci-*.sh and .github/merge-components.json, the orchestration server's components, which
+# bin/ci-merge-components.sh checks are these groups, issue #189) and alert_issues (the alert issues action and workflow, alerts/, and
 # the files that apply alerts/flux and its secret, the namespace template's per-namespace Flux Alert,
 # local-cluster/templates/namespace, bin/secrets.sh, bin/lib.sh and local-cluster/release.yaml,
 # resources/cluster-config.yaml, which has the variables alerts/flux uses and the alerts App's IDs, and the
 # Kustomizations whose health check timeouts it checks, resources/flux.yaml, resources/*-ks.yaml,
 # local-cluster/resourcesets/apps.yaml and local-cluster/core/charts/crc/release.yaml). A change to the CI
-# scripts or workflow runs every check. terraform is the Terraform modules tofu-controller applies, terraform/, and the
+# scripts, workflow or merge components runs every check. After changing a group, run bin/ci-merge-components.sh --write. terraform is the Terraform modules tofu-controller applies, terraform/, and the
 # eks Terraform object and its variables, local-cluster/targets/eks/infra and resources/eks-config.yaml.
 # commit_status is Flux's github commit status Providers and their credentials, bin/ci-commit-status.sh: their manifests,
 # local-cluster/bases/flux/alerts.yaml, local-cluster/templates/namespace and local-cluster/resourcesets/apps.yaml, the
@@ -33,7 +34,7 @@
 # arc_runner_build is for the CD workflow, .github/workflows/cd.yaml, which builds and pushes the arc-runner image when
 # images/arc-runner or cd.yaml changes, but not for a change to the CI scripts, which doesn't change the image.
 # Usage: bin/ci-changes.sh <base commit> [<head commit>]
-# Version: 1.20
+# Version: 1.21
 
 set -euo pipefail
 
@@ -51,7 +52,7 @@ function changed() {
   if grep -Eq "$1" <<<"${files}"; then echo true; else echo false; fi
 }
 
-ci="$(changed '^(bin/ci-[^/]*\.sh|\.github/workflows/ci\.yaml)$')"
+ci="$(changed '^(bin/ci-[^/]*\.sh|\.github/workflows/ci\.yaml|\.github/merge-components\.json)$')"
 function check() {
     if [[ "${ci}" == "true" ]]; then echo true; else changed "$1"; fi
 }

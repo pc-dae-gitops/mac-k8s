@@ -3,7 +3,7 @@
 # Checks the Claude agent's orchestration server and session store, issue #118: its pytest tests, in a virtual
 # environment, its Dockerfile with hadolint, its chart, local-cluster/apps/claude-orchestrator/chart, with helm lint,
 # helm template and kubeconform, that the config.json the chart renders is one the server loads, with its runnerPrefix,
-# queuedRerunMinutes and the alert re-nudge values, issue #144, its merge waits and a repository's selfPaths, issue #165, and versionFiles, issue #182, local by default and aws when set, and its NetworkPolicy and image. Runs the agent's own session client, .github/actions/claude-agent/agent-session, against the server's
+# queuedRerunMinutes and the alert re-nudge values, issue #144, its merge waits and a repository's selfPaths, issue #165, versionFiles, issue #182, and componentsFile, issue #189, local by default and aws when set, and its NetworkPolicy and image. Runs the agent's own session client, .github/actions/claude-agent/agent-session, against the server's
 # session store, so the two agree on the API, and the agent's recovery actions client, cluster-action, against its
 # actions API, issue #136. Checks the chart's actions RBAC grants only the actions' verbs, that the chart's
 # config.actions.kinds and allowed defaults are the server's, that the RBAC and admission policy follow a custom
@@ -16,7 +16,7 @@
 # and that the chart's default imageTag is latest, which the configuration repositories override, issue #153.
 # Installs hadolint and kubeconform with bin/ci-tools.sh. Needs python3, helm, yq and jq.
 # Usage: bin/ci-claude-orchestrator.sh [<base commit> [<head commit>]]
-# Version: 1.8
+# Version: 1.9
 
 set -euo pipefail
 
@@ -62,6 +62,7 @@ config:
       versionFiles:
         - images/*/VERSION
     - repo: pc-dae-voters/voters
+      componentsFile: ci/components.json
       namespace: claude-pc-dae-voters-voters
 VALUES
 helm lint "${CHART}" || fail "helm lint"
@@ -99,6 +100,8 @@ assert [r.self_paths for r in c.repositories] == [["local-cluster/apps/claude-or
     "the repositories selfPaths must reach the server, issue #165"
 assert [r.version_files for r in c.repositories] == [["images/*/VERSION"], ["VERSION", "*/VERSION"]], \
     "the repositories versionFiles must reach the server, and default to every VERSION file, issue #182"
+assert [r.components_file for r in c.repositories] == [".github/merge-components.json", "ci/components.json"], \
+    "the repositories componentsFile must reach the server, and default to .github/merge-components.json, issue #189"
 assert [(r.repo, r.namespace, r.merge) for r in c.repositories] == [
     ("pc-dae-gitops/mac-k8s", "claude-pc-dae-gitops-mac-k8s", True),
     ("pc-dae-voters/voters", "claude-pc-dae-voters-voters", False)], c.repositories

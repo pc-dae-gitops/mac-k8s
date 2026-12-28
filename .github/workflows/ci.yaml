@@ -210,5 +210,7 @@ jobs:
         run: PATH="${HOME}/.local/bin:${PATH}" shellcheck bin/ci-*.sh
       - name: Test bin/ci-changes.sh
         run: bin/ci-changes-test.sh
+      - name: Check .github/merge-components.json is bin/ci-changes.sh's groups
+        run: bin/ci-merge-components.sh
       - name: Test bin/ci-arc-runner-version.sh and bin/ci-arc-runner-tag.sh
         run: bin/ci-arc-runner-version-test.sh

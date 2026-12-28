@@ -9,6 +9,8 @@ REPO_PART = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
 NAMESPACE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 # A file named VERSION at any depth, e.g. images/arc-runner/VERSION, issue #182
 DEFAULT_VERSION_FILES = ("VERSION", "*/VERSION")
+# The repository's file, read from its base branch, that groups its files into components, issue #189
+DEFAULT_COMPONENTS_FILE = ".github/merge-components.json"
 
 
 def valid_repo_part(part: str) -> bool:
@@ -35,6 +37,12 @@ class Repository:
     # request that changes one the base branch has also changed since the pull request's merge base isn't merged, as its
     # version checks ran against a base without that release, and the agent is asked to rebase it, issue #182
     version_files: List[str] = field(default_factory=lambda: list(DEFAULT_VERSION_FILES))
+    # A JSON file in the repository, read from the base branch's head, {"components": {name: regex}}, that groups its
+    # files into components, e.g. by bin/ci-changes.sh's groups. Before merging, a pull request that changes a file, or
+    # a component's files, that the base branch has also changed since the pull request's merge base isn't merged, as
+    # its checks ran without the base's change, and the agent is asked to rebase it, issue #189. A repository without
+    # the file has only the files both changed checked, "" turns both checks off
+    components_file: str = DEFAULT_COMPONENTS_FILE
 
     @property
     def owner(self) -> str:
@@ -308,6 +316,11 @@ def parse(data: dict) -> Config:
             version_files = list(DEFAULT_VERSION_FILES)
         if not isinstance(version_files, list) or not all(isinstance(x, str) and x.strip() for x in version_files):
             raise ValueError(f"repository {repo}'s versionFiles must be a list of glob patterns")
+        components_file = item.get("componentsFile")
+        if components_file is None:
+            components_file = DEFAULT_COMPONENTS_FILE
+        if not isinstance(components_file, str) or ".." in components_file.split("/"):
+            raise ValueError(f"repository {repo}'s componentsFile must be a path in the repository, or \"\"")
         repos.append(
             Repository(
                 repo=repo,
@@ -317,6 +330,7 @@ def parse(data: dict) -> Config:
                 merge=bool(item.get("merge", False)),
                 self_paths=[x.strip().lstrip("/") for x in self_paths],
                 version_files=[x.strip().lstrip("/") for x in version_files],
+                components_file=components_file.strip().lstrip("/"),
             )
         )
     kwargs = {"actions": parse_actions(data.get("actions") or {})}

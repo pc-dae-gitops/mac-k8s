@@ -1,5 +1,8 @@
 """The orchestrator's cases, against recorded GitHub API responses, see fake.py."""
 
+import base64
+import json
+
 import pytest
 
 from claude_orchestrator.config import parse
@@ -1060,7 +1063,9 @@ def test_version_files_are_configurable_and_empty_turns_the_check_off():
     runs_on(fake, SHA, [])
     stale_base(fake, ["images/claude-orchestrator/VERSION"], ["images/claude-orchestrator/VERSION"])
     fake.replace("PUT", f"{R}/pulls/5/merge", {"sha": MERGE_SHA, "merged": True})
-    config = parse({"repositories": [{"repo": REPO, "namespace": "ns", "merge": True, "versionFiles": []}],
+    # componentsFile "" turns off the files and components check too, issue #189
+    config = parse({"repositories": [{"repo": REPO, "namespace": "ns", "merge": True, "versionFiles": [],
+                                      "componentsFile": ""}],
                     "dryRun": False, "settlePolls": 0})
     variables(fake)
     o = Orchestrator(config, lambda repo: fake.client(), State(None), Clock(NOW), sleep=lambda seconds: None)
@@ -1076,6 +1081,142 @@ def test_version_files_are_configurable_and_empty_turns_the_check_off():
     for bad in ("VERSION", [""], [1]):
         with pytest.raises(ValueError):
             parse({"repositories": [{"repo": REPO, "namespace": "ns", "versionFiles": bad}]})
+
+
+COMPONENTS = {"components": {
+    "claude_orchestrator": "^(images/claude-orchestrator/|local-cluster/apps/claude-orchestrator/)",
+    "arc_runner_image": ["^images/arc-runner/"],
+    "ci_scripts": r"^(bin/ci-[^/]*\.sh|\.github/workflows/ci\.yaml)$",
+}}
+
+
+def components_file(fake, data=COMPONENTS, path=".github/merge-components.json"):
+    """The repository's componentsFile on the base branch, issue #189."""
+    raw = data if isinstance(data, bytes) else json.dumps(data).encode()
+    fake.replace("GET", f"{R}/contents/{path}", {"content": base64.b64encode(raw).decode(), "encoding": "base64"})
+
+
+def test_a_pull_request_whose_base_changed_the_same_component_isnt_merged():
+    """#167 and #186 on 28 December 2026: each passed CI alone, the combination failed on main, issue #189."""
+    fake = FakeGitHub()
+    approved_pull(fake)
+    runs_on(fake, SHA, [run(200, name="CI", event="pull_request", path=".github/workflows/ci.yaml", workflow_id=2)])
+    components_file(fake)
+    stale_base(fake, ["images/claude-orchestrator/claude_orchestrator/actions.py", "README.md"],
+               ["local-cluster/apps/claude-orchestrator/chart/templates/_helpers.tpl", "bin/ci-claude-orchestrator.sh"])
+    o, _ = make(fake, merge=True)
+    o.poll()
+    o.advance_merges()
+    m = o.state.merges[f"{REPO}#5"]
+    assert m["phase"] == "failed" and not m["timed_out"]
+    assert not [w for w in fake.writes() if w[0] in ("PUT", "DELETE")]
+    # Read from the base branch's head
+    assert any("/contents/.github/merge-components.json?ref=main" in r[1] for r in fake.requests)
+    [nudge] = [b for b in fake.comments() if b.startswith(f"<!-- claude-orchestrator: nudge merge-base {SHA} -->")]
+    assert nudge.split("\n", 1)[1].startswith("@claude, @human approved")
+    assert "component `claude_orchestrator`" in nudge and "`images/claude-orchestrator/claude_orchestrator/actions.py`" in nudge
+    assert "_helpers.tpl" in nudge and "ci_scripts" not in nudge and "README.md" not in nudge
+    assert "files both changed" not in nudge
+    assert "`main` at ffffffffffff" in nudge and "push-branch --rebased" in nudge
+    [note] = [b for m_, path, b in fake.writes() if path == f"{R}/issues/1/comments"]
+    assert "claude_orchestrator" in note["body"] and "@claude" not in note["body"]
+
+    # Not again for the same approval
+    fake.requests.clear()
+    o.poll()
+    o.advance_merges()
+    assert not fake.writes()
+
+
+@pytest.mark.parametrize("base_files, pull_files, nudged", [
+    # The base changed only unrelated files: merged
+    (["images/arc-runner/Dockerfile", "README.md"], ["images/claude-orchestrator/claude_orchestrator/x.py"], None),
+    # A file in no component, changed by both: not merged, even without a componentsFile
+    (["README.md"], ["README.md", "images/claude-orchestrator/x.py"], "files both changed: `README.md`"),
+    # The same component, by a list of expressions
+    (["images/arc-runner/Dockerfile"], ["images/arc-runner/VERSION"], "component `arc_runner_image`"),
+])
+@pytest.mark.parametrize("with_file", [True, False])
+def test_a_base_that_changed_other_components_merges(base_files, pull_files, nudged, with_file):
+    fake = FakeGitHub()
+    approved_pull(fake)
+    runs_on(fake, SHA, [])
+    if with_file:
+        components_file(fake)
+    stale_base(fake, base_files, pull_files)
+    fake.replace("PUT", f"{R}/pulls/5/merge", {"sha": MERGE_SHA, "merged": True})
+    o, _ = make(fake, merge=True, settlePolls=0)
+    o.poll()
+    o.advance_merges()
+    merged = ("PUT", f"{R}/pulls/5/merge", {"merge_method": "squash", "sha": SHA}) in fake.writes()
+    nudges = [b for b in fake.comments() if "nudge merge-base" in b]
+    if nudged and (with_file or nudged.startswith("files")):
+        assert not merged and len(nudges) == 1 and nudged in nudges[0]
+    else:
+        assert merged and not nudges
+
+
+def test_a_clashing_version_is_reported_as_a_version_not_a_component():
+    fake = FakeGitHub()
+    approved_pull(fake)
+    runs_on(fake, SHA, [])
+    components_file(fake)
+    stale_base(fake, ["images/claude-orchestrator/VERSION"], ["images/claude-orchestrator/VERSION"])
+    o, _ = make(fake, merge=True, settlePolls=0)
+    o.poll()
+    o.advance_merges()
+    assert [b for b in fake.comments() if "nudge merge-version" in b]
+    assert not [b for b in fake.comments() if "nudge merge-base" in b]
+
+
+def test_a_components_file_elsewhere_is_read_from_its_path():
+    fake = FakeGitHub()
+    approved_pull(fake)
+    runs_on(fake, SHA, [])
+    components_file(fake, {"components": {"docs": "^docs/"}}, path="ci/components.json")
+    stale_base(fake, ["docs/a.md"], ["docs/b.md"])
+    config = parse({"repositories": [{"repo": REPO, "namespace": "ns", "merge": True,
+                                      "componentsFile": "/ci/components.json"}], "dryRun": False, "settlePolls": 0})
+    assert config.repositories[0].components_file == "ci/components.json"
+    variables(fake)
+    o = Orchestrator(config, lambda repo: fake.client(), State(None), Clock(NOW), sleep=lambda seconds: None)
+    o.poll()
+    o.advance_merges()
+    assert not [w for w in fake.writes() if w[0] == "PUT"]
+    assert [b for b in fake.comments() if "nudge merge-base" in b and "component `docs`" in b]
+
+
+@pytest.mark.parametrize("bad", [
+    b"not json",
+    {"components": ["^a/"]},
+    {"components": {"a": "("}},
+    {"components": {"a": []}},
+    {"components": {"a": [1]}},
+    [],
+])
+def test_an_invalid_components_file_doesnt_merge(bad):
+    fake = FakeGitHub()
+    approved_pull(fake)
+    runs_on(fake, SHA, [])
+    components_file(fake, bad)
+    stale_base(fake, ["a/x"], ["b/y"])
+    o, clock = make(fake, merge=True, settlePolls=0)
+    o.poll()
+    o.advance_merges()
+    m = o.state.merges[f"{REPO}#5"]
+    assert m["phase"] == "merge" and not [w for w in fake.writes() if w[0] == "PUT"]
+    clock.now = m["give_up"] + 1
+    o.advance_merges()
+    assert m["phase"] == "failed" and not [w for w in fake.writes() if w[0] == "PUT"]
+    assert any("couldn't compare" in b and "merge-components.json" in b for b in fake.comments())
+
+
+def test_components_file_config():
+    assert parse({"repositories": [{"repo": REPO, "namespace": "ns"}]}).repositories[0].components_file == \
+        ".github/merge-components.json"
+    for bad in (1, ["a"], "../x.json"):
+        with pytest.raises(ValueError):
+            parse({"repositories": [{"repo": REPO, "namespace": "ns", "componentsFile": bad}]})
 
 
 def test_a_base_it_cant_compare_with_is_looked_at_again_then_fails_the_merge():
@@ -1375,3 +1516,19 @@ def test_runner_prefix_config():
     assert parse({"repositories": [], "runnerPrefix": "aws"}).runner_prefix == "aws"
     with pytest.raises(ValueError):
         parse({"repositories": [], "runnerPrefix": "not a prefix"})
+
+
+def test_this_repositorys_components_file_is_one_the_server_reads():
+    """.github/merge-components.json, bin/ci-merge-components.sh checks it is bin/ci-changes.sh's groups, issue #189."""
+    import os
+    path = os.path.join(os.path.dirname(__file__), "..", "..", "..", ".github", "merge-components.json")
+    with open(path, "rb") as f:
+        raw = f.read()
+    fake = FakeGitHub()
+    components_file(fake, raw)
+    o, _ = make(fake)
+    components = o.components(fake.client(), REPO, ".github/merge-components.json", "main")
+    assert {"claude_orchestrator", "arc_runner_image", "ci_scripts"} <= set(components)
+    assert any(r.search("images/claude-orchestrator/claude_orchestrator/orchestrator.py")
+               for r in components["claude_orchestrator"])
+    assert not any(r.search("README.md") for rs in components.values() for r in rs)

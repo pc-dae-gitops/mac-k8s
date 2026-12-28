@@ -101,6 +101,11 @@ config:
   # [VERSION, "*/VERSION"]. Before merging, a pull request that changes one its base branch has also changed since its
   # merge base isn't merged, as its version checks ran against a stale base, and the agent is asked to rebase it and
   # raise the version again, issue #182. [] turns that check off
+  # componentsFile is a JSON file in the repository, by default .github/merge-components.json, read from the base
+  # branch's head, {"components": {name: regex or [regex, ...]}}, that groups its files into components. Before
+  # merging, a pull request that changes a file, or a component's files, its base branch has also changed since its
+  # merge base isn't merged, as its checks ran without that change, and the agent is asked to rebase it, issue #189.
+  # Without the file only the files both changed count, "" turns that check off
   repositories: []
   # The recovery actions API, issue #136: the agent's cluster-action asks the server to restart a Deployment,
   # StatefulSet or DaemonSet, delete something Flux or a controller recreates, reconcile a Flux object, force a

@@ -102,6 +102,16 @@ open pull requests the agent opened:
      raise the version again, notes it on the issues it closes, and a human approves again. When the compare fails it
      looks again each merge poll, and gives up with a notice `mergeGiveUpMinutes` after the approval. The compare
      lists at most 300 files, so a version file changed among more on the base can go unnoticed
+   - before merging, also doesn't merge when the base branch has changed, since the pull request's merge base, a file
+     the pull request changes too, or a file of the same component, issue #189. Each side's checks can pass alone and
+     the combination fail, as #167 and #186 did. The components come from the repository's `componentsFile`, by
+     default `.github/merge-components.json`, read from the base branch's head:
+     `{"components": {"<name>": "<regex>" or ["<regex>", ...]}}`, Python regular expressions searched for in each
+     changed file's path. This repository's is `bin/ci-changes.sh`'s groups, which `bin/ci-merge-components.sh` checks
+     in CI and writes with `--write`. A repository without the file has only the files both sides changed checked, and
+     an invalid file stops merges, with a notice once `mergeGiveUpMinutes` pass. It posts a `nudge merge-base` asking
+     the agent to rebase, so its checks run again on the combined code, notes it on the issues it closes, and a human
+     approves again. A clashing version file is reported as `nudge merge-version` instead
    - squash-merges with the approved commit as the required head, then deletes the branch
    - watches the runs on the default branch and, when one fails, raises an issue labelled `claude` for the agent
    - reports the merge on the issue each closed issue was raised from, its `<!-- claude-origin -->` marker
@@ -346,7 +356,7 @@ The chart's `config` values become `/etc/claude-orchestrator/config.json`. The m
 | --- | --- | --- |
 | `dryRun` | `true` | Logs what it would do, without commenting, rerunning or merging. The session store works either way |
 | `runnerPrefix` | `local` | The `RUNNER_PREFIX` value that means this cluster, `local` for the kind cluster, `aws` for the EKS cluster's server. `""` is `local` too |
-| `repositories` | `[]` | `{repo, namespace, serviceAccount: claude-runner-sa, watch: true, merge: false, selfPaths: [], versionFiles: [VERSION, "*/VERSION"]}` for each repository. `namespace` is its Claude agent runner scale set's. `selfPaths`, path prefixes of the server's own release, raise a rollout check after a merge touching one. `versionFiles`, default `["VERSION", "*/VERSION"]`, glob patterns where `*` also matches `/`, of its image version files: a pull request changing one its base has also changed since its merge base isn't merged, issue #182, `[]` turns that off |
+| `repositories` | `[]` | `{repo, namespace, serviceAccount: claude-runner-sa, watch: true, merge: false, selfPaths: [], versionFiles: [VERSION, "*/VERSION"], componentsFile: .github/merge-components.json}` for each repository. `namespace` is its Claude agent runner scale set's. `selfPaths`, path prefixes of the server's own release, raise a rollout check after a merge touching one. `versionFiles`, default `["VERSION", "*/VERSION"]`, glob patterns where `*` also matches `/`, of its image version files: a pull request changing one its base has also changed since its merge base isn't merged, issue #182, `[]` turns that off. `componentsFile`, a JSON file in the repository grouping its files into components: a pull request changing a file, or a component's files, its base has also changed since its merge base isn't merged, issue #189. Without the file only the same files count, `""` turns that off |
 | `pollSeconds`, `mergePollSeconds` | `300`, `60` | How often it polls, and how often it moves merges in progress on |
 | `nudgeAfterMinutes`, `lookbackHours` | `15`, `72` | How long a comment can go unanswered, and how far back it looks |
 | `maxReruns`, `mergeWaitMinutes`, `mergeWatchMinutes` | `2`, `60`, `60` | As the merge job's inputs. `maxReruns` also caps the reruns of a queued run |

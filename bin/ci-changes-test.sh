@@ -2,7 +2,7 @@
 
 # Tests bin/ci-changes.sh on commits in a scratch git repository, checking its output for each kind of change.
 # Usage: bin/ci-changes-test.sh
-# Version: 1.16
+# Version: 1.17
 
 set -euo pipefail
 
@@ -105,6 +105,11 @@ expect "${base}" "${head}" "$(outputs false false false true false false false f
 
 base="${head}"
 head="$(commit bin/ci-changes.sh)"
+expect "${base}" "${head}" "$(outputs true true true true true true true false true true true true true)"
+
+# The orchestration server's merge components, bin/ci-merge-components.sh checks they are these groups, issue #189
+base="${head}"
+head="$(commit .github/merge-components.json)"
 expect "${base}" "${head}" "$(outputs true true true true true true true false true true true true true)"
 
 # The orchestration server, issue #118: its image is built, its chart only checked. The agent's session client is
