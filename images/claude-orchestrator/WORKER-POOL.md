@@ -1,11 +1,12 @@
 **Classification:** Internal
-**Document Status:** Draft v0.3
+**Document Status:** Draft v0.4
 **Review Status:** Unreviewed AI output
 
 # Design: the orchestrator schedules the Claude agent's runs
 
-Issue #174, raised from pc-dae-gitops/aws-eks-voters#328. This is a proposal for a human to review. Nothing in it is
-built yet.
+Issue #174, raised from pc-dae-gitops/aws-eks-voters#328. Paul Carlton accepted this design on #174
+([comment](https://github.com/pc-dae-gitops/mac-k8s/issues/174#issuecomment-8158183037)), with running runs asked to
+pause rather than cancelled, see "Pausing a run". Nothing in it is built yet. "Delivery" lists the steps.
 
 Draft v0.1 compared three options: a fixed pool of agent workers, a queue in the orchestrator that dispatches runs to
 the existing runner pods, and a queue that creates a pod per job. It recommended the second. On #174
@@ -20,7 +21,7 @@ the orchestrator manage the agents, and asked for more than v0.1 had:
 - Its rules live in a ConfigMap, and it rereads them when the ConfigMap changes, without a restart.
 - It takes the resources that are free into account.
 
-This version is the design for that. The options v0.1 compared are summarised in "Options considered" at the end.
+This version is the design for that, with Paul Carlton's decisions in "Decisions". The options v0.1 compared are summarised in "Options considered" at the end.
 
 ## The problem
 
@@ -69,7 +70,7 @@ orchestrator decides **when** each run starts, and whether it starts at all.
   alert, report)   seconds)                       │  cluster resources (read only)        │
                                                   │                                        │
                                                   ├── comments: acknowledgement, messages ─┤ new-comments
-                                                  └── cancels queued runs, frees slots <───┘ POST .../done
+                                                  └── asks runs to pause, frees slots <────┘ POST .../done
 ```
 
 1. An event starts a small **intake job** on the repository's general runners. It authorises the sender as
@@ -81,8 +82,9 @@ orchestrator decides **when** each run starts, and whether it starts at all.
 4. Its **scheduler** starts the highest priority item that may run when there is a free slot and enough free memory
    in the cluster. It starts the item with a `workflow_dispatch` of the repository's agent workflow.
 5. While a run goes, the orchestrator **passes it messages** as marked comments, which the agent reads with
-   `new-comments`. It **cancels** runs that are no longer needed, or that are waiting in GitHub's queue ahead of more
-   important ones.
+   `new-comments`. It **asks a running run to pause** when more important work needs its slot. The run stops at a
+   clean point and resumes later from its saved session. It **cancels** only runs still waiting in GitHub's queue for a
+   runner, which haven't started.
 6. The run tells the orchestrator when it ends, and the orchestrator frees the slot and starts the next item.
 
 ## Intake
@@ -106,7 +108,7 @@ orchestrator decides **when** each run starts, and whether it starts at all.
   repository managed by the other cluster's server, see `RUNNER_PREFIX`, and the job fails, so it shows.
 - **When the orchestrator doesn't answer**, after three tries over a minute, the job falls back to starting the agent
   job directly, as today, and writes a warning. An outage of the orchestrator then never stops the agent, but it
-  doesn't limit the runs either. `fallback: direct | fail` in the rules chooses this, see "Decisions for a human".
+  doesn't limit the runs either. `fallback: direct | fail` in the rules chooses this, `direct` by decision 4, see "Decisions".
 
 ## Items and the queue
 
@@ -118,6 +120,8 @@ An **item** is an issue or pull request with events waiting for the agent. It ha
 | `held` | A duplicate or related item is being worked on, see "Duplicates and related items" |
 | `dispatched` | The orchestrator has started the agent workflow, and its job is waiting for a runner |
 | `running` | The agent job has started |
+| `pausing` | The orchestrator has asked the run to pause, see "Pausing a run". It keeps its slot until the run ends |
+| `paused` | The run paused cleanly. The item is back in the queue at its old place, and its next run resumes the session |
 | `done` | The run ended, and there are no new events since it started |
 
 - **Events join their item.** A new event for a `queued` or `held` item joins it, and the item takes the higher of the
@@ -194,9 +198,12 @@ duplicates:
 related:
   - pull-request-closes-issue   # an agent's pull request and the issue it closes are one unit
   - claude-origin               # an issue raised from another is related to its origin
-cancel:
-  queuedRuns: true           # cancel a dispatched run still waiting for a runner when a higher priority item needs its slot
-  runningRuns: whenClosed    # never, or whenClosed: the item was closed, e.g. the alert resolved, before the run did anything
+preempt:
+  cancelQueuedRuns: true     # cancel a dispatched run still waiting for a runner when a higher priority item needs its slot
+  pauseRunningRuns: true     # ask a running run of a lower class to pause cleanly, it resumes later from its session
+  pauseGraceMinutes: 20      # how long to wait for a run to pause before asking another one
+  maxPausesPerItem: 2        # an item paused this often isn't asked again, so it can't be starved
+  whenClosed: finish         # an item closed while its run goes, e.g. the alert resolved: ask the run to finish up
 fallback: direct             # when the intake job can't reach the orchestrator: direct or fail
 acknowledge: true            # post the acknowledgement comment
 ```
@@ -223,17 +230,42 @@ The agent workflow gets a `workflow_dispatch` trigger. The `claude-agent` action
 and the events from those inputs, rather than from the event payload, when it was dispatched. Its last step calls
 `POST /v1/events/<owner>/<repo>/<number>/done` with the run ID, as `agent-session` already calls the session store.
 
-### Cancelling
+### Cancelling a run that hasn't started
 
-- **A dispatched run still waiting for a runner**, when a higher priority item is waiting for its slot and
-  `cancel.queuedRuns` is on: the orchestrator cancels the run and puts its item back in the queue, ahead of others in
-  its class. Nothing is lost, because the agent hadn't started.
-- **A running run**, only when `cancel.runningRuns: whenClosed` and its item was closed before the agent did anything.
-  For example, an alert issue that the alert workflow closed because the alert resolved, with no branch pushed and no
-  comment posted yet. A run that has started work is never cancelled for priority. Stopping an agent part way through
-  a change can leave a branch half pushed or a comment unanswered, and the run ends on its own within
-  `timeout-minutes`.
-- Each cancel edits the item's acknowledgement comment to say why.
+A dispatched run still waiting for a runner, when a higher priority item is waiting for its slot and
+`preempt.cancelQueuedRuns` is on: the orchestrator cancels the run and puts its item back in the queue, ahead of others
+in its class. Nothing is lost, because the agent hadn't started. This is the only run the orchestrator cancels.
+
+### Pausing a run
+
+The orchestrator never cancels a run that has started. Stopping an agent part way through a change can leave a branch
+half pushed or a comment unanswered. Instead, as Paul Carlton asked, it asks the run to pause, and the agent decides
+when it is safe to stop.
+
+1. **When.** A higher priority item has waited for a slot, or for memory, for a tick, `preempt.pauseRunningRuns` is
+   on, and a run of a lower class is going. It picks the run of the lowest class, and of those the one that started
+   last. It never asks a `finishing` run, a run already `pausing`, or one whose item has paused `maxPausesPerItem`
+   times.
+2. **The request.** A message comment on the run's item, marked `<!-- claude-orchestrator: message pause -->`, naming
+   the item that needs the slot. The item goes to `pausing` and its acknowledgement comment says so.
+3. **The agent pauses cleanly.** It sees the request the next time it runs `new-comments`, or while `wait-checks`
+   polls, which then exits as it does for a human's comment. It finishes the step it is on, then:
+   - commits and pushes its work in progress to its branch, with `[skip ci]` in the commit message, so the push
+     doesn't start CI runs that would take the memory it is freeing
+   - posts a comment on the item saying what it has done and what is left, so a human can follow it
+   - ends the run. The run's last steps save its Claude Code session, as they do now, and call `done` with
+     `paused: true`. The status comment says the run paused and will resume.
+4. **It resumes.** The item goes back in the queue at the place it had, with its class and the time of its oldest
+   event, so it runs again as soon as the work that pushed it out allows. The next run resumes the saved session, as
+   resumed runs do now, checks out its branch and carries on.
+5. **If it doesn't pause** within `pauseGraceMinutes`, e.g. it is in a long build, the orchestrator leaves it. It
+   doesn't cancel it, and it asks the next candidate, if there is one. The run still ends within `timeout-minutes`.
+
+**An item closed while its run goes**, e.g. the alert workflow closed an alert issue because the alert resolved: with
+`preempt.whenClosed: finish`, the orchestrator sends a message saying so, and the agent finishes up, e.g. confirms the
+alert cleared and stops, rather than being cancelled.
+
+Each pause request and cancel edits the item's acknowledgement comment to say why.
 
 ## Resources
 
@@ -271,12 +303,14 @@ mention the trigger phrase, so they don't start runs.
 
 - **`new-comments` prints them**, as it does the agents' reports. It doesn't today: it skips bot comments other than
   the reviewer's and the reports. So the agent reads them between steps and while `wait-checks` polls.
-- **They are for:** a new event on a related or duplicate item ("alert #412 fired for the same pod, treat it as the
+- **They are for:** a request to pause, see "Pausing a run", a new event on a related or duplicate item ("alert #412 fired for the same pod, treat it as the
   same cause"), a change of state the run should know about ("this issue was closed by the alert workflow, the alert
   has resolved"), and resource pressure ("CD for your merged fix is waiting for memory, don't start an image build
   now").
-- **The agent policy** gets a rule for them: act on them as on an agent's report, and answer a human's comment that
-  one points to as usual.
+- **`wait-checks` exits for them**, with its exit code for new comments, 4, so a pause request reaches a run that is
+  waiting for CI, where most runs spend their longest waits.
+- **The agent policy** gets a rule for them: act on them as on an agent's report, pause cleanly when asked, and answer
+  a human's comment that one points to as usual.
 
 ## The acknowledgement comment
 
@@ -286,7 +320,8 @@ event arrives and edits it after that, so it doesn't add a comment for every eve
 > Received [a comment by `paul-carlton`](#). Queued: class human, 1 ahead of it, 2 of 2 slots in use. Waiting for
 > memory: 1.1Gi free, a run needs 1.5Gi and 1.5Gi is kept for CD and CI.
 
-It then says `dispatched` with the run's link, `held` with the item it waits for, or `cancelled` and why. The agent's
+It then says `dispatched` with the run's link, `held` with the item it waits for, `pausing` or `paused` and for
+which item, or `cancelled` and why. The agent's
 own status comment, with the run's log, is unchanged. Edits notify nobody, which is right for a progress note. Anything
 a human must act on still goes in a new comment.
 
@@ -296,7 +331,7 @@ a human must act on still goes in a new comment.
 - **`GET /v1/queue`**, in the cluster, lists the items, their state and why each waits, for `kubectl port-forward` and
   for the agent when it triages an alert about the runners.
 - **Metrics** on `/metrics`, for the cluster's Prometheus: items by state and class, slots in use, free memory as the
-  orchestrator sees it, dispatches, cancels, the rules' hash and whether the last reload was refused. A Grafana panel
+  orchestrator sees it, dispatches, pause requests and how long runs took to pause, cancels, the rules' hash and whether the last reload was refused. A Grafana panel
   in the observability repository can show them, as a separate issue there.
 
 ## What stays the same
@@ -310,7 +345,7 @@ a human must act on still goes in a new comment.
 
 ## What the orchestrator needs
 
-- **Its GitHub App** needs Actions read and write on each repository, to dispatch and cancel runs. It already has
+- **Its GitHub App** needs Actions read and write on each repository, to dispatch runs and cancel those that haven't started. It already has
   Issues and Pull requests write, for its comments.
 - **Its ClusterRole** gets `get`, `list` and `watch` on `nodes` and `pods`.
 - **Its NetworkPolicy** lets the general runners' namespaces reach the events API.
@@ -353,22 +388,29 @@ input on `claude-agent.yaml`. pc-dae-gitops/aws-eks-voters goes first, as it has
 4. **Resources.** The nodes and pods RBAC and the memory check.
 5. **Duplicates and related items.**
 6. **Messages to the agent's runs**, with the `new-comments` and agent policy changes.
-7. **Cancelling.**
+7. **Pausing and cancelling.** The pause request and the `paused` state, the `new-comments` and `wait-checks`
+   changes, the agent policy's rule to pause cleanly, the status comment's paused outcome, and cancelling runs that
+   haven't started.
 8. **Metrics and `GET /v1/queue`**, and an issue on the observability repository for the panel.
 
 The nudges and queued-run reruns are kept until step 3 is on for every repository, then removed. Rollback at any step
 is `queue: false`, and the agent starts directly, as today.
 
-## Decisions for a human
+## Decisions
 
-1. **The design as a whole**, so that its steps can be raised as issues.
-2. **The default rules** above: the classes and their order, `slots: 2`, `alert: 1`, the memory reserve and the
-   ageing time.
-3. **Cancelling running runs**: never, or only when the item closed before the run did anything (suggested).
-4. **When the orchestrator doesn't answer**: start the run directly (suggested), or fail the intake job and leave the
-   event for a human.
-5. **Duplicates of alerts**: `hold` them (suggested), or `merge` them and let the alert workflow close them.
-6. **Whether the Claude reviewer's runs go through the same queue**, and in which class. Suggested: yes, in `agents`.
+Paul Carlton answered the questions v0.2 asked on #174
+([comment](https://github.com/pc-dae-gitops/mac-k8s/issues/174#issuecomment-8158183037)): "This is ok", with a change
+to the third.
+
+1. **The design as a whole**: accepted, so its steps can be raised as issues.
+2. **The default rules**: as above, the classes and their order, `slots: 2`, `alert: 1`, a 1536Mi memory reserve and
+   30 minutes of ageing.
+3. **Running runs are never cancelled.** The orchestrator asks them to pause cleanly, and they resume from their saved
+   session, see "Pausing a run". This replaces v0.2's suggestion to cancel a run whose item closed before it did
+   anything.
+4. **When the orchestrator doesn't answer**, the intake job starts the run directly, `fallback: direct`.
+5. **Duplicates of alerts** are held, `action: hold`.
+6. **The Claude reviewer's runs** go through the same queue, in the `agents` class.
 
 ## Options considered
 
@@ -395,8 +437,8 @@ is option 3 with its memory held while idle.
 | AI Model | Claude Opus 5.5 (`claude-opus-5-5`) |
 | AI Platform | Claude Code, through claude-code-action in GitHub Actions |
 | Human Accountable | Paul Carlton |
-| Date of Generation | 28 December 2026, updated the same day for Paul Carlton's choice of design, and for pull request #178 |
-| Document Status | Draft v0.3 |
+| Date of Generation | 28 December 2026, updated the same day for Paul Carlton's choice of design, for pull request #178, and for his decisions |
+| Document Status | Draft v0.4 |
 | Review Status | Unreviewed AI output |
 | Classification | Internal |
 | Intended Audience and Distribution Scope | The maintainers of pc-dae-gitops/mac-k8s and its configuration repositories |
@@ -408,6 +450,7 @@ is option 3 with its memory held while idle.
 | Ref | Title | Type | Author/Source | Date | Classification | How Used |
 | --- | --- | --- | --- | --- | --- | --- |
 | IDR-001 | Paul Carlton's comment on issue #174, choosing an orchestrator that manages the Claude agents | Conversation | pc-dae-gitops/mac-k8s, Paul Carlton | 28 December 2026 | Internal | The design's requirements: intake, acknowledgement, starting and cancelling runs, duplicates, messages, rules in a reloaded ConfigMap and resource awareness |
+| IDR-012 | Paul Carlton's comment on issue #174, accepting the design and asking for runs to be paused rather than cancelled | Conversation | pc-dae-gitops/mac-k8s, Paul Carlton | 28 December 2026 | Internal | The decisions, and the design of pausing a run |
 | IDR-002 | Issue #174, Design: a fixed pool of Claude agent workers fed by a queue, instead of a runner pod per run | Conversation | pc-dae-gitops/mac-k8s, the Claude agent, for pc-dae-gitops/aws-eks-voters#328 | 28 December 2026 | Internal | The questions the design answers |
 | IDR-003 | pc-dae-gitops/aws-eks-voters#328 and its comments, including Paul Carlton's proposal of a Claude server StatefulSet | Conversation | pc-dae-gitops/aws-eks-voters, Paul Carlton and the Claude agent | 28 December 2026 | Internal | The problem, its evidence, the goal of stable, capped memory use and prioritised work |
 | IDR-004 | Issue #173, Run alert-triggered Claude agent runs one at a time per cluster, without dropping alerts | Conversation | pc-dae-gitops/mac-k8s, the Claude agent | 28 December 2026 | Internal | Why a workflow `concurrency` group drops events, and the alert class's limit |
