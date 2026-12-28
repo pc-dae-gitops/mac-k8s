@@ -1542,9 +1542,10 @@ send issue_comment "${work}/ev-comment.json" && [[ "$(outcome)" == fallback ]] |
     fail "send-event: a 404 isn't a fallback: $(outcome)"
 rm -f "${EVENTS}/status"
 # No server, no URL, no token, and an event that isn't for an issue or pull request
-send issue_comment "${work}/ev-comment.json" CLAUDE_ORCHESTRATOR_EVENTS_URL=http://127.0.0.1:1 CLAUDE_INTAKE_TRIES=2 &&
-    [[ "$(outcome)" == fallback ]] && grep -q 'Try 2 of 2' "${work}/send.out" ||
+if ! send issue_comment "${work}/ev-comment.json" CLAUDE_ORCHESTRATOR_EVENTS_URL=http://127.0.0.1:1 CLAUDE_INTAKE_TRIES=2 ||
+    [[ "$(outcome)" != fallback ]] || ! grep -q 'Try 2 of 2' "${work}/send.out"; then
     fail "send-event: a server that doesn't answer isn't tried twice, then a fallback: $(cat "${work}/send.out")"
+fi
 before="$(wc -l < "${EVENTS}/log")"
 send issue_comment "${work}/ev-comment.json" CLAUDE_ORCHESTRATOR_EVENTS_URL= && [[ "$(outcome)" == fallback ]] ||
     fail "send-event: no URL isn't a fallback"
@@ -1558,6 +1559,7 @@ kill "${events_pid}" 2> /dev/null || true
 wait "${events_pid}" 2> /dev/null || true
 # The token is never in curl's arguments, where other processes can read it
 grep -q 'Bearer \$' "${SEND}" && fail "send-event: puts the token in curl's arguments"
+# shellcheck disable=SC2016 # the literal command in action.yml
 grep -qF '"${GITHUB_ACTION_PATH}/send-event"' "${ROOT_DIR}/.github/actions/claude-intake/action.yml" ||
     fail "claude-intake/action.yml doesn't run send-event"
 
