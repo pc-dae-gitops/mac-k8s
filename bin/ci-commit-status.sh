@@ -12,9 +12,11 @@
 #   of the repository the Provider posts to, and not the token, which Flux would use instead, when Vault has the App
 # - checks bin/secrets.sh writes the App to github-repo-write-token, and Flux's and the namespaces' Vault policies,
 #   bin/lib.sh, read it
+# - builds the apps ResourceSet with an app that has a secret of each kind, and checks a deploy-apps.sh secret and an
+#   { external: true } one get ExternalSecrets reading the right Vault paths, and a { pushed: true } one gets none
 # Needs Go, kubectl, yq and jq, installs kubeconform, flux-operator and shellcheck with bin/ci-tools.sh.
 # Usage: bin/ci-commit-status.sh
-# Version: 1.0
+# Version: 1.1
 
 set -euo pipefail
 
@@ -148,6 +150,37 @@ while IFS= read -r provider; do
 done <"${work}/providers.json"
 echo "Checked ${checked} Providers' ExternalSecrets"
 [[ "${checked}" -gt 0 ]] || fail "found no github Providers"
+
+echo "--- The apps' secrets' ExternalSecrets"
+cat >"${work}/secrets-inputs.yaml" <<'EOF'
+- apps:
+    - name: grafana
+      namespace: grafana
+      secrets:
+        grafana-admin:
+          admin-user: admin
+        apps/shared/External-Token: { external: true }
+        claude-grafana-viewer-token: { pushed: true }
+EOF
+if flux-operator build rset -f "${ROOT_DIR}/local-cluster/resourcesets/apps.yaml" --inputs-from "${work}/secrets-inputs.yaml" \
+    >"${work}/secrets-build.yaml"; then
+    # <ExternalSecret name> <its Vault key>, and the commit status Provider's, the ${...} is Flux's variable, not the
+    # shell's
+    # shellcheck disable=SC2016
+    want='external-token apps/shared/External-Token
+grafana-admin ${vaultSecretsPrefix:=}apps/grafana/grafana-admin
+grafana-source-status ${vaultSecretsPrefix:=}github-repo-write-token'
+    got="$(yq --no-doc 'select(.kind == "ExternalSecret" and .metadata.namespace == "grafana") |
+        .metadata.name + " " + .spec.dataFrom[0].extract.key' "${work}/secrets-build.yaml" | sort)"
+    [[ "${got}" == "${want}" ]] || fail "the grafana app's ExternalSecrets, expected:
+${want}
+got:
+${got}"
+    ! grep -q "claude-grafana-viewer-token" "${work}/secrets-build.yaml" ||
+        fail "the pushed secret, claude-grafana-viewer-token, is in the ResourceSet's objects"
+else
+    fail "flux-operator build local-cluster/resourcesets/apps.yaml with each kind of secret"
+fi
 
 echo "--- bin/secrets.sh and the Vault policies"
 for field in githubAppID githubAppPrivateKey; do

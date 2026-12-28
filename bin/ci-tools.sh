@@ -10,9 +10,11 @@
 # bin/ci-commit-status.sh, which builds the apps ResourceSet with it, checked against the release's checksums.
 # envtest is controller-tools' build of kube-apiserver and etcd, at the kind cluster's Kubernetes version, into
 # ~/.local/envtest/<version>, for bin/test/claude-orchestrator-admission-test.sh, checked against the release's SHA-512.
+# vault is HashiCorp Vault, the version the kind cluster runs, for bin/test/deploy-apps-vault-test.sh, which runs a dev
+# server, checked against the release's SHA256SUMS.
 # Usage: bin/ci-tools.sh <tool>... (kubeconform, hadolint, actionlint, shellcheck, mcp-grafana, registry, tofu,
-# flux-operator, envtest)
-# Version: 1.6
+# flux-operator, envtest, vault)
+# Version: 1.7
 
 set -euo pipefail
 
@@ -24,6 +26,7 @@ REGISTRY_VERSION="${REGISTRY_VERSION:-2.8.3}"
 TOFU_VERSION="${TOFU_VERSION:-1.13.12}"
 FLUX_OPERATOR_VERSION="${FLUX_OPERATOR_VERSION:-0.65.0}"
 ENVTEST_VERSION="${ENVTEST_VERSION:-1.37.0}"
+VAULT_VERSION="${VAULT_VERSION:-1.18.1}"
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." &>/dev/null && pwd)"
 function image_arg() {
@@ -105,6 +108,14 @@ for tool in "$@"; do
             mkdir -p "${HOME}/.local/envtest/${ENVTEST_VERSION}"
             install -m 755 "${tmp}/controller-tools/envtest/kube-apiserver" "${tmp}/controller-tools/envtest/etcd" \
                 "${tmp}/controller-tools/envtest/kubectl" "${HOME}/.local/envtest/${ENVTEST_VERSION}/" ;;
+        vault)
+            archive="vault_${VAULT_VERSION}_linux_${arch}.zip"
+            base="https://releases.hashicorp.com/vault/${VAULT_VERSION}"
+            curl -fsSL -o "${tmp}/${archive}" "${base}/${archive}"
+            curl -fsSL -o "${tmp}/SHA256SUMS" "${base}/vault_${VAULT_VERSION}_SHA256SUMS"
+            (cd "${tmp}" && grep " ${archive}\$" SHA256SUMS | sha256sum -c --quiet -)
+            python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extract("vault", sys.argv[2])' "${tmp}/${archive}" "${tmp}"
+            install -m 755 "${tmp}/vault" "${BIN_DIR}/vault" ;;
         *) echo "unknown tool: ${tool}" >&2; exit 1 ;;
     esac
 done
