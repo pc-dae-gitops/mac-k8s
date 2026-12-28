@@ -800,11 +800,196 @@ def test_approval_waits_for_the_agents_run_on_the_issue():
     o.poll()
     m = o.state.merges[f"{REPO}#5"]
     assert m["phase"] == "agent"
+    # Past mergeWaitMinutes, one notice that it is still waiting, issue #165
     clock.now += 3601
     o.advance_merges()
-    assert m["phase"] == "failed"
+    o.advance_merges()
+    assert m["phase"] == "agent"
     [body] = fake.comments()
-    assert "the Claude agent was still working on it" in body and "@claude" not in body
+    assert body.startswith("<!-- claude-orchestrator: merge waiting -->")
+    assert "the Claude agent is still working on it" in body and "@claude" not in body
+    # Past mergeGiveUpMinutes it gives up, until the agent finishes
+    clock.now = NOW + 360 * 60 + 1
+    o.advance_merges()
+    assert m["phase"] == "failed" and m["timed_out"]
+    assert "the Claude agent was still working on it" in fake.comments()[-1]
+
+
+def queued_ci(status_="queued", conclusion=None):
+    return run(200, status_=status_, conclusion=conclusion, name="Claude reviewer", event="pull_request",
+               path=".github/workflows/claude-review.yaml", workflow_id=2)
+
+
+def test_runs_queued_past_merge_wait_minutes_get_a_notice_and_merge_once_they_pass():
+    fake = FakeGitHub()
+    approved_pull(fake)
+    runs_on(fake, SHA, [queued_ci()])
+    fake.replace("PUT", f"{R}/pulls/5/merge", {"sha": MERGE_SHA, "merged": True})
+    o, clock = make(fake, merge=True)
+    o.poll()
+    m = o.state.merges[f"{REPO}#5"]
+    assert m["phase"] == "checks"
+    clock.now += 61 * 60
+    o.advance_merges()
+    o.advance_merges()
+    assert m["phase"] == "checks"
+    [body] = fake.comments()
+    assert body.startswith("<!-- claude-orchestrator: merge waiting -->")
+    assert "still going" in body and "Claude reviewer" in body and "no new approval" in body
+    # Nothing on the closed issue, waiting isn't a failure
+    assert not [w for w in fake.writes() if w[1] == f"{R}/issues/1/comments"]
+
+    runs_on(fake, SHA, [queued_ci("completed", "success")])
+    o.advance_merges()
+    o.advance_merges()
+    assert ("PUT", f"{R}/pulls/5/merge", {"merge_method": "squash", "sha": SHA}) in fake.writes()
+    assert m["phase"] == "watch"
+
+
+def test_a_merge_that_gave_up_waiting_merges_once_its_runs_pass_without_a_new_approval():
+    fake = FakeGitHub()
+    approved_pull(fake)
+    runs_on(fake, SHA, [queued_ci("in_progress")])
+    fake.replace("PUT", f"{R}/pulls/5/merge", {"sha": MERGE_SHA, "merged": True})
+    o, clock = make(fake, merge=True)
+    o.poll()
+    m = o.state.merges[f"{REPO}#5"]
+    clock.now = NOW + 361 * 60
+    o.advance_merges()
+    assert m["phase"] == "failed" and m["timed_out"]
+    gave_up = fake.comments()[-1]
+    assert "360 minutes after the approval" in gave_up and "still merges it once they have passed" in gave_up
+
+    # Still going, it keeps looking
+    o.advance_merges()
+    assert m["phase"] == "failed" and m["timed_out"]
+    runs_on(fake, SHA, [queued_ci("completed", "success")])
+    o.advance_merges()  # passed once, it must stay passed on the next poll
+    assert m["phase"] == "failed" and not [w for w in fake.writes() if w[0] == "PUT"]
+    o.advance_merges()
+    assert ("PUT", f"{R}/pulls/5/merge", {"merge_method": "squash", "sha": SHA}) in fake.writes()
+    assert m["phase"] == "watch" and not m["timed_out"]
+    # The approval's poll doesn't start it again
+    o.poll()
+    assert [w[0] for w in fake.writes()].count("PUT") == 1
+
+
+def test_a_merge_that_gave_up_isnt_resumed_once_its_approval_is_dismissed():
+    fake = FakeGitHub()
+    approved_pull(fake)
+    runs_on(fake, SHA, [queued_ci("in_progress")])
+    o, clock = make(fake, merge=True)
+    o.poll()
+    m = o.state.merges[f"{REPO}#5"]
+    clock.now = NOW + 361 * 60
+    o.advance_merges()
+    assert m["timed_out"]
+    fake.replace("GET", f"{R}/pulls/5/reviews", [
+        {"id": 70, "user": user("human"), "state": "DISMISSED", "commit_id": SHA, "body": ""}])
+    runs_on(fake, SHA, [queued_ci("completed", "success")])
+    o.advance_merges()
+    o.advance_merges()
+    assert m["phase"] == "failed" and not m["timed_out"]
+    assert not [w for w in fake.writes() if w[0] == "PUT"]
+
+
+def test_a_merge_that_gave_up_whose_run_then_fails_nudges_the_agent():
+    fake = FakeGitHub()
+    approved_pull(fake)
+    runs_on(fake, SHA, [queued_ci("in_progress")])
+    o, clock = make(fake, merge=True)
+    o.poll()
+    m = o.state.merges[f"{REPO}#5"]
+    clock.now = NOW + 361 * 60
+    o.advance_merges()
+    runs_on(fake, SHA, [queued_ci("completed", "failure")])
+    o.advance_merges()
+    assert m["phase"] == "failed" and not m["timed_out"]
+    assert nudges(fake)[-1].startswith(f"<!-- claude-orchestrator: nudge merge-checks {SHA} -->")
+    assert not [w for w in fake.writes() if w[0] == "PUT"]
+
+
+def test_a_failed_run_still_fails_the_merge_at_once():
+    fake = FakeGitHub()
+    approved_pull(fake)
+    runs_on(fake, SHA, [queued_ci("completed", "failure")])
+    fake.replace("GET", f"{R}/actions/runs/200/jobs", {"jobs": []})
+    o, clock = make(fake, merge=True)
+    o.poll()
+    m = o.state.merges[f"{REPO}#5"]
+    assert m["phase"] == "failed" and not m["timed_out"]
+    assert nudges(fake)[0].startswith(f"<!-- claude-orchestrator: nudge merge-checks {SHA} -->")
+    # Not resumed, it failed, not timed out
+    runs_on(fake, SHA, [queued_ci("completed", "success")])
+    o.advance_merges()
+    o.advance_merges()
+    assert not [w for w in fake.writes() if w[0] == "PUT"]
+
+
+def self_merge(fake, files, self_paths):
+    approved_pull(fake, closes=())
+    runs_on(fake, SHA, [])
+    fake.replace("PUT", f"{R}/pulls/5/merge", {"sha": MERGE_SHA, "merged": True})
+    fake.replace("GET", f"{R}/pulls/5/files", [{"filename": f} for f in files])
+    fake.replace("POST", f"{R}/issues", {"number": 9, "html_url": f"https://github.com/{REPO}/issues/9"})
+    config = parse({"repositories": [{"repo": REPO, "namespace": "claude-example-repository", "merge": True,
+                                      "selfPaths": self_paths}], "dryRun": False, "settlePolls": 0})
+    variables(fake)
+    clock = Clock(NOW)
+    o = Orchestrator(config, lambda repo: fake.client(), State(None), clock, sleep=lambda seconds: None)
+    o.poll()
+    o.advance_merges()
+    runs_on(fake, MERGE_SHA, [run(300, name="CD", event="push", workflow_id=3)])
+    o.advance_merges()
+    o.advance_merges()
+    assert o.state.merges[f"{REPO}#5"]["phase"] == "done"
+    return o
+
+
+def test_a_merge_touching_the_orchestrators_own_release_raises_a_rollout_check():
+    fake = FakeGitHub()
+    o = self_merge(fake, ["README.md", "local-cluster/apps/claude-orchestrator/chart/values.yaml"],
+                   ["local-cluster/apps/claude-orchestrator/", "images/claude-orchestrator"])
+    [(_, _, created)] = [w for w in fake.writes() if w[:2] == ("POST", f"{R}/issues")]
+    assert created["title"] == "Verify the Claude orchestrator's rollout after merging #5"
+    assert "`local-cluster/apps/claude-orchestrator/chart/values.yaml`" in created["body"]
+    assert "README.md" not in created["body"] and "@claude" not in created["body"]
+    assert f"<!-- claude-rollout-check: {REPO}#5 -->" in created["body"]
+    assert ("POST", f"{R}/issues/9/labels", {"labels": ["claude"]}) in fake.writes()
+    assert any(b.startswith("<!-- claude-orchestrator: merge rollout -->") and "issues/9" in b
+               for b in fake.comments())
+    # Once only
+    o.verify_rollout(fake.client(), o.state.merges[f"{REPO}#5"])
+    assert len([w for w in fake.writes() if w[:2] == ("POST", f"{R}/issues")]) == 1
+
+
+@pytest.mark.parametrize("files, self_paths", [
+    (["images/claude-orchestrator-other/x"], ["images/claude-orchestrator"]),
+    (["local-cluster/apps/claude-orchestrator/chart/values.yaml"], []),
+])
+def test_a_merge_not_touching_a_self_path_raises_no_rollout_check(files, self_paths):
+    fake = FakeGitHub()
+    self_merge(fake, files, self_paths)
+    assert not [w for w in fake.writes() if w[:2] == ("POST", f"{R}/issues")]
+
+
+@pytest.mark.parametrize("bad", [
+    {"mergeGiveUpMinutes": 30},
+    {"mergeGiveUpMinutes": 0},
+    {"mergeWaitMinutes": "60"},
+    {"repositories": [{"repo": REPO, "namespace": "ns", "selfPaths": "charts/x"}]},
+    {"repositories": [{"repo": REPO, "namespace": "ns", "selfPaths": [""]}]},
+])
+def test_config_rejects_bad_merge_wait_values(bad):
+    data = {"repositories": [{"repo": REPO, "namespace": "ns"}], **bad}
+    with pytest.raises(ValueError):
+        parse(data)
+
+
+def test_merge_wait_config_defaults():
+    c = parse({"repositories": [{"repo": REPO, "namespace": "ns", "selfPaths": ["/charts/x/"]}]})
+    assert (c.merge_wait_minutes, c.merge_give_up_minutes) == (60, 360)
+    assert c.repositories[0].self_paths == ["charts/x/"]
 
 
 def test_a_changed_head_isnt_merged():

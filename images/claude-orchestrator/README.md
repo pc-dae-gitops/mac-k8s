@@ -99,6 +99,17 @@ open pull requests the agent opened:
    - watches the runs on the default branch and, when one fails, raises an issue labelled `claude` for the agent
    - reports the merge on the issue each closed issue was raised from, its `<!-- claude-origin -->` marker
    When a check still fails after reruns, it nudges the agent on the pull request.
+   - When the agent's runs or the workflow runs are still queued or in progress `mergeWaitMinutes` after the approval,
+     e.g. while the runners are busy, it posts one `merge waiting` notice and keeps waiting, issue #165. It gives up
+     only when they are still going `mergeGiveUpMinutes` after the approval. Even then, while the pull request is open
+     at the approved commit and the approval hasn't been dismissed or replaced, it looks again each merge poll, and
+     merges once the agent has finished and every run has passed, on two polls in a row, with no new approval. A run
+     that fails meanwhile nudges the agent, as above.
+   - When the merged pull request touched one of the repository's `selfPaths`, the server's own release, it raises an
+     issue labelled `claude` once the merge's runs are watched, asking the agent to check the new server rolled out:
+     its HelmRelease is `Ready`, its pod runs the new image, its startup log lines are there, and the merges in
+     progress before the restart carry on. So an agent, not only the server that may just have been replaced, confirms
+     the new one works.
 4. **A pull request with merge conflicts, for a repository with `watch` on.** This is a pull request from the agent's
    `claude/` branches, approved or not, that GitHub reports `mergeable: false` for, i.e. `CONFLICTING`.
    - When GitHub is still working it out, `mergeable: null`, i.e. `UNKNOWN`, it looks again on the next poll.
@@ -273,10 +284,11 @@ The chart's `config` values become `/etc/claude-orchestrator/config.json`. The m
 | --- | --- | --- |
 | `dryRun` | `true` | Logs what it would do, without commenting, rerunning or merging. The session store works either way |
 | `runnerPrefix` | `local` | The `RUNNER_PREFIX` value that means this cluster, `local` for the kind cluster, `aws` for the EKS cluster's server. `""` is `local` too |
-| `repositories` | `[]` | `{repo, namespace, serviceAccount: claude-runner-sa, watch: true, merge: false}` for each repository. `namespace` is its Claude agent runner scale set's |
+| `repositories` | `[]` | `{repo, namespace, serviceAccount: claude-runner-sa, watch: true, merge: false, selfPaths: []}` for each repository. `namespace` is its Claude agent runner scale set's. `selfPaths`, path prefixes of the server's own release, raise a rollout check after a merge touching one |
 | `pollSeconds`, `mergePollSeconds` | `300`, `60` | How often it polls, and how often it moves merges in progress on |
 | `nudgeAfterMinutes`, `lookbackHours` | `15`, `72` | How long a comment can go unanswered, and how far back it looks |
 | `maxReruns`, `mergeWaitMinutes`, `mergeWatchMinutes` | `2`, `60`, `60` | As the merge job's inputs. `maxReruns` also caps the reruns of a queued run |
+| `mergeGiveUpMinutes` | `360` | How long after an approval runs still going make it give up waiting, at least `mergeWaitMinutes`. Past `mergeWaitMinutes` it only posts a notice. A merge that gave up still merges once its runs pass |
 | `queuedRerunMinutes` | `10` | How long the agent's run for an unanswered comment can have a job queued before it is cancelled and rerun. `0` turns it off |
 | `alertLabel`, `alertRenudgeMinutes`, `alertRenudgeMax` | `alert`, `60`, `3` | Alert issues still firing this long after the agent answered are nudged, up to this many times per issue, then a notice asks a human to look. `alertRenudgeMax: 0` turns it off |
 | `actions.enabled`, `actions.dryRun` | `false`, `true` | The recovery actions API, and whether it only says what it would do |
