@@ -25,8 +25,8 @@
 # access has approved them, the default branch's ruleset requires the approval, and every workflow run on the approved
 # commit has passed, then watches the workflow runs the merge starts and raises an issue for the agent when one fails.
 # Only people who can write to the repository, the agents of the other repositories, their reports on the issues they
-# raised issues from, and the Claude reviewer can start it, the authorise job checks, it can read the cluster its runner
-# is in.
+# raised issues from, and the Claude reviewer can start it, the intake job checks, it can read the cluster its runner
+# is in. With queue: true, intake also sends each event to the orchestration server's events API, issue #192.
 #
 # Alert issues, those the alerts workflow opens with the alert label, run alert-concurrency at a time, by default one,
 # issue #173: each agent run's runner requests well over a gigabyte, and a burst of alerts filled the kind cluster's
@@ -45,6 +45,14 @@ on:
         description: The runner scale set, the calling repository's CLAUDE_AGENT_RUNNER variable when empty, or [<RUNNER_PREFIX>-]claude-<owner>-<repository> when that isn't set, with no prefix when the RUNNER_PREFIX variable is unset or local
         type: string
         default: ""
+      intake-runner:
+        description: The intake job's runner scale set, the runner input when empty, or the repository's general runners, [<RUNNER_PREFIX>-]<owner>-<repository>-runners, when that isn't set either. Not a Claude runner, intake only asks the GitHub API and sends the event, issue #192
+        type: string
+        default: ""
+      queue:
+        description: Send each event the intake job authorises to the orchestration server's events API, issue #192, from general runners whose arc-runners release has orchestratorEvents on. Its scheduler is in dry-run mode, so the agent job still runs directly after intake. When the server doesn't answer, after three tries over a minute, intake warns and the agent job runs as today. false, the default, only authorises
+        type: boolean
+        default: false
       merge-runner:
         description: The merge job's and the alert queue's jobs' runner scale set, the runner input when empty, or the repository's general runners, [<RUNNER_PREFIX>-]<owner>-<repository>-runners, when that isn't set either. Not a Claude runner, the merge job runs no Claude and waits for up to two hours for runs that need the cluster's memory, e.g. ubuntu-latest
         type: string
@@ -143,13 +151,15 @@ permissions:
 jobs:
   # Whether the event is one for the agent, and whether the person who triggered it can write to the repository. Asks
   # the API, the events' author_association isn't enough, it says CONTRIBUTOR or NONE for members whose organisation
-  # membership is private. On the Claude runner, like the other jobs: it only asks the API, it checks nothing out. The
+  # membership is private. On the repository's general runners, not the Claude runner, issue #192: it only asks the API
+  # and checks nothing out, so a comment no longer takes an agent pod for a few seconds. With queue: true it then sends
+  # the event to the orchestration server, see claude-intake. Its checks are authorise's, the job's former name. The
   # agents' App's comments don't start the agent, except reports, which start with a <!-- claude-agent-report marker:
   # another repository's agent reporting the outcome of an issue raised from this one, see report-origin, or the merge
   # job reporting failed runs on the agent's pull request, see wait-pr-checks. The orchestration server's App's issues,
   # and its comments that mention the trigger phrase, its nudges, start the agent too, issue #118. Its other comments,
   # notices, never mention it, so they don't start a runner
-  authorise:
+  intake:
     if: >-
       (
         github.event_name == 'issue_comment' &&
@@ -189,10 +199,11 @@ jobs:
           (github.event.pull_request.user.login == format('{0}[bot]', inputs.app-slug) &&
             github.event.review.state != 'approved'))
       )
-    runs-on: ${{ inputs.runner != '' && inputs.runner || vars.CLAUDE_AGENT_RUNNER || format('{0}claude-{1}-{2}', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}
+    runs-on: ${{ inputs.intake-runner != '' && inputs.intake-runner || inputs.runner != '' && inputs.runner || format('{0}{1}-{2}-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}
     timeout-minutes: 5
     outputs:
       allowed: ${{ steps.check.outputs.allowed }}
+      queued: ${{ steps.send.outputs.outcome }}
     steps:
       - name: Check the triggering user can write to the repository
         id: check
@@ -244,14 +255,26 @@ jobs:
           echo "${ACTOR}: ${permission:-an agent bot}, allowed: ${allowed}"
           echo "allowed=${allowed}" >> "${GITHUB_OUTPUT}"
 
+      # queue: true, issue #192. The orchestration server stores the event and answers 202. When it doesn't answer, the
+      # step warns and the agent job runs directly, fallback: direct. When it refuses, e.g. 403 as the repository's
+      # RUNNER_PREFIX is the other cluster's, the step fails, so it shows, but the job doesn't, so the agent job still
+      # runs: its scheduler is in dry-run mode
+      - name: Send the event to the orchestration server
+        id: send
+        if: inputs.queue && steps.check.outputs.allowed == 'true'
+        continue-on-error: true
+        uses: pc-dae-gitops/mac-k8s/.github/actions/claude-intake@main
+        with:
+          workflow: agent
+
   # An alert issue's run waits for a slot, issue #173: gives the issue one when one is free and it is the oldest alert
   # issue waiting, else queues it and the agent job doesn't run. On the general runners, like the merge job, it only
   # calls the GitHub API, so a queued alert never takes a Claude runner's memory. Only for the alert issue being
   # opened, or started from the queue: comments on alert issues start the agent at once
   alert-slot:
-    needs: authorise
+    needs: intake
     if: >-
-      needs.authorise.outputs.allowed == 'true' &&
+      needs.intake.outputs.allowed == 'true' &&
       inputs.alert-concurrency > 0 &&
       github.event_name == 'issues' &&
       contains(github.event.issue.labels.*.name, inputs.alert-label) &&
@@ -277,12 +300,12 @@ jobs:
           agent-bot: ${{ format('{0}[bot]', inputs.app-slug) }}
 
   agent:
-    needs: [authorise, alert-slot]
+    needs: [intake, alert-slot]
     # Not for an approval without the trigger phrase, that is the merge job's. Not for an alert issue that was queued,
     # alert-slot said run=false. When alert-slot didn't run, or failed, it runs, an alert is never dropped
     if: >-
       !cancelled() &&
-      needs.authorise.outputs.allowed == 'true' &&
+      needs.intake.outputs.allowed == 'true' &&
       (needs.alert-slot.result != 'success' || needs.alert-slot.outputs.run == 'true') &&
       !(github.event_name == 'pull_request_review' && !contains(github.event.review.body, inputs.trigger-phrase) &&
         !(github.event.pull_request.user.login == format('{0}[bot]', inputs.app-slug) &&
@@ -338,9 +361,9 @@ jobs:
   # the workflow runs the merge starts on the default branch, e.g. CD, and when one fails raises an issue for the agent
   # to fix it, see watch-merge-runs, and tells the issues the merged issues were raised from, see report-origin
   merge:
-    needs: authorise
+    needs: intake
     if: >-
-      needs.authorise.outputs.allowed == 'true' &&
+      needs.intake.outputs.allowed == 'true' &&
       inputs.merge-on-approval &&
       github.event_name == 'pull_request_review' &&
       github.event.review.state == 'approved' &&

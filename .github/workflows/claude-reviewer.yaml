@@ -29,6 +29,14 @@ on:
         description: The runner scale set, the calling repository's CLAUDE_AGENT_RUNNER variable when empty, or [<RUNNER_PREFIX>-]claude-<owner>-<repository> when that isn't set, with no prefix when the RUNNER_PREFIX variable is unset or local
         type: string
         default: ""
+      intake-runner:
+        description: The intake job's runner scale set, the runner input when empty, or the repository's general runners, [<RUNNER_PREFIX>-]<owner>-<repository>-runners, when that isn't set either. Not a Claude runner, intake only asks the GitHub API and sends the event, issue #192
+        type: string
+        default: ""
+      queue:
+        description: Send each event the intake job authorises to the orchestration server's events API, issue #192, from general runners whose arc-runners release has orchestratorEvents on. Its scheduler is in dry-run mode, so the review job still runs directly after intake. false, the default, only authorises
+        type: boolean
+        default: false
       app-slug:
         description: The Claude agent GitHub App's slug
         type: string
@@ -66,19 +74,22 @@ permissions:
   pull-requests: read
 
 jobs:
-  # On the Claude runner, like the other jobs, it checks nothing out: only the repository's own branches, from someone
-  # who can write to it or the agent, labelled or by the agent, not over the round limit
-  authorise:
+  # On the repository's general runners, not the Claude runner, issue #192, it checks nothing out: only the repository's
+  # own branches, from someone who can write to it or the agent, labelled or by the agent, not over the round limit.
+  # Its checks are authorise's, the job's former name. With queue: true it then sends the event to the orchestration
+  # server, see claude-intake
+  intake:
     if: >-
       github.event_name == 'pull_request' &&
       (github.event.action != 'labeled' || github.event.label.name == inputs.label-trigger) &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       (contains(github.event.pull_request.labels.*.name, inputs.label-trigger) ||
         github.event.pull_request.user.login == format('{0}[bot]', inputs.app-slug))
-    runs-on: ${{ inputs.runner != '' && inputs.runner || vars.CLAUDE_AGENT_RUNNER || format('{0}claude-{1}-{2}', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}
+    runs-on: ${{ inputs.intake-runner != '' && inputs.intake-runner || inputs.runner != '' && inputs.runner || format('{0}{1}-{2}-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}
     timeout-minutes: 5
     outputs:
       allowed: ${{ steps.check.outputs.allowed }}
+      queued: ${{ steps.send.outputs.outcome }}
     steps:
       - name: Check the triggering user can write to the repository and the round limit
         id: check
@@ -114,9 +125,19 @@ jobs:
           fi
           echo "allowed=${allowed}" >> "${GITHUB_OUTPUT}"
 
+      # queue: true, issue #192, as claude-agent.yaml's intake: a server that doesn't answer is a warning, one that
+      # refuses fails the step, not the job, so the review still runs
+      - name: Send the event to the orchestration server
+        id: send
+        if: inputs.queue && steps.check.outputs.allowed == 'true'
+        continue-on-error: true
+        uses: pc-dae-gitops/mac-k8s/.github/actions/claude-intake@main
+        with:
+          workflow: reviewer
+
   review:
-    needs: authorise
-    if: needs.authorise.outputs.allowed == 'true'
+    needs: intake
+    if: needs.intake.outputs.allowed == 'true'
     runs-on: ${{ inputs.runner != '' && inputs.runner || vars.CLAUDE_AGENT_RUNNER || format('{0}claude-{1}-{2}', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     # A newer commit supersedes a review in progress

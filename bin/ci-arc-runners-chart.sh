@@ -8,12 +8,13 @@
 # ConfigMap, resources/cluster-config.yaml, as setup.sh does, and checks the runner image the chart builds from its
 # registry, with and without a CORP_REGISTRY, and with an unrelated REGISTRY in the environment. Renders targetReader, the
 # Claude agent's read-only EKS and AWS access, off and on, and checks its ExternalSecret, volume and environment, and
-# sessionStore, the agent's session store, off and on, its projected token, mount and environment, and runner.priorityClass
+# sessionStore, the agent's session store, off and on, its projected token, mount and environment, orchestratorEvents,
+# the intake job's token for the orchestration server's events API, issue #192, the same way, and runner.priorityClass
 # off, created and named, its PriorityClass and the runner pod's priorityClassName, and runner.hostAliases off and set,
 # on the runner pod and kubernetes mode's job pods. Needs helm, yq and jq,
 # installs kubeconform with bin/ci-tools.sh and envsubst with bin/test/install-ci-tools.sh.
 # Usage: bin/ci-arc-runners-chart.sh
-# Version: 1.7
+# Version: 1.8
 
 set -euo pipefail
 
@@ -270,6 +271,51 @@ done
     fail "sessionStore on: the volume isn't a ServiceAccount token projected for the claude-session-store audience"
 [[ "$(yq '.spec.containers[] | select(.name == "runner") | .volumeMounts[] | select(.name == "claude-session-store") | [.mountPath, .readOnly] | join(" ")' "${pod}")" == "/var/run/secrets/claude-session-store true" ]] ||
     fail "sessionStore on: the runner doesn't mount the token read only at /var/run/secrets/claude-session-store"
+
+# orchestratorEvents, issue #192: off by default, then no token, mount or environment. On, the runner gets the events
+# API's URL and a ServiceAccount token projected for its audience, mounted read only, and the chart needs the URL
+for name in CLAUDE_ORCHESTRATOR_EVENTS_URL CLAUDE_ORCHESTRATOR_EVENTS_TOKEN_FILE; do
+    [[ "$(NAME="${name}" yq '[.spec.containers[] | select(.name == "runner") | .env[]? | select(.name == strenv(NAME))] | length' "${work}/pod-off.yaml")" == "0" ]] ||
+        fail "orchestratorEvents off: the runner has ${name}"
+done
+[[ "$(yq '[.spec.volumes[]? | select(.name == "claude-orchestrator-events")] | length' "${work}/pod-off.yaml")" == "0" ]] ||
+    fail "orchestratorEvents off: the runner pod has the events API's token volume"
+if helm template example "${CHART}" --namespace example -f "${work}/base.yaml" --set orchestratorEvents.enabled=true > /dev/null 2>&1; then
+    fail "orchestratorEvents on without a url: the chart renders"
+fi
+cat > "${work}/events.yaml" <<'VALUES'
+orchestratorEvents:
+  enabled: true
+  url: http://claude-orchestrator.claude-orchestrator.svc:8080
+VALUES
+helm lint "${CHART}" -f "${work}/base.yaml" -f "${work}/events.yaml"
+rendered="${work}/wrapper-events.yaml"
+helm template example "${CHART}" --namespace example -f "${work}/base.yaml" -f "${work}/events.yaml" > "${rendered}"
+echo "--- orchestratorEvents on: the wrapper chart"
+kubeconform_check "${rendered}"
+yq 'select(.kind == "HelmRelease") | .spec.values' "${rendered}" > "${work}/upstream-values-events.yaml"
+helm template example-upstream "${work}/upstream/${upstream_chart}" --namespace example \
+    --kube-version "${KUBERNETES_VERSION}" -f "${work}/upstream-values-events.yaml" > "${work}/upstream-events.yaml"
+yq 'select(.kind == "AutoscalingRunnerSet") | {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "runner"}, "spec": .spec.template.spec}' \
+    "${work}/upstream-events.yaml" > "${work}/pod-events.yaml"
+echo "--- orchestratorEvents on: the runner pod"
+kubeconform_check "${work}/upstream-events.yaml" "${work}/pod-events.yaml"
+pod="${work}/pod-events.yaml"
+for pair in CLAUDE_ORCHESTRATOR_EVENTS_URL=http://claude-orchestrator.claude-orchestrator.svc:8080 \
+        CLAUDE_ORCHESTRATOR_EVENTS_TOKEN_FILE=/var/run/secrets/claude-orchestrator-events/token; do
+    value="$(NAME="${pair%%=*}" yq '.spec.containers[] | select(.name == "runner") | .env[] | select(.name == strenv(NAME)) | .value' "${pod}")"
+    [[ "${value}" == "${pair#*=}" ]] || fail "orchestratorEvents on: the runner's ${pair%%=*} is ${value}, expected ${pair#*=}"
+done
+[[ "$(yq '.spec.volumes[] | select(.name == "claude-orchestrator-events") | .projected.sources[0].serviceAccountToken | [.audience, .expirationSeconds, .path] | join(" ")' "${pod}")" == "claude-orchestrator-events 3600 token" ]] ||
+    fail "orchestratorEvents on: the volume isn't a ServiceAccount token projected for the claude-orchestrator-events audience"
+[[ "$(yq '.spec.containers[] | select(.name == "runner") | .volumeMounts[] | select(.name == "claude-orchestrator-events") | [.mountPath, .readOnly] | join(" ")' "${pod}")" == "/var/run/secrets/claude-orchestrator-events true" ]] ||
+    fail "orchestratorEvents on: the runner doesn't mount the token read only at /var/run/secrets/claude-orchestrator-events"
+# Its own audience, never the session store's, so a general runner's token can't use the sessions
+[[ "$(yq '.orchestratorEvents.audience' "${CHART}/values.yaml")" != "$(yq '.sessionStore.audience' "${CHART}/values.yaml")" ]] ||
+    fail "orchestratorEvents and sessionStore have the same audience"
+[[ "$(yq '.orchestratorEvents.audience' "${CHART}/values.yaml")" == \
+    "$(yq '.config.eventsAudience' "${ROOT_DIR}/local-cluster/apps/claude-orchestrator/chart/values.yaml")" ]] ||
+    fail "orchestratorEvents.audience isn't the orchestrator chart's config.eventsAudience"
 
 # runner.priorityClass, issue #152: off by default, then no PriorityClass and no priorityClassName. With create on, as
 # for the cd-* scale sets, the chart renders its own PriorityClass, arc-runner-<namespace>-<release>, above the default

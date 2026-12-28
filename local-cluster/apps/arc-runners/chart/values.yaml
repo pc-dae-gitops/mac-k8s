@@ -320,6 +320,22 @@ sessionStore:
   expirationSeconds: 3600
   mountPath: /var/run/secrets/claude-session-store
 
+# The orchestration server's events API, issue #192: claude-agent.yaml's and claude-reviewer.yaml's intake jobs, on a
+# repository's general runner scale set, <owner>-<repository>-runners, send each event they authorise to it with
+# queue: true, see .github/actions/claude-intake. Enable it for the general runners once the server is deployed, with
+# its in-cluster URL, and the repository's intakeNamespace set in the server's config.repositories, which also lets the
+# namespace through its NetworkPolicy. The runner gets CLAUDE_ORCHESTRATOR_EVENTS_URL and
+# CLAUDE_ORCHESTRATOR_EVENTS_TOKEN_FILE, a ServiceAccount token projected for audience, which the kubelet refreshes. The
+# server checks it with a TokenReview and takes only the events of the repository the namespace and ServiceAccount are
+# for. The token is only for the events API, the Kubernetes API and the session store reject it
+orchestratorEvents:
+  enabled: false
+  # e.g. http://claude-orchestrator.claude-orchestrator.svc:8080
+  url: ""
+  audience: claude-orchestrator-events
+  expirationSeconds: 3600
+  mountPath: /var/run/secrets/claude-orchestrator-events
+
 # Work volume defaults. The size is also used as the none-mode emptyDir sizeLimit.
 workVolume:
   size: 10Gi

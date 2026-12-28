@@ -43,6 +43,11 @@ class Repository:
     # its checks ran without the base's change, and the agent is asked to rebase it, issue #189. A repository without
     # the file has only the files both changed checked, "" turns both checks off
     components_file: str = DEFAULT_COMPONENTS_FILE
+    # The namespace and ServiceAccount of the repository's general runners, arc-<owner>-<repository>-runners, where the
+    # intake job of claude-agent.yaml runs and sends its events from, issue #192. Empty, the default, refuses the
+    # repository's events
+    intake_namespace: str = ""
+    intake_service_account: str = "arc-runner-sa"
 
     @property
     def owner(self) -> str:
@@ -237,6 +242,10 @@ class Config:
     # variable, the repository's, else the organisation's, is this. Unset, "" and local all mean the kind cluster, as
     # bin/runner-prefix.sh and the workflows' runs-on treat them
     runner_prefix: str = "local"
+    # The events API, issue #192: the audience of the intake job's projected ServiceAccount token, and whether to post
+    # the acknowledgement comment on each item, see events.py
+    events_audience: str = "claude-orchestrator-events"
+    acknowledge: bool = False
 
     def repository(self, repo: str) -> Optional[Repository]:
         for r in self.repositories:
@@ -248,6 +257,13 @@ class Config:
         """The repository a runner's namespace and ServiceAccount serve, from configuration, not the name."""
         for r in self.repositories:
             if r.namespace == namespace and r.service_account == service_account:
+                return r
+        return None
+
+    def intake_repository_for(self, namespace: str, service_account: str) -> Optional[Repository]:
+        """The repository whose intake job runs in a general runner's namespace with its ServiceAccount, issue #192."""
+        for r in self.repositories:
+            if r.intake_namespace and r.intake_namespace == namespace and r.intake_service_account == service_account:
                 return r
         return None
 
@@ -282,6 +298,8 @@ _KEYS = {
     "githubApi": "github_api",
     "githubServer": "github_server",
     "runnerPrefix": "runner_prefix",
+    "eventsAudience": "events_audience",
+    "acknowledge": "acknowledge",
 }
 
 
@@ -321,6 +339,13 @@ def parse(data: dict) -> Config:
             components_file = DEFAULT_COMPONENTS_FILE
         if not isinstance(components_file, str) or ".." in components_file.split("/"):
             raise ValueError(f"repository {repo}'s componentsFile must be a path in the repository, or \"\"")
+        intake_namespace = item.get("intakeNamespace") or ""
+        if intake_namespace and not NAMESPACE.match(intake_namespace):
+            raise ValueError(f"repository {repo}'s intakeNamespace {intake_namespace!r} isn't a namespace name")
+        intake_service_account = item.get("intakeServiceAccount") or "arc-runner-sa"
+        if not NAMESPACE.match(intake_service_account):
+            raise ValueError(f"repository {repo}'s intakeServiceAccount {intake_service_account!r} isn't a "
+                             "ServiceAccount name")
         repos.append(
             Repository(
                 repo=repo,
@@ -331,6 +356,8 @@ def parse(data: dict) -> Config:
                 self_paths=[x.strip().lstrip("/") for x in self_paths],
                 version_files=[x.strip().lstrip("/") for x in version_files],
                 components_file=components_file.strip().lstrip("/"),
+                intake_namespace=intake_namespace,
+                intake_service_account=intake_service_account,
             )
         )
     kwargs = {"actions": parse_actions(data.get("actions") or {})}
@@ -351,6 +378,20 @@ def parse(data: dict) -> Config:
     if config.merge_give_up_minutes < config.merge_wait_minutes:
         raise ValueError(f"mergeGiveUpMinutes, {config.merge_give_up_minutes}, is less than mergeWaitMinutes, "
                          f"{config.merge_wait_minutes}")
+    if not isinstance(config.acknowledge, bool):
+        raise ValueError(f"acknowledge must be true or false, not {config.acknowledge!r}")
+    if not isinstance(config.events_audience, str) or not config.events_audience.strip():
+        raise ValueError("eventsAudience is empty")
+    if config.events_audience == config.session_audience:
+        raise ValueError("eventsAudience must differ from sessionAudience, so a session store token can't send events")
+    seen_intake = {(r.namespace, r.service_account) for r in repos}
+    for r in repos:
+        if r.intake_namespace:
+            identity = (r.intake_namespace, r.intake_service_account)
+            if identity in seen_intake:
+                raise ValueError(f"repository {r.repo}'s intakeNamespace and intakeServiceAccount are a Claude "
+                                 "runner's or another repository's intake, each repository's events need their own")
+            seen_intake.add(identity)
     config.runner_prefix = runner_prefix(str(config.runner_prefix))
     if not RUNNER_PREFIX.match(config.runner_prefix):
         raise ValueError(f"runnerPrefix {config.runner_prefix!r} isn't a runner prefix, e.g. local or aws")

@@ -3,9 +3,9 @@
 # Checks the Claude agent's orchestration server and session store, issue #118: its pytest tests, in a virtual
 # environment, its Dockerfile with hadolint, its chart, local-cluster/apps/claude-orchestrator/chart, with helm lint,
 # helm template and kubeconform, that the config.json the chart renders is one the server loads, with its runnerPrefix,
-# queuedRerunMinutes and the alert re-nudge values, issue #144, its merge waits and a repository's selfPaths, issue #165, versionFiles, issue #182, and componentsFile, issue #189, local by default and aws when set, and its NetworkPolicy and image. Runs the agent's own session client, .github/actions/claude-agent/agent-session, against the server's
-# session store, so the two agree on the API, and the agent's recovery actions client, cluster-action, against its
-# actions API, issue #136. Checks the chart's actions RBAC grants only the actions' verbs, that the chart's
+# queuedRerunMinutes and the alert re-nudge values, issue #144, its merge waits and a repository's selfPaths, issue #165, versionFiles, issue #182, componentsFile, issue #189, and the events API's intakeNamespace, eventsAudience and acknowledge, issue #192, local by default and aws when set, and its NetworkPolicy and image. Runs the agent's own session client, .github/actions/claude-agent/agent-session, against the server's
+# session store, so the two agree on the API, the intake job's send-event against its events API, issue #192, and the
+# agent's recovery actions client, cluster-action, against its actions API, issue #136. Checks the chart's actions RBAC grants only the actions' verbs, that the chart's
 # config.actions.kinds and allowed defaults are the server's, that the RBAC and admission policy follow a custom
 # allowed, and that the chart and the server both refuse an invalid one, issue #166, that config.json leaves out the
 # default kinds and allowed and that every earlier release from 0.8.0 loads it, bin/ci-claude-orchestrator-compat.sh,
@@ -56,6 +56,7 @@ config:
   repositories:
     - repo: pc-dae-gitops/mac-k8s
       namespace: claude-pc-dae-gitops-mac-k8s
+      intakeNamespace: arc-pc-dae-gitops-mac-k8s-runners
       merge: true
       selfPaths:
         - local-cluster/apps/claude-orchestrator/
@@ -102,6 +103,11 @@ assert [r.version_files for r in c.repositories] == [["images/*/VERSION"], ["VER
     "the repositories versionFiles must reach the server, and default to every VERSION file, issue #182"
 assert [r.components_file for r in c.repositories] == [".github/merge-components.json", "ci/components.json"], \
     "the repositories componentsFile must reach the server, and default to .github/merge-components.json, issue #189"
+assert [(r.intake_namespace, r.intake_service_account) for r in c.repositories] == [
+    ("arc-pc-dae-gitops-mac-k8s-runners", "arc-runner-sa"), ("", "arc-runner-sa")], \
+    "the repositories intakeNamespace must reach the server, issue #192"
+assert (c.events_audience, c.acknowledge) == ("claude-orchestrator-events", False), \
+    "the chart must set eventsAudience claude-orchestrator-events and default acknowledge to false, issue #192"
 assert [(r.repo, r.namespace, r.merge) for r in c.repositories] == [
     ("pc-dae-gitops/mac-k8s", "claude-pc-dae-gitops-mac-k8s", True),
     ("pc-dae-voters/voters", "claude-pc-dae-voters-voters", False)], c.repositories
@@ -123,8 +129,8 @@ assert config.load(sys.argv[1]).runner_prefix == "aws"
 ' "${work}/aws-config.json") || fail "the server doesn't load runnerPrefix aws from the chart's config.json"
 
 [[ "$(yq 'select(.kind == "NetworkPolicy") | .spec.ingress[0].from[0].namespaceSelector.matchExpressions[0].values | join(",")' \
-    "${work}/repos-out.yaml")" == "claude-pc-dae-gitops-mac-k8s,claude-pc-dae-voters-voters" ]] ||
-    fail "the NetworkPolicy doesn't let exactly the repositories' namespaces in"
+    "${work}/repos-out.yaml")" == "claude-pc-dae-gitops-mac-k8s,arc-pc-dae-gitops-mac-k8s-runners,claude-pc-dae-voters-voters" ]] ||
+    fail "the NetworkPolicy doesn't let exactly the repositories' namespaces and intakeNamespaces in, issue #192"
 [[ "$(yq 'select(.kind == "NetworkPolicy") | .spec.ingress | length' "${work}/default.yaml")" == 0 ]] ||
     fail "without repositories the NetworkPolicy lets something in"
 grep -q "kind: NetworkPolicy" "${work}/no-policy.yaml" && fail "networkPolicy.enabled=false still renders one"
@@ -315,6 +321,7 @@ cat > "${work}/serve.py" <<'PY'
 import json, sys, time
 from claude_orchestrator.actions import Actions
 from claude_orchestrator.config import parse
+from claude_orchestrator.events import EventQueue, Events, Managed
 from claude_orchestrator.kube import Kube
 from claude_orchestrator.sessions import SessionStore, TokenReviewer, serve
 from tests.fake import FakeGitHub
@@ -331,19 +338,25 @@ github = FakeGitHub()
 github.on("GET", "/repos/example/repository/actions/organization-variables", {"variables": []})
 github.on("GET", "/repos/example/repository/issues/12", {"number": 12, "state": "open"})
 
-users = {"the-runner-token": "claude-example-repository", "another-runner": "claude-other"}
+users = {"the-runner-token": ("claude-example-repository", "claude-runner-sa"),
+         "another-runner": ("claude-other", "claude-runner-sa"),
+         "the-intake-token": ("arc-example-repository-runners", "arc-runner-sa")}
 def api(body):
-    ns = users.get(body["spec"]["token"])
+    ns, sa = users.get(body["spec"]["token"], (None, None))
     if not ns:
         return {"status": {"authenticated": False}}
     return {"status": {"authenticated": True, "audiences": body["spec"]["audiences"],
-                       "user": {"username": f"system:serviceaccount:{ns}:claude-runner-sa"}}}
-config = parse({"repositories": [{"repo": "example/repository", "namespace": "claude-example-repository"},
+                       "user": {"username": f"system:serviceaccount:{ns}:{sa}"}}}
+config = parse({"repositories": [{"repo": "example/repository", "namespace": "claude-example-repository",
+                                  "intakeNamespace": "arc-example-repository-runners"},
                                  {"repo": "example/other", "namespace": "claude-other"}],
                 "dryRun": False, "actions": {"enabled": True, "dryRun": False}})
 actions = Actions(config, Kube(kube), lambda repo: github.client(), "claude-orchestrator")
+# The events API, issue #192, its queue in a file the script reads
+queue = EventQueue(sys.argv[-2] + "/queue.json")
+events = Events(TokenReviewer("claude-orchestrator-events", api), queue, Managed(config, lambda repo: github.client()))
 server = serve(config, SessionStore(sys.argv[-2]), TokenReviewer("claude-session-store", api), port=0,
-               actions=actions)
+               actions=actions, events=events)
 with open(sys.argv[-1], "w") as f:
     f.write(str(server.server_address[1]))
 server.serve_forever()
@@ -386,6 +399,31 @@ else
         fail "another namespace's runner restored this repository's session"
     [[ "$(client home1 "${work}/other-token" save "${work}/exec.json")" == "saved=false" ]] ||
         fail "another namespace's runner saved this repository's session"
+
+    echo "--- the intake job's send-event against the events API, issue #192"
+    SEND="${ROOT_DIR}/.github/actions/claude-intake/send-event"
+    printf 'the-intake-token\n' > "${work}/intake-token"
+    jq -n '{action: "created", sender: {login: "human"}, issue: {number: 12, id: 1200},
+        comment: {id: 101, html_url: "https://github.com/example/repository/issues/12#issuecomment-101",
+                  created_at: "2026-12-28T17:22:01Z", body: "@claude please"}}' > "${work}/comment-event.json"
+    function send_event() {
+        local token="$1"
+        : > "${work}/send.gh"
+        env -i PATH="${PATH}" GITHUB_EVENT_NAME=issue_comment GITHUB_EVENT_PATH="${work}/comment-event.json" \
+            GITHUB_REPOSITORY=example/repository GITHUB_RUN_ID=99 GITHUB_RUN_ATTEMPT=1 GITHUB_OUTPUT="${work}/send.gh" \
+            CLAUDE_ORCHESTRATOR_EVENTS_URL="http://127.0.0.1:${port}" CLAUDE_ORCHESTRATOR_EVENTS_TOKEN_FILE="${token}" \
+            CLAUDE_INTAKE_RETRY_SECONDS=0 "${SEND}" > "${work}/send.out" 2>&1
+        sed -n 's/^outcome=//p' "${work}/send.gh"
+    }
+    [[ "$(send_event "${work}/intake-token")" == queued ]] ||
+        fail "send-event couldn't send an event to the events API: $(cat "${work}/send.out")"
+    # A rerun of the intake job: stored once
+    [[ "$(send_event "${work}/intake-token")" == queued ]] || fail "send-event's rerun wasn't accepted"
+    [[ "$(jq -c '.items["example/repository#12"].events | map([.id, .sender, .runId])' "${work}/sessions/queue.json" 2> /dev/null)" == \
+        '[["issue_comment:101","human","99"]]' ]] ||
+        fail "the events API didn't store the intake job's event once: $(cat "${work}/sessions/queue.json" 2> /dev/null)"
+    # The Claude runner's token isn't the intake job's: refused, the step fails, the agent still runs
+    [[ "$(send_event "${work}/token")" == refused ]] || fail "the events API took an event with the Claude runner's token"
 
     echo "--- the agent's cluster-action against the actions API"
     ACTION="${ROOT_DIR}/.github/actions/claude-agent/cluster-action"

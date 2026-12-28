@@ -1,0 +1,22 @@
+# Sends the event that started the run to the Claude orchestration server's events API, issue #192, see send-event. Used
+# by the intake jobs of claude-agent.yaml and claude-reviewer.yaml with queue: true, after they have authorised the
+# event. Checks nothing out, so the job stays a few seconds long.
+name: Claude intake
+description: Send the run's event to the Claude orchestration server's events API
+inputs:
+  workflow:
+    description: Which workflow's event it is, agent or reviewer
+    default: agent
+outputs:
+  outcome:
+    description: queued, fallback or refused, see send-event
+    value: ${{ steps.send.outputs.outcome }}
+runs:
+  using: composite
+  steps:
+    - name: Send the event to the orchestration server
+      id: send
+      shell: bash
+      env:
+        CLAUDE_INTAKE_WORKFLOW: ${{ inputs.workflow }}
+      run: '"${GITHUB_ACTION_PATH}/send-event"'

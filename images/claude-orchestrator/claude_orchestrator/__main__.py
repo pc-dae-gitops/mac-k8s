@@ -1,4 +1,5 @@
-"""Runs the session store's HTTP server, with the recovery actions when they are turned on, and the poll loop.
+"""Runs the session store's HTTP server, with the recovery actions when they are turned on and the events API, the
+scheduler, in dry-run mode, and the poll loop.
 
 usage: python -m claude_orchestrator [--config <file>] [--once]
 Environment: GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY, the orchestrator GitHub App's, from its Secret. Without them only
@@ -16,6 +17,7 @@ import time
 
 from . import config as config_module
 from .actions import Actions
+from .events import EventQueue, Events, Managed, Scheduler
 from .github import AppAuth, GitHub
 from .kube import Kube, own_namespace
 from .orchestrator import Orchestrator, State
@@ -64,7 +66,26 @@ def main(argv=None) -> int:
         elif config.actions.enabled:
             log.error("recovery actions are turned on, but there's no GitHub App to check the issues with, so they "
                       "are off")
-        server = serve(config, store, TokenReviewer(config.session_audience), actions=actions)
+        # The events API and the scheduler, in dry-run mode, issue #192. Their own GitHub clients, for the threads
+        event_clients = {}
+
+        def event_client(repo: str) -> GitHub:
+            if repo.lower() not in event_clients:
+                event_clients[repo.lower()] = GitHub(config.github_api, lambda: auth.token(repo))
+            return event_clients[repo.lower()]
+
+        queue = EventQueue(os.path.join(config.data_dir, "queue.json"))
+        scheduler = Scheduler(config, queue, event_client if auth else None)
+        events = Events(TokenReviewer(config.events_audience), queue,
+                        Managed(config, (lambda repo: GitHub(config.github_api, lambda: auth.token(repo)))
+                                if auth else None),
+                        scheduler.notify)
+        intake = [r.repo for r in config.repositories if r.intake_namespace]
+        log.info("events API on for %s, the scheduler in dry-run mode, acknowledgement comments %s",
+                 ", ".join(intake) or "no repository, none has an intakeNamespace",
+                 "on" if config.acknowledge else "off")
+        threading.Thread(target=scheduler.run, args=(stop,), name="scheduler", daemon=True).start()
+        server = serve(config, store, TokenReviewer(config.session_audience), actions=actions, events=events)
         threading.Thread(target=server.serve_forever, name="session-store", daemon=True).start()
         log.info("session store listening on :%s", config.listen_port)
     if (not app_id or not key) and token and args.once and config.dry_run:

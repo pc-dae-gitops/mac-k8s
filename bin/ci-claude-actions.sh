@@ -12,16 +12,19 @@
 # own branches, and a branch it rebased on the default branch only with a lease, against a local origin. Tests mcp-config, which writes the agent's MCP configuration, and starts the image's mcp-grafana with it to
 # check it lists the query tools and no write tools. Runs action.yml's prompt step for new issues, the agent App's with
 # the label or without, and checks which get the new-issue prompt, that the agents' issues are implemented without
-# asking, and that the agents' reports get the report prompt. Runs claude-agent.yaml's authorise step, which lets the
+# asking, and that the agents' reports get the report prompt. Runs claude-agent.yaml's intake check step, which lets the
 # agents' App's reports start the agent but not its other comments. Tests target-access, the "This run" lines for the
 # read-only target cluster and AWS account, with stub kubectl and aws. Tests select-model, which picks the agent's model
 # from a /model line or model: label, model-trailer, which records it on the agent's commits, and the reviewer's
 # reviewer-model, which picks a model that wrote none of them, and agent-session, which sends the agent's session to
 # the cluster's session store and fetches it for the next run, issue #116, against a stub store, Python's http.server.
+# Tests claude-intake's send-event, which sends an event to the orchestration server's events API, against a stub
+# server, and the intake jobs of claude-agent.yaml and claude-reviewer.yaml, issue #192: their checks are authorise's,
+# they run on the general runners, and they send the event only with queue: true, without stopping the agent job.
 # Checks agent-policy.md keeps its self healing rules, issue #143: the agent recovers alerts with cluster-action and
 # pull requests, doesn't hand a rate limited action to a human, and raises an issue to automate any step it hands over.
 # Needs jq, curl and python3, installs shellcheck and mcp-grafana with bin/ci-tools.sh.
-# Checks claude-agent.yaml's alert queue jobs, issue #173: authorise lets the agents' App's alert-start label through,
+# Checks claude-agent.yaml's alert queue jobs, issue #173: intake lets the agents' App's alert-start label through,
 # not its other labels, the dequeued issue gets the new-issue prompt, and the agent job waits for alert-slot.
 # Usage: bin/ci-claude-actions.sh
 # Version: 2.12
@@ -796,13 +799,13 @@ CASES
         fail "action.yml: claude-code-action's allowed_bots doesn't include the orchestrator's App"
 fi
 
-echo "--- claude-agent.yaml: authorise"
-# The authorise step with each case's actor, event and body, and a stub gh answering the actor's permission: the agents'
-# App's issues, its reviewer's reviews and its reports, comments starting with the report marker, start the agent, its
-# other comments don't
+echo "--- claude-agent.yaml: intake, authorise's checks"
+# The intake job's check step, authorise's before issue #192, with each case's actor, event and body, and a stub gh
+# answering the actor's permission: the agents' App's issues, its reviewer's reviews and its reports, comments starting
+# with the report marker, start the agent, its other comments don't. intake allows and refuses exactly what authorise did
 WORKFLOW="${ROOT_DIR}/.github/workflows/claude-agent.yaml"
 if command -v yq > /dev/null; then
-    yq '.jobs.authorise.steps[] | select(.id == "check") | .run' "${WORKFLOW}" > "${work}/authorise.sh"
+    yq '.jobs.intake.steps[] | select(.id == "check") | .run' "${WORKFLOW}" > "${work}/authorise.sh"
     while IFS='|' read -r actor event action permission body want label; do
         reset_stub
         jq -n --arg p "${permission}" '{permission: $p}' > "${STUB}/api"
@@ -811,9 +814,9 @@ if command -v yq > /dev/null; then
             GITHUB_OUTPUT="${work}/authorise.out" ACTOR="${actor}" AGENT_BOT='agent[bot]' ORCHESTRATOR_BOT='orch[bot]' \
             TRIGGER=@claude EVENT="${event}" LABEL_NAME="${label}" START_LABEL=alert-start \
             ACTION="${action}" REVIEW_BODY="" COMMENT_BODY="${body//\\n/$'\n'}" bash "${work}/authorise.sh" > /dev/null 2>&1 ||
-            { fail "authorise: failed for ${actor} ${event}"; continue; }
+            { fail "intake: failed for ${actor} ${event}"; continue; }
         got="$(sed -n 's/^allowed=//p' "${work}/authorise.out")"
-        [[ "${got}" == "${want}" ]] || fail "authorise: ${actor} ${event} ${action} '${body}': allowed=${got}, not ${want}"
+        [[ "${got}" == "${want}" ]] || fail "intake: ${actor} ${event} ${action} '${body}': allowed=${got}, not ${want}"
     done <<'CASES'
 agent[bot]|issue_comment|created||<!-- claude-agent-report: other/repository#3 -->\nMerged|true
 agent[bot]|issue_comment|created||Quoting <!-- claude-agent-report: x/y#1 -->|false
@@ -836,11 +839,11 @@ orch[bot]|issues|labeled||An alert is firing|false|alert-start
 CASES
     # The alert queue, issue #173: alert-slot runs on the general runners before the agent job takes a Claude runner,
     # the agent job doesn't run for a queued issue, alert-release frees the slot however the agent job finished, and
-    # authorise's if lets the start label through only on alert issues, while alerts are queued
-    [[ "$(yq '.jobs.alert-slot.needs' "${WORKFLOW}")" == authorise &&
+    # intake's if lets the start label through only on alert issues, while alerts are queued
+    [[ "$(yq '.jobs.alert-slot.needs' "${WORKFLOW}")" == intake &&
         "$(yq '.jobs.alert-slot.steps[0].with.command' "${WORKFLOW}")" == queue-take &&
         "$(yq '.jobs.alert-slot.runs-on' "${WORKFLOW}")" == "$(yq '.jobs.merge.runs-on' "${WORKFLOW}")" ]] ||
-        fail "claude-agent.yaml: alert-slot doesn't take a slot after authorise, on the merge job's general runners"
+        fail "claude-agent.yaml: alert-slot doesn't take a slot after intake, on the merge job's general runners"
     slot_if="$(yq '.jobs.alert-slot.if' "${WORKFLOW}")"
     for condition in "inputs.alert-concurrency > 0" "github.event_name == 'issues'" \
         "contains(github.event.issue.labels.*.name, inputs.alert-label)" "github.event.action == 'opened'" \
@@ -848,7 +851,7 @@ CASES
         [[ "${slot_if}" == *"${condition}"* ]] || fail "claude-agent.yaml: alert-slot's if doesn't have ${condition}"
     done
     agent_if="$(yq '.jobs.agent.if' "${WORKFLOW}")"
-    [[ "$(yq '.jobs.agent.needs | join(",")' "${WORKFLOW}")" == authorise,alert-slot &&
+    [[ "$(yq '.jobs.agent.needs | join(",")' "${WORKFLOW}")" == intake,alert-slot &&
         "${agent_if}" == *"!cancelled()"* &&
         "${agent_if}" == *"(needs.alert-slot.result != 'success' || needs.alert-slot.outputs.run == 'true')"* ]] ||
         fail "claude-agent.yaml: the agent job doesn't wait for alert-slot, or runs for a queued alert issue, or not when alert-slot was skipped or failed"
@@ -857,26 +860,94 @@ CASES
         "$(yq '.jobs.alert-release.steps[0].with.command' "${WORKFLOW}")" == queue-release ]] ||
         fail "claude-agent.yaml: alert-release doesn't free the slot whenever the agent job held one"
     grep -qF "github.event.label.name == inputs.alert-start-label &&
-            contains(github.event.issue.labels.*.name, inputs.alert-label))" <<< "$(yq '.jobs.authorise.if' "${WORKFLOW}")" ||
-        fail "claude-agent.yaml: authorise's if doesn't let the alert queue's start label through on alert issues"
-    # The orchestration server's notices don't even start a runner: authorise's if only lets its comments through when
+            contains(github.event.issue.labels.*.name, inputs.alert-label))" <<< "$(yq '.jobs.intake.if' "${WORKFLOW}")" ||
+        fail "claude-agent.yaml: intake's if doesn't let the alert queue's start label through on alert issues"
+    # The orchestration server's notices don't even start a runner: intake's if only lets its comments through when
     # they mention the trigger phrase, issue #118
-    authorise_if="$(yq '.jobs.authorise.if' "${WORKFLOW}")"
+    authorise_if="$(yq '.jobs.intake.if' "${WORKFLOW}")"
     grep -qF "github.event.comment.user.login != format('{0}[bot]', inputs.orchestrator-app-slug) ||
           contains(github.event.comment.body, inputs.trigger-phrase))" <<< "${authorise_if}" ||
-        fail "claude-agent.yaml: authorise's if lets the orchestration server's notices start a runner"
+        fail "claude-agent.yaml: intake's if lets the orchestration server's notices start a runner"
     grep -qF "github.event.sender.login == format('{0}[bot]', inputs.orchestrator-app-slug)" <<< "${authorise_if}" ||
-        fail "claude-agent.yaml: authorise's if doesn't let the orchestration server's issues through"
+        fail "claude-agent.yaml: intake's if doesn't let the orchestration server's issues through"
     # shellcheck disable=SC2016 # the literal expression in claude-agent.yaml
     grep -qF 'orchestrator-app-slug: ${{ inputs.orchestrator-app-slug }}' "${WORKFLOW}" ||
         fail "claude-agent.yaml: doesn't pass orchestrator-app-slug to the action"
-    grep -qF "startsWith(github.event.comment.body, '<!-- claude-agent-report')" <<< "$(yq '.jobs.authorise.if' "${WORKFLOW}")" ||
-        fail "claude-agent.yaml: authorise's if doesn't let the agents' reports through, only when they start with the marker"
+    grep -qF "startsWith(github.event.comment.body, '<!-- claude-agent-report')" <<< "$(yq '.jobs.intake.if' "${WORKFLOW}")" ||
+        fail "claude-agent.yaml: intake's if doesn't let the agents' reports through, only when they start with the marker"
     # shellcheck disable=SC2016 # the literal command in the workflow
     grep -qF 'wait-pr-checks "${PR}" "${HEAD_SHA}"' <<< "$(yq '.jobs.merge.steps[].run' "${WORKFLOW}")" ||
         fail "claude-agent.yaml: the merge job doesn't wait for the approved commit's runs"
     [[ "$(yq '[.jobs.merge.steps[].name] | (to_entries | map(select(.value | test("^Wait for the approved"))) | .[0].key) < (to_entries | map(select(.value == "Merge the approved pull request")) | .[0].key)' "${WORKFLOW}")" == true ]] ||
         fail "claude-agent.yaml: the merge job merges before waiting for the approved commit's runs"
+    # intake runs on the repository's general runners, not the Claude one, issue #192: the intake-runner input, else the
+    # runner input, else [<RUNNER_PREFIX>-]<owner>-<repository>-runners, as the merge job does.
+    # bin/ci-runs-on-test.sh evaluates it with RUNNER_PREFIX unset, local and aws
+    # shellcheck disable=SC2016 # the literal expressions in the workflows
+    general="\${{ inputs.intake-runner != '' && inputs.intake-runner || inputs.runner != '' && inputs.runner || format('{0}{1}-{2}-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}"
+    for wf in claude-agent claude-reviewer; do
+        file="${ROOT_DIR}/.github/workflows/${wf}.yaml"
+        [[ "$(yq '.jobs.intake.runs-on' "${file}")" == "${general}" ]] ||
+            fail "${wf}.yaml: intake doesn't run on the repository's general runners: $(yq '.jobs.intake.runs-on' "${file}")"
+        [[ "$(yq '.jobs | has("authorise")' "${file}")" == false ]] || fail "${wf}.yaml: still has an authorise job"
+        [[ "$(yq '.on.workflow_call.inputs.queue.default' "${file}")" == false ]] ||
+            fail "${wf}.yaml: the queue input isn't false by default"
+        # The send step only with queue: true, after the check allowed it, and it can't stop the agent job running
+        [[ "$(yq -o=json '.jobs.intake.steps[] | select(.id == "send") | [.if, .["continue-on-error"], .uses]' "${file}" | jq -c .)" == \
+            '["inputs.queue && steps.check.outputs.allowed == '"'true'"'",true,"pc-dae-gitops/mac-k8s/.github/actions/claude-intake@main"]' ]] ||
+            fail "${wf}.yaml: intake's send step isn't only for queue: true and an allowed event, or can fail the job"
+        [[ "$(yq '[.jobs.intake.steps[].id] | join(" ")' "${file}")" == "check send" ]] ||
+            fail "${wf}.yaml: intake's steps aren't check, then send"
+        # Every job after intake needs it, and checks it allowed the event, or needs only jobs that do, e.g.
+        # alert-release, which needs alert-slot and agent, issue #173
+        for job in $(yq '.jobs | keys | .[] | select(. != "intake")' "${file}"); do
+            needs="$(yq -o=json ".jobs.${job}.needs | [.] | flatten" "${file}" | jq -r '.[]')"
+            if grep -qx intake <<< "${needs}"; then
+                grep -qF "needs.intake.outputs.allowed == 'true'" <<< "$(yq ".jobs.${job}.if" "${file}")" ||
+                    fail "${wf}.yaml: ${job} doesn't check intake allowed it"
+            elif [[ -z "${needs}" ]]; then
+                fail "${wf}.yaml: ${job} doesn't need intake"
+            else
+                for need in ${needs}; do
+                    yq -o=json ".jobs.${need}.needs | [.] | flatten" "${file}" | jq -e 'index("intake")' > /dev/null ||
+                        fail "${wf}.yaml: ${job} needs ${need}, which doesn't need intake"
+                done
+            fi
+        done
+    done
+    [[ "$(yq '.jobs.intake.steps[] | select(.id == "send") | .with.workflow' "${ROOT_DIR}/.github/workflows/claude-reviewer.yaml")" == reviewer ]] ||
+        fail "claude-reviewer.yaml: intake doesn't send its events as the reviewer's"
+
+    # claude-reviewer.yaml's intake, authorise's checks: the agent or a writer, under the round limit
+    REVIEWER="${ROOT_DIR}/.github/workflows/claude-reviewer.yaml"
+    yq '.jobs.intake.steps[] | select(.id == "check") | .run' "${REVIEWER}" > "${work}/reviewer-intake.sh"
+    # A gh that answers the permission, and the reviews so far, each with the reviewer's marker
+    mkdir -p "${work}/reviewer-bin"
+    cat > "${work}/reviewer-bin/gh" <<'GH'
+#!/usr/bin/env bash
+case "$*" in
+    *"/permission"*) cat "${STUB}/permission" ;;
+    *"/reviews"*) for ((i = 0; i < $(cat "${STUB}/rounds"); i++)); do echo '<!-- claude-reviewer -->'; done ;;
+    *) ;;
+esac
+GH
+    chmod +x "${work}/reviewer-bin/gh"
+    while IFS='|' read -r actor permission rounds want; do
+        reset_stub
+        printf '%s\n' "${permission}" > "${STUB}/permission"
+        printf '%s' "${rounds}" > "${STUB}/rounds"
+        : > "${work}/reviewer.out"
+        env -i PATH="${work}/reviewer-bin:${PATH}" STUB="${STUB}" GH_TOKEN=t GITHUB_REPOSITORY=example/repository \
+            GITHUB_OUTPUT="${work}/reviewer.out" ACTOR="${actor}" AGENT_BOT='agent[bot]' PR=5 MAX_ROUNDS=4 \
+            bash "${work}/reviewer-intake.sh" > /dev/null 2>&1 || { fail "reviewer intake: failed for ${actor}"; continue; }
+        got="$(sed -n 's/^allowed=//p' "${work}/reviewer.out")"
+        [[ "${got}" == "${want}" ]] || fail "reviewer intake: ${actor} ${permission} ${rounds} rounds: allowed=${got}, not ${want}"
+    done <<'CASES'
+agent[bot]||0|true
+agent[bot]||4|false
+human|write|3|true
+human|read|0|false
+CASES
 fi
 
 echo "--- mcp-config"
@@ -1360,6 +1431,135 @@ if command -v yq > /dev/null; then
     grep -qF 'resume-sessions: ${{ inputs.resume-sessions }}' "${ROOT_DIR}/.github/workflows/claude-agent.yaml" ||
         fail "claude-agent.yaml: doesn't pass resume-sessions to the action"
 fi
+
+echo "--- claude-intake: send-event"
+# send-event, the intake job's client for the orchestration server's events API, issue #192, against a stub server,
+# Python's http.server: it logs each request's path, Authorization header and body to $EVENTS/log, and answers with the
+# status in $EVENTS/status, 202 when there is none. bin/ci-claude-orchestrator.sh runs it against the real server
+SEND="${ROOT_DIR}/.github/actions/claude-intake/send-event"
+EVENTS="${work}/events"
+mkdir -p "${EVENTS}"
+cat > "${work}/events-server.py" <<'PY'
+import http.server, json, os, sys
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        with open(os.path.join(sys.argv[1], "log"), "a") as f:
+            f.write(json.dumps({"path": self.path, "auth": self.headers.get("Authorization", ""),
+                                "body": json.loads(body)}) + "\n")
+        try:
+            status = int(open(os.path.join(sys.argv[1], "status")).read())
+        except OSError:
+            status = 202
+        answer = json.dumps({"message": "stored" if status == 202 else f"answer {status}", "item": "x#7"}).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(answer)))
+        self.end_headers()
+        self.wfile.write(answer)
+
+server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+with open(os.path.join(sys.argv[1], "port"), "w") as f:
+    f.write(str(server.server_address[1]))
+server.serve_forever()
+PY
+python3 -I "${work}/events-server.py" "${EVENTS}" &
+events_pid=$!
+for _ in $(seq 50); do [[ -s "${EVENTS}/port" ]] && break; sleep 0.1; done
+events_url="http://127.0.0.1:$(cat "${EVENTS}/port" 2> /dev/null || echo 1)"
+printf 'the-intake-token\n' > "${work}/events-token"
+# Payloads, as GitHub gives them to the run
+jq -n '{action: "created", sender: {login: "human"}, issue: {number: 7, id: 70},
+    comment: {id: 101, html_url: "https://github.com/example/repository/issues/7#issuecomment-101",
+              created_at: "2026-12-28T17:22:01Z", body: "@claude please do it"}}' > "${work}/ev-comment.json"
+jq -n '{action: "labeled", sender: {login: "agent[bot]"}, label: {name: "claude"},
+    issue: {number: 8, id: 80, html_url: "https://github.com/example/repository/issues/8",
+            updated_at: "2026-12-28T17:30:00Z", body: "an issue body"}}' > "${work}/ev-labeled.json"
+jq -n '{action: "submitted", sender: {login: "agent[bot]"}, pull_request: {number: 9, id: 90},
+    review: {id: 301, html_url: "https://github.com/example/repository/pull/9#pullrequestreview-301",
+             submitted_at: "2026-12-28T17:40:00Z", body: "<!-- claude-reviewer -->"}}' > "${work}/ev-review.json"
+jq -n '{action: "synchronize", sender: {login: "human"},
+    pull_request: {number: 9, id: 90, html_url: "https://github.com/example/repository/pull/9",
+                   updated_at: "2026-12-28T17:50:00Z", body: "a pull request body"}}' > "${work}/ev-pull.json"
+# send <event name> <payload> [env...]: runs send-event, its output in $work/send.out and GITHUB_OUTPUT in $work/send.gh
+function send() {
+    local name="$1" payload="$2"
+    shift 2
+    : > "${work}/send.gh"
+    env -i PATH="${PATH}" GITHUB_EVENT_NAME="${name}" GITHUB_EVENT_PATH="${payload}" \
+        GITHUB_REPOSITORY=example/repository GITHUB_RUN_ID=7 GITHUB_RUN_ATTEMPT=2 GITHUB_OUTPUT="${work}/send.gh" \
+        CLAUDE_ORCHESTRATOR_EVENTS_URL="${events_url}/" CLAUDE_ORCHESTRATOR_EVENTS_TOKEN_FILE="${work}/events-token" \
+        CLAUDE_INTAKE_RETRY_SECONDS=0 "$@" "${SEND}" > "${work}/send.out" 2>&1
+}
+function sent() {
+    tail -1 "${EVENTS}/log" | jq -c "$1"
+}
+function outcome() {
+    sed -n 's/^outcome=//p' "${work}/send.gh"
+}
+send issue_comment "${work}/ev-comment.json" || fail "send-event: failed for a comment: $(cat "${work}/send.out")"
+[[ "$(outcome)" == queued ]] || fail "send-event: a stored comment's outcome is $(outcome), not queued"
+[[ "$(sent '[.path, .auth]')" == '["/v1/events/example/repository/7","Bearer the-intake-token"]' ]] ||
+    fail "send-event: a comment went to $(sent '[.path, .auth]')"
+[[ "$(sent .body)" == '{"id":"issue_comment:101","event":"issue_comment","action":"created","sender":"human","objectId":101,"url":"https://github.com/example/repository/issues/7#issuecomment-101","time":"2026-12-28T17:22:01Z","runId":7,"runAttempt":2,"workflow":"agent"}' ]] ||
+    fail "send-event: a comment's event is $(sent .body)"
+send issues "${work}/ev-labeled.json" || fail "send-event: failed for a label"
+[[ "$(sent '[.path, .body.id, .body.objectId, .body.time, .body.sender]')" == \
+    '["/v1/events/example/repository/8","issues:labeled:run-7",80,"2026-12-28T17:30:00Z","agent[bot]"]' ]] ||
+    fail "send-event: a label's event is $(sent .)"
+send pull_request_review "${work}/ev-review.json" || fail "send-event: failed for a review"
+[[ "$(sent '[.path, .body.id, .body.objectId, .body.time]')" == \
+    '["/v1/events/example/repository/9","pull_request_review:301",301,"2026-12-28T17:40:00Z"]' ]] ||
+    fail "send-event: a review's event is $(sent .)"
+send pull_request "${work}/ev-pull.json" CLAUDE_INTAKE_WORKFLOW=reviewer || fail "send-event: failed for a pull request"
+[[ "$(sent '[.path, .body.id, .body.workflow, .body.time]')" == \
+    '["/v1/events/example/repository/9","pull_request:synchronize:run-7","reviewer","2026-12-28T17:50:00Z"]' ]] ||
+    fail "send-event: the reviewer's pull request event is $(sent .)"
+# Never a body: only the event's fields
+[[ "$(jq -s -c '[.[].body | keys[]] | unique' "${EVENTS}/log")" == '["action","event","id","objectId","runAttempt","runId","sender","time","url","workflow"]' ]] ||
+    fail "send-event: sent fields other than the event's: $(jq -s -c '[.[].body | keys[]] | unique' "${EVENTS}/log")"
+grep -qE 'please do it|an issue body|a pull request body|claude-reviewer' "${EVENTS}/log" && fail "send-event: sent a body"
+# A refusal, e.g. the other cluster's repository, fails the step, after one try
+echo 403 > "${EVENTS}/status"
+before="$(wc -l < "${EVENTS}/log")"
+rc=0; send issue_comment "${work}/ev-comment.json" || rc=$?
+[[ "${rc}" == 1 && "$(outcome)" == refused ]] || fail "send-event: a 403 exited ${rc}, outcome $(outcome), not 1 and refused"
+grep -q '^::error::The orchestration server refused the event, 403' "${work}/send.out" || fail "send-event: a 403 isn't an error"
+[[ "$(($(wc -l < "${EVENTS}/log") - before))" == 1 ]] || fail "send-event: retried a 403"
+# A server error is tried three times, then the agent job runs directly
+echo 503 > "${EVENTS}/status"
+before="$(wc -l < "${EVENTS}/log")"
+send issue_comment "${work}/ev-comment.json" || fail "send-event: a 503 failed the step"
+[[ "$(outcome)" == fallback ]] || fail "send-event: a 503's outcome is $(outcome), not fallback"
+[[ "$(($(wc -l < "${EVENTS}/log") - before))" == 3 ]] || fail "send-event: didn't try a 503 three times"
+grep -q '^::warning::' "${work}/send.out" || fail "send-event: a fallback isn't a warning"
+# A server without the events API, an older release
+echo 404 > "${EVENTS}/status"
+send issue_comment "${work}/ev-comment.json" && [[ "$(outcome)" == fallback ]] ||
+    fail "send-event: a 404 isn't a fallback: $(outcome)"
+rm -f "${EVENTS}/status"
+# No server, no URL, no token, and an event that isn't for an issue or pull request
+send issue_comment "${work}/ev-comment.json" CLAUDE_ORCHESTRATOR_EVENTS_URL=http://127.0.0.1:1 CLAUDE_INTAKE_TRIES=2 &&
+    [[ "$(outcome)" == fallback ]] && grep -q 'Try 2 of 2' "${work}/send.out" ||
+    fail "send-event: a server that doesn't answer isn't tried twice, then a fallback: $(cat "${work}/send.out")"
+before="$(wc -l < "${EVENTS}/log")"
+send issue_comment "${work}/ev-comment.json" CLAUDE_ORCHESTRATOR_EVENTS_URL= && [[ "$(outcome)" == fallback ]] ||
+    fail "send-event: no URL isn't a fallback"
+: > "${work}/empty-token"
+send issue_comment "${work}/ev-comment.json" CLAUDE_ORCHESTRATOR_EVENTS_TOKEN_FILE="${work}/empty-token" &&
+    [[ "$(outcome)" == fallback ]] || fail "send-event: an empty token isn't a fallback"
+echo '{"action": "x"}' > "${work}/ev-push.json"
+send push "${work}/ev-push.json" && [[ "$(outcome)" == fallback ]] || fail "send-event: a push event isn't a fallback"
+[[ "$(wc -l < "${EVENTS}/log")" == "${before}" ]] || fail "send-event: sent an event without a URL, token or number"
+kill "${events_pid}" 2> /dev/null || true
+wait "${events_pid}" 2> /dev/null || true
+# The token is never in curl's arguments, where other processes can read it
+grep -q 'Bearer \$' "${SEND}" && fail "send-event: puts the token in curl's arguments"
+grep -qF '"${GITHUB_ACTION_PATH}/send-event"' "${ROOT_DIR}/.github/actions/claude-intake/action.yml" ||
+    fail "claude-intake/action.yml doesn't run send-event"
 
 if [[ "${failures}" -gt 0 ]]; then
     echo "${failures} check(s) failed" >&2

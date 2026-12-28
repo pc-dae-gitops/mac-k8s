@@ -36,7 +36,8 @@ extraEnv: []
 service:
   port: 8080
 
-# Only the repositories' Claude agent runner namespaces can reach the session store
+# Only the repositories' Claude agent runner namespaces can reach the session store, and their intakeNamespace the
+# events API
 networkPolicy:
   enabled: true
 
@@ -92,6 +93,7 @@ config:
   # job and the server never both merge, see the README's switch-over. For example:
   #   - repo: pc-dae-gitops/mac-k8s
   #     namespace: claude-pc-dae-gitops-mac-k8s
+  #     intakeNamespace: arc-pc-dae-gitops-mac-k8s-runners
   #     merge: false
   # selfPaths lists the repository's path prefixes that make up this server's own release, e.g. the configuration
   # repository's apps.yaml that pins its imageTag. After merging a pull request that touches one, and watching its runs
@@ -106,7 +108,19 @@ config:
   # merging, a pull request that changes a file, or a component's files, its base branch has also changed since its
   # merge base isn't merged, as its checks ran without that change, and the agent is asked to rebase it, issue #189.
   # Without the file only the files both changed count, "" turns that check off
+  # intakeNamespace is the namespace of the repository's general runners, arc-<owner>-<repository>-runners, whose
+  # intakeServiceAccount, arc-runner-sa by default, may send the repository's events to the events API, issue #192.
+  # claude-agent.yaml's intake job sends them with queue: true, from runners whose arc-runners release has
+  # orchestratorEvents on. The NetworkPolicy lets the namespace in. Without it the repository's events are refused
   repositories: []
+  # The events API, issue #192: the audience of the intake job's projected token, the arc-runners chart's
+  # orchestratorEvents.audience. The scheduler is in dry-run mode in this release, it logs what it would start, and
+  # the agent job still starts directly after intake
+  eventsAudience: claude-orchestrator-events
+  # Post one comment per issue or pull request when its first event arrives, marked <!-- claude-orchestrator: item -->,
+  # and edit it as the item moves through the queue. It never mentions the trigger phrase. Off by default, and not
+  # posted while dryRun is true
+  acknowledge: false
   # The recovery actions API, issue #136: the agent's cluster-action asks the server to restart a Deployment,
   # StatefulSet or DaemonSet, delete something Flux or a controller recreates, reconcile a Flux object, force a
   # HelmRelease, suspend and resume a Kustomization or HelmRelease, or clear a HelmRelease stuck uninstalling, never to
