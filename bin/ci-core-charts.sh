@@ -251,7 +251,7 @@ images="$(yq -N '.. | select(has("image")) | .image' "${work}/kind-storage.yaml"
 images="$(helm template addon "${storage}" "${kind_values[@]}" "${mirror_values[@]}" | yq -N '.. | select(has("image")) | .image' | sort -u)"
 [[ "${images}" == mirror.example.com/alpine/k8s:* ]] || fail "kind-storage images with a mirror: ${images}"
 job="$(yq -N 'select(.kind == "Job") | .metadata.name' "${work}/kind-storage.yaml")"
-cp -r "${storage}" "${work}/kind-storage-changed"
+cp -R "${storage}" "${work}/kind-storage-changed"
 echo "# changed" >> "${work}/kind-storage-changed/files/storageclasses.yaml"
 changed="$(helm template addon "${work}/kind-storage-changed" "${kind_values[@]}" | yq -N 'select(.kind == "Job") | .metadata.name')"
 [[ "${job}" == kind-storage-* && "${changed}" == kind-storage-* && "${job}" != "${changed}" ]] ||
