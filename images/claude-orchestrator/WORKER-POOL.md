@@ -1,12 +1,26 @@
 **Classification:** Internal
-**Document Status:** Draft v0.1
+**Document Status:** Draft v0.2
 **Review Status:** Unreviewed AI output
 
-# Design: capping Claude agent runs with a queue, or a fixed pool of agent workers
+# Design: the orchestrator schedules the Claude agent's runs
 
-Issue #174, raised from pc-dae-gitops/aws-eks-voters#328. This is a proposal for a human to decide on. Nothing in it
-is built yet. It compares a fixed pool of Claude agent workers, as asked for on #328, with two other ways to get the
-same result. It recommends one of them, and answers the questions the issue asks for each.
+Issue #174, raised from pc-dae-gitops/aws-eks-voters#328. This is a proposal for a human to review. Nothing in it is
+built yet.
+
+Draft v0.1 compared three options: a fixed pool of agent workers, a queue in the orchestrator that dispatches runs to
+the existing runner pods, and a queue that creates a pod per job. It recommended the second. On #174
+([comment](https://github.com/pc-dae-gitops/mac-k8s/issues/174#issuecomment-8151210643)), Paul Carlton chose to have
+the orchestrator manage the agents, and asked for more than v0.1 had:
+
+- Actions jobs send each event to the orchestrator. It stores the event, answers 2xx, and comments on the issue or pull
+  request that it is dealing with it.
+- It starts and cancels agent runs, so that work is done in the right order.
+- It finds duplicate and related items.
+- It comments on issues and pull requests to pass messages to the agent runs it started.
+- Its rules live in a ConfigMap, and it rereads them when the ConfigMap changes, without a restart.
+- It takes the resources that are free into account.
+
+This version is the design for that. The options v0.1 compared are summarised in "Options considered" at the end.
 
 ## The problem
 
@@ -15,193 +29,295 @@ Four scale sets, at `maxRunners: 2` each, can run eight agent pods at once. Each
 sidecar, after pc-dae-gitops/aws-eks-voters#329. Nothing limits agent runs across scale sets. ARC counts per scale set,
 the orchestrator doesn't count them at all, and a ResourceQuota only covers one namespace.
 
-- **Alerts start most runs.** 61 of the 71 issues opened on pc-dae-gitops/aws-eks-voters since 27 December were
-  `alert` issues, and each one starts an agent run.
+- **Alerts start most runs.** 61 of the 71 issues opened on pc-dae-gitops/aws-eks-voters between 27 and 28 December
+  were `alert` issues, and each one starts an agent run.
 - **The runs feed themselves.** Alerts about runner pods Pending for memory, e.g. pc-dae-gitops/aws-eks-voters#324 and
   #326, each started another agent pod that competed for the same memory.
-- **More events take agent pods than just agent runs.** The `authorise` job of `claude-agent.yaml`, which only asks
-  the GitHub API a question, runs on the Claude scale set. So does every Claude reviewer run, `claude-reviewer.yaml`,
-  and the alert workflow's recovery job, `alert-issues.yaml`.
-- **CI and CD starve.** On the kind node, CD and CI runner pods waited Pending with `Insufficient memory`, one CD
-  release for over an hour, see #171 and pc-dae-gitops/aws-eks-voters#328.
+- **More than agent runs take agent pods.** The `authorise` job of `claude-agent.yaml`, which only asks the GitHub API
+  a question, runs on the Claude scale set. So does every Claude reviewer run, `claude-reviewer.yaml`, and the alert
+  workflow's recovery job, `alert-issues.yaml`.
+- **CI, CD and the agent's own runs wait.** On the kind node, CD and CI runner pods waited Pending with
+  `Insufficient memory`, one CD release for over an hour, see #171 and pc-dae-gitops/aws-eks-voters#328. The run
+  answering this design's own review waited 45 minutes for a runner, and the orchestrator cancelled and reran it
+  twice.
 
 At about 12:25 UTC on 28 December the kind node, `local-control-plane`, had 15442Mi allocatable, and 14866Mi (96%) of
 it was requested. Two agent pods were Running and three more were Pending.
 
-## What any design must keep
+## What the design must keep
 
 - **Every authorised event gets answered.** No comment, review, report or alert is dropped. A plain workflow
   `concurrency` group across issues doesn't do this: GitHub keeps one pending run per group and cancels the others,
   see #173.
-- **One run at a time per issue or pull request**, as the agent job's `concurrency` group does today.
+- **One run at a time per issue or pull request.** Today the agent job's `concurrency` group does this.
 - **Per-repository scoping.** A run gets a GitHub token for its own repository only. Its session store and
   `cluster-action` calls are checked against that repository, and the agent policy depends on this.
-- **A human can follow a run**: the status comment links the run's log.
+- **A fresh pod for each run.** The agent runs with `sudo` and without permission prompts, so nothing a run leaves
+  behind may reach the next one.
+- **A human can follow a run.** The status comment links the run's log.
 - **Each cluster acts only for the repositories whose `RUNNER_PREFIX` points at it**, as the orchestrator does today.
 
-## The options
+So the agent keeps running in the existing per-repository runner pods, started as GitHub Actions runs. The
+orchestrator decides **when** each run starts, and whether it starts at all.
 
-### Option 1: a fixed pool of agent workers, a StatefulSet
+## Overview
 
-This is the design #328 asks about. A StatefulSet, `claude-worker`, runs N replicas. Each one runs a loop: it takes the
-next job from a queue in the orchestrator, runs Claude Code for it, and reports back. A small Actions job, on the
-general runners, puts each event on the queue.
+```text
+ GitHub event ──> intake job ──POST /v1/events──> orchestrator ──workflow_dispatch──> agent run
+ (comment,        (general         (2xx, stored)  │  rules (ConfigMap, reloaded)     (claude-* runner pod,
+  review, issue,   runners, a few                 │  queue, on its volume             as today)
+  alert, report)   seconds)                       │  cluster resources (read only)        │
+                                                  │                                        │
+                                                  ├── comments: acknowledgement, messages ─┤ new-comments
+                                                  └── cancels queued runs, frees slots <───┘ POST .../done
+```
 
-### Option 2: a queue in the orchestrator that dispatches agent runs to the existing runner pods
+1. An event starts a small **intake job** on the repository's general runners. It authorises the sender as
+   `authorise` does today, sends the event to the orchestrator and exits.
+2. The orchestrator **stores** the event, answers `202`, and adds it to the issue or pull request's **item** in the
+   queue. It posts one **acknowledgement comment** per item, and edits it as the item moves through the queue.
+3. Its **rules**, from a ConfigMap, decide the item's class and priority, and whether it is a duplicate of, or
+   related to, another item.
+4. Its **scheduler** starts the highest priority item that may run when there is a free slot and enough free memory
+   in the cluster. It starts the item with a `workflow_dispatch` of the repository's agent workflow.
+5. While a run goes, the orchestrator **passes it messages** as marked comments, which the agent reads with
+   `new-comments`. It **cancels** runs that are no longer needed, or that are waiting in GitHub's queue ahead of more
+   important ones.
+6. The run tells the orchestrator when it ends, and the orchestrator frees the slot and starts the next item.
 
-The orchestrator keeps the queue and a global count of running agent runs. Each event's `authorise` job moves to the
-repository's general runners. It puts the event on the queue and exits, so no pod waits. When a slot is free, the
-orchestrator starts the run with a `workflow_dispatch` of the repository's agent workflow. That run takes an agent
-runner pod, as today, and gives it back when it ends. The orchestrator never lets more than N runs go at once, across
-every repository it manages.
+## Intake
 
-### Option 3: a queue in the orchestrator that creates a pod per job
+`claude.yaml`'s triggers stay as they are, so GitHub still delivers every event. The reusable workflow's first job,
+`intake`, replaces `authorise`:
 
-This is the same as option 1, but the orchestrator creates a fresh pod, or a Kubernetes Job, for each job rather than
-keeping N pods running. No GitHub Actions runner is involved.
-
-### How they compare
-
-| | 1. Fixed pool | 2. Queue, dispatch to ARC | 3. Queue, pod per job |
-| --- | --- | --- | --- |
-| Memory cap across repositories | Yes, N pods | Yes, N runs | Yes, N pods |
-| Memory when idle | N × 1536Mi always reserved | None | None |
-| A fresh pod for each run | Only if the pod is replaced after each job, see "Isolation" | Yes, as today | Yes |
-| Where the agent App's private key lives | In the cluster, for every repository | In each repository's Actions secrets, as today | In the cluster, for every repository |
-| Run log | Must be built, e.g. through Loki | The Actions run log, as today | Must be built, e.g. through Loki |
-| The `claude-agent` action | Rewritten to run outside Actions | Unchanged, apart from new inputs | Rewritten to run outside Actions |
-| New privileges for the orchestrator | Hands out per-job credentials | Actions: write, to dispatch workflows | Creates pods in the agent namespaces, and hands out credentials |
-| Effort | Large | Medium | Large |
-| Fallback if the orchestrator is down | None | Run directly, as today | None |
-
-## Recommendation
-
-**Option 2.** It gives the memory cap and the priority order that #328 asks for, and it frees the memory when the
-agents are idle, which on a 16GB laptop is better for CI and CD than a pool that always holds its memory. It keeps
-everything the agent depends on today: a fresh pod for each run, the App key only in Actions secrets, per-repository
-namespaces and ServiceAccounts, the Actions log and the status comment. And if the orchestrator is down, the old path
-still works.
-
-Option 1 fixes the memory use at a steady level, the main thing #328 asked for. But to be safe it has to replace each
-worker's pod after every job. Then it is really option 3 with memory held while idle, and both need the agent action
-rewritten to run outside Actions and the App key held in the cluster. If a human prefers option 1, its answers are
-under each heading below, so the choice can be made from this note.
-
-#173, one alert triage at a time, then becomes the first piece of option 2: the queue with only the `alert` class
-limited, to one. If option 2 is chosen, #173 should be built as that first piece, so none of it is thrown away.
-
-## The design questions
-
-### Queue and priority
-
-**Where the queue lives.** In the orchestrator, `images/claude-orchestrator`. It is one StatefulSet replica with a
-volume, it already keeps the merge state, `state.json`, and the session store there, and it already sees every agent
-run on the repositories it manages. One replica means no locking between servers. Each cluster's server queues only
-the repositories whose `RUNNER_PREFIX` points at it, and refuses the others with `403`, as the session store and
-actions APIs do.
-
-**Putting a job on the queue (option 2).** `claude.yaml`'s events start the `authorise` job on the repository's
-general runner scale set, `<owner>-<repository>-runners`, not the Claude one. The job runs for a few seconds in a 1Gi
-CI pod rather than a 1536Mi agent pod. It does today's check, then calls
-`POST /v1/queue/<owner>/<repo>/<number>` with the event's kind, the comment or review URL, the sender and the time,
-and exits.
-
+- **It runs on `<owner>-<repository>-runners`**, the general runner scale set, for a few seconds in a 1Gi CI pod,
+  not a 1536Mi agent pod. Moving `authorise` off the Claude scale sets is worth doing on its own.
+- **It authorises as today:** the sender's permission on the repository, and the agents' and orchestrator's own
+  markers.
+- **It calls `POST /v1/events/<owner>/<repo>/<number>`** with the event's name and action, its sender, the comment,
+  review or issue ID and URL, its time, and the workflow run's ID. It sends no comment bodies: the orchestrator reads
+  those from the GitHub API with its own App, so a job can't put words in the agent's mouth.
 - **Authentication** is as for the session store: a ServiceAccount token projected for the audience
-  `claude-orchestrator-queue`, checked with a TokenReview, its namespace and ServiceAccount looked up in
-  `config.repositories`. The general runners' namespaces, `arc-<owner>-<repository>-runners`, are added to the
-  mapping, and to the NetworkPolicy. A GitHub Actions OIDC token, checked against its `repository` claim, would also
-  work from runners outside the cluster, at the cost of fetching GitHub's keys. The ServiceAccount token reuses the
-  code that is already there.
-- **The orchestrator decides the class** from the event and the issue, not from what the job says, so a job can't
-  queue itself ahead of others.
+  `claude-orchestrator-events`, checked with a TokenReview. The token's namespace and ServiceAccount are looked up in
+  `config.repositories`. The general runners' namespaces, `arc-<owner>-<repository>-runners`, are added to that
+  mapping and to the NetworkPolicy.
+- **It is idempotent.** The event's ID is the key, so a rerun of the intake job doesn't add the event twice.
+- **The orchestrator answers `202`** once the event is on its volume, and the job ends. It answers `403` for a
+  repository managed by the other cluster's server, see `RUNNER_PREFIX`, and the job fails, so it shows.
+- **When the orchestrator doesn't answer**, after three tries over a minute, the job falls back to starting the agent
+  job directly, as today, and writes a warning. An outage of the orchestrator then never stops the agent, but it
+  doesn't limit the runs either. `fallback: direct | fail` in the rules chooses this, see "Decisions for a human".
 
-**Starting a run.** When a slot is free, the orchestrator dispatches the repository's agent workflow with the
-installation token of its own App. Events started by a GitHub App's token do start workflows, unlike those started
-by `GITHUB_TOKEN`. `claude.yaml` gets a `workflow_dispatch` trigger with inputs `number`, `event` and `queue-id`, and a
-`run-name` that includes `queue-id`, so the orchestrator can find the run it started. The `claude-agent` action reads
-the issue or pull request and the comment from those inputs rather than from the event payload. The orchestrator's
-App needs Actions write on each repository.
+## Items and the queue
 
-**Slots.** One slot per run, from dispatch until the run completes. The agent's last step calls
-`POST /v1/queue/.../done`, as `agent-session` already calls the store. The orchestrator's poll checks the Actions API
-as a backstop, every 30 seconds while runs are active, and frees the slot of a run that has completed, been cancelled,
-or not started within `dispatchTimeoutMinutes`. A run that didn't start goes back on the queue.
+An **item** is an issue or pull request with events waiting for the agent. It has a state:
 
-**Order.** Highest class first, first in first out within a class:
+| State | Meaning |
+| --- | --- |
+| `queued` | Waiting for a slot, for memory, or for a related item |
+| `held` | A duplicate or related item is being worked on, see "Duplicates and related items" |
+| `dispatched` | The orchestrator has started the agent workflow, and its job is waiting for a runner |
+| `running` | The agent job has started |
+| `done` | The run ended, and there are no new events since it started |
 
-| Class | Events | Why |
-| --- | --- | --- |
-| 0, finishing work | Merge-job and orchestrator reports on the agent's pull requests, e.g. failed checks or merge conflicts | Finishes work already in flight, so its CI and CD can run and free memory |
-| 1, humans | Human comments, reviews and review comments, issues a human opened or labelled | A human is waiting |
-| 2, agents | Issues other agents raised, `claude-agent-report` reports, Claude reviewer runs | Work another run is waiting on |
-| 3, alerts | Issues labelled `alert`, and the orchestrator's still-firing nudges | Most of the load, and mostly transient |
+- **Events join their item.** A new event for a `queued` or `held` item joins it, and the item takes the higher of the
+  two priorities. Nothing is lost: the run reads every comment since its last run with `new-comments`.
+- **An event for a `dispatched` or `running` item** is passed to that run as a message, see "Messages to the agent's
+  runs". If the run has finished by the time it would read it, the item goes back to `queued`.
+- **One run per item.** The agent job's `concurrency` group stays, as a backstop.
+- **Persistence.** The queue, the items and their events are saved to the volume, as `state.json` is now, and written
+  to a temporary file and renamed, so a restart loses nothing.
+- **What it replaces.** Today's nudges, comments that mention `@claude` to start a run for an unanswered comment, and
+  the reruns of runs queued too long, become items in the queue. The orchestrator no longer needs to start the agent
+  by commenting.
 
-- **Limits per class**, e.g. `alert: 1`, so alerts can never fill every slot, which is #173.
-- **Ageing.** An entry goes up one class for every `ageMinutes` it waits, 30 by default, so alerts aren't starved
-  while humans are busy.
-- **One run per issue.** An entry for an issue or pull request that already has a run going waits until that run ends.
-  The agent's `concurrency` group stays as a backstop.
-- **Merging.** A new event for an issue that already has an entry on the queue joins that entry, at the higher of the
-  two classes. Nothing is lost by this: the run reads every comment since the last run with `new-comments`.
-- **Persistence.** The queue is saved to the volume, like `state.json`, so a restart doesn't lose it.
+## Rules
 
-**Option 1 and 3.** The queue, classes and limits are the same. The worker, or the pod the orchestrator creates, takes
-the job from the queue instead of a dispatched workflow.
+The rules are in a ConfigMap, `claude-orchestrator-rules`, as `rules.yaml`, separate from `config.json`, which keeps
+the repositories, the App and the APIs.
 
-### Isolation
+- **Reloading.** It is mounted as a volume, not with `subPath`, so the kubelet updates the file within about a minute
+  of the ConfigMap changing. The orchestrator checks the file's content hash each tick. When it changes, it parses and
+  validates the new rules, logs the change, and uses them from the next decision. **Invalid rules are refused**: it
+  keeps the last good ones, logs why, and sets a metric, so a mistake in the ConfigMap never stops the queue.
+- **Where they come from.** The chart renders the ConfigMap from `rules:` in its values. The configuration
+  repository's `apps.yaml` sets them per cluster, so a change is a reviewed pull request, as for any other setting.
+- **Validation in CI.** `bin/ci-claude-orchestrator.sh` loads the chart's default rules and the example rules below
+  with the orchestrator's own parser, and runs the scheduling tests against them.
 
-**Option 2** keeps today's isolation: a fresh pod per run, from the repository's own scale set, with its own
-namespace, `claude-runner-sa`, checkout, `sudo` installs, scratch files and App token for one repository.
+An example, with the defaults suggested for the kind cluster:
 
-**Options 1 and 3** run every repository's jobs on shared workers, so:
+```yaml
+# The classes, highest priority first. The first rule that matches an event gives its class
+classes:
+  - name: finishing
+    # Reports on the agent's own pull requests: failed checks, conflicts, the merge job's reports
+    match:
+      - {event: issue_comment, author: agent-app, bodyStartsWith: "<!-- claude-agent-report", on: agent-pull-request}
+      - {event: pull_request_review, author: claude-reviewer, on: agent-pull-request}
+    priority: 100
+  - name: human
+    match:
+      - {author: human}
+    priority: 80
+  - name: agents
+    # Issues other agents raised, and reports on the issues they were raised from
+    match:
+      - {event: issues, action: opened, author: agent-app}
+      - {event: issue_comment, author: agent-app, bodyStartsWith: "<!-- claude-agent-report"}
+    priority: 60
+  - name: alert
+    match:
+      - {label: alert}
+    priority: 40
+    limit: 1                 # at most one alert run at a time, #173
+# An item waiting longer than this goes up by one class, so alerts aren't starved while humans are busy
+ageing:
+  minutes: 30
+# The capacity
+slots: 2                     # agent runs at once, across every repository this server manages
+resources:
+  podMemory: 1536Mi          # what one agent run requests, runner and BuildKit sidecar
+  reserveMemory: 1536Mi      # kept free for CD and CI, on top of podMemory
+  waitForPendingIn: ["^cd-", "^arc-"]   # don't start a run while these namespaces have pods Pending
+# Duplicates and related items
+duplicates:
+  - name: same-alert
+    match: {label: alert}
+    key: "{alertname}/{namespace}/{workload}"   # from the alert issue's labels
+    action: hold             # hold: run after the first one, if still open; merge: comment and close as a duplicate
+  - name: runner-memory
+    # Alerts about runner pods Pending for memory are the cluster being busy, not a fault each needs a run for
+    match: {label: alert, alertname: KubePodNotReady, namespace: "^(arc|cd|claude)-"}
+    key: "runner-memory"
+    action: hold
+related:
+  - pull-request-closes-issue   # an agent's pull request and the issue it closes are one unit
+  - claude-origin               # an issue raised from another is related to its origin
+cancel:
+  queuedRuns: true           # cancel a dispatched run still waiting for a runner when a higher priority item needs its slot
+  runningRuns: whenClosed    # never, or whenClosed: the item was closed, e.g. the alert resolved, before the run did anything
+fallback: direct             # when the intake job can't reach the orchestrator: direct or fail
+acknowledge: true            # post the acknowledgement comment
+```
 
-- **The pod must be replaced after each job.** Resetting the workspace in place isn't enough. The agent runs with
-  `sudo`, so a job can change anything in the container. An `emptyDir` also survives a container restart, so
-  restarting the container doesn't clear it either. For option 1, the orchestrator deletes the worker's pod when the
-  job ends, and the StatefulSet makes a new one. That is option 3 with the memory held while idle.
-- **Credentials are made per job.** The worker has no standing GitHub credentials. The orchestrator, which would then
-  hold the agent App's private key, mints an installation token limited to the job's repository, plus the
-  cross-repository issue tokens `mint-issue-tokens.sh` makes today, and gives them to that job only. The key could
-  then write to every repository the App is installed on, so it would live in Vault, not in the pod spec. Today it is
-  only in each repository's Actions secrets.
-- **Per-repository checks change.** The session store and `cluster-action` map a runner's namespace and
-  ServiceAccount to one repository. Shared workers have one ServiceAccount, so the orchestrator would give each job a
-  token it signs, naming the repository and issue, and check that token instead.
-- **Claude Code's OAuth token** is already shared by all four agent scale sets, so sharing it isn't new.
+The matchers are a small fixed vocabulary: `event`, `action`, `author` (`human`, `agent-app`, `orchestrator-app` or
+`claude-reviewer`), `label`, `repository`, `on` (`issue`, `pull-request` or `agent-pull-request`), `bodyStartsWith`,
+and the alert's labels. Regular expressions are allowed only where noted. There is no expression language to evaluate,
+so a ConfigMap edit can't run code in the orchestrator.
 
-### Visibility
+## Scheduling
 
-**Option 2** is unchanged: the dispatched run has its own Actions log, the status comment links it, and the
-orchestrator's queued notice, which it already posts for runs waiting for a runner, says where the entry is in the
-queue, e.g. "queued, 2 ahead, alerts are limited to one at a time".
+Each tick, every 15 seconds and whenever an event arrives or a run ends, the scheduler:
 
-**Options 1 and 3** need a replacement for the Actions log:
+1. **Counts the slots in use:** items `dispatched` or `running`. It confirms them against the Actions API, to catch a
+   run that ended without calling `done`.
+2. **Reads the cluster's resources**, see "Resources".
+3. **Orders the `queued` items** by priority, with ageing, then by the time of their oldest event.
+4. **Starts the first one that may run.** It must have a free slot, be within its class's `limit`, have enough free
+   memory, and not be held by a related item that is running. It starts it with `workflow_dispatch` on the
+   repository's agent workflow, as its own App, with `number`, `item` and `event` inputs. Its `run-name` includes the
+   item's ID, so the orchestrator finds the run it started. It repeats until nothing more may start.
 
-- The worker writes the run's log to stdout, labelled with the repository and issue. The cluster's otel collectors
-  send it to Loki, and the status comment links a Grafana Explore query for it. This only works for people who can
-  reach the cluster's Grafana, the kind cluster's is on a laptop.
-- Or the small Actions job stays running and streams the worker's log into its own. That holds a general runner pod
-  for as long as the agent runs, up to 120 minutes, which goes back to the problem the pool solves.
+The agent workflow gets a `workflow_dispatch` trigger. The `claude-agent` action reads the issue or pull request number
+and the events from those inputs, rather than from the event payload, when it was dispatched. Its last step calls
+`POST /v1/events/<owner>/<repo>/<number>/done` with the run ID, as `agent-session` already calls the session store.
 
-### Cluster access
+### Cancelling
 
-**Option 2** is unchanged. The arc-runners chart still mounts `clusterReader`, `targetReader` and `sessionStore`, and
-the configuration repository's `apps.yaml` still sets the Grafana URL and token per scale set.
+- **A dispatched run still waiting for a runner**, when a higher priority item is waiting for its slot and
+  `cancel.queuedRuns` is on: the orchestrator cancels the run and puts its item back in the queue, ahead of others in
+  its class. Nothing is lost, because the agent hadn't started.
+- **A running run**, only when `cancel.runningRuns: whenClosed` and its item was closed before the agent did anything.
+  For example, an alert issue that the alert workflow closed because the alert resolved, with no branch pushed and no
+  comment posted yet. A run that has started work is never cancelled for priority. Stopping an agent part way through
+  a change can leave a branch half pushed or a comment unanswered, and the run ends on its own within
+  `timeout-minutes`.
+- Each cancel edits the item's acknowledgement comment to say why.
 
-**Options 1 and 3** need the same mounts on the worker pods. They are the same for every repository today: the
-cluster reader is one ClusterRole, the target kubeconfig and AWS credentials are one Vault secret, and the Grafana
-Viewer token is one value. So one set on the worker is enough, as long as the session store and `cluster-action`
-check the job token from "Isolation" rather than the ServiceAccount.
+## Resources
 
-### Image builds
+The orchestrator gets read-only access to nodes and pods: `get`, `list` and `watch` on `nodes` and `pods`, cluster
+wide. This is added to its ClusterRole, and nothing else changes. Each tick it works out, per node, allocatable memory
+minus the memory requests of the pods that aren't finished, as the scheduler does.
 
-**Option 2** is unchanged. Each agent pod has its rootless BuildKit sidecar, `runner.buildkit`, with its cache in an
-`emptyDir` that goes with the pod.
+- **It starts a run only when** some node has `podMemory + reserveMemory` free, and no pod is Pending in the
+  namespaces that `waitForPendingIn` names, the CD and CI runners, which have priority over the agents.
+- **It doesn't replace the scheduler**: the pod's requests still decide where it runs. It only stops the orchestrator
+  from starting runs whose pods would wait Pending and hold back CD and CI.
+- **On EKS**, where a cluster autoscaler can add nodes, `resources` can be left out, so only `slots` limits the runs.
+- **The acknowledgement comment says why an item waits**, e.g. "waiting for memory: 1.1Gi free, a run needs 1.5Gi and
+  1.5Gi is kept for CD and CI".
 
-**Options 1 and 3** have the same sidecar on each worker pod. Replacing the pod after each job also clears BuildKit's
-cache, so no repository's build layers reach another's. The sidecar's 256Mi request counts towards N × 1536Mi.
+## Duplicates and related items
 
-### Sizing
+- **Duplicates** share a `key` from a `duplicates` rule. For alerts, the key is built from the alert issue's labels,
+  which the alert workflow writes into the issue. The first item runs. The others are:
+  - `hold`: held, and the orchestrator comments on each, linking the first. When the first run ends, a held item
+    still open goes back to `queued`, and its run is told about the first one's outcome, so it can usually just
+    confirm and close.
+  - `merge`: the orchestrator comments with a link to the first, and the agent's run for the first one is told about
+    it. The alert workflow closes the issue when the alert resolves, as it does now.
+- **Related items** are run one at a time, as if they were one item: an agent's pull request and the issue it closes,
+  and an issue and the issues raised from it with a `claude-origin` marker in the same repository. When one of them is
+  running, an event for another is passed to that run as a message, and queued for its own run afterwards.
+- **The orchestrator never closes an issue or pull request itself.** Closing a duplicate is left to the alert
+  workflow, the agent, or a human.
+
+## Messages to the agent's runs
+
+The orchestrator talks to a run with comments on the item, marked `<!-- claude-orchestrator: message -->`. They never
+mention the trigger phrase, so they don't start runs.
+
+- **`new-comments` prints them**, as it does the agents' reports. It doesn't today: it skips bot comments other than
+  the reviewer's and the reports. So the agent reads them between steps and while `wait-checks` polls.
+- **They are for:** a new event on a related or duplicate item ("alert #412 fired for the same pod, treat it as the
+  same cause"), a change of state the run should know about ("this issue was closed by the alert workflow, the alert
+  has resolved"), and resource pressure ("CD for your merged fix is waiting for memory, don't start an image build
+  now").
+- **The agent policy** gets a rule for them: act on them as on an agent's report, and answer a human's comment that
+  one points to as usual.
+
+## The acknowledgement comment
+
+One comment per item, marked `<!-- claude-orchestrator: item -->`. The orchestrator posts it when the item's first
+event arrives and edits it after that, so it doesn't add a comment for every event:
+
+> Received [a comment by `paul-carlton`](#). Queued: class human, 1 ahead of it, 2 of 2 slots in use. Waiting for
+> memory: 1.1Gi free, a run needs 1.5Gi and 1.5Gi is kept for CD and CI.
+
+It then says `dispatched` with the run's link, `held` with the item it waits for, or `cancelled` and why. The agent's
+own status comment, with the run's log, is unchanged. Edits notify nobody, which is right for a progress note. Anything
+a human must act on still goes in a new comment.
+
+## Visibility
+
+- **The run's log** stays in GitHub Actions, linked from the agent's status comment, as today.
+- **`GET /v1/queue`**, in the cluster, lists the items, their state and why each waits, for `kubectl port-forward` and
+  for the agent when it triages an alert about the runners.
+- **Metrics** on `/metrics`, for the cluster's Prometheus: items by state and class, slots in use, free memory as the
+  orchestrator sees it, dispatches, cancels, the rules' hash and whether the last reload was refused. A Grafana panel
+  in the observability repository can show them, as a separate issue there.
+
+## What stays the same
+
+- **Isolation.** A fresh pod per run, from the repository's own scale set, with its own namespace,
+  `claude-runner-sa`, checkout, `sudo` installs, scratch files and App token for one repository.
+- **Cluster access.** The arc-runners chart's `clusterReader`, `targetReader` and `sessionStore` mounts, and the
+  Grafana URL and token per scale set in the configuration repository's `apps.yaml`.
+- **Image builds.** The rootless BuildKit sidecar, `runner.buildkit`, with its cache in an `emptyDir` that goes with
+  the pod.
+
+## What the orchestrator needs
+
+- **Its GitHub App** needs Actions read and write on each repository, to dispatch and cancel runs. It already has
+  Issues and Pull requests write, for its comments.
+- **Its ClusterRole** gets `get`, `list` and `watch` on `nodes` and `pods`.
+- **Its NetworkPolicy** lets the general runners' namespaces reach the events API.
+- **The agent's workflows** get the `intake` job and a `workflow_dispatch` trigger. This is a change to
+  `claude-agent.yaml`, the agent's own workflow, so its trigger checks must stay as strict as `authorise`'s are now.
+
+## Sizing
 
 On the kind node, from `bin/ci-local-memory.sh` in the configuration repository and the Memory section of its README:
 13.5Gi allocatable on a 16GB Docker VM, of which the pods that always run request 7.0Gi, leaving about 6.5Gi for
@@ -209,51 +325,64 @@ runners. The live node, with more memory, had 15442Mi allocatable.
 
 | Pods | Request each | Count | Total |
 | --- | --- | --- | --- |
-| Claude agent runs, N | 1536Mi | 2 | 3Gi |
+| Claude agent runs, `slots` | 1536Mi | 2 | 3Gi |
 | CD runner | 1536Mi | 1 | 1.5Gi |
 | CI runners | 1Gi | 2 | 2Gi |
 | | | | 6.5Gi |
 
-- **kind: N = 2, alerts limited to 1.** One slot is then always free for humans and other agents, and one CD and two
-  CI pods fit next to them without waiting.
-- **EKS: N from the node group's size**, a value in `apps.yaml`. The node group can scale out, so there the limit is
-  mostly about cost and Claude's own rate limits.
+- **kind: `slots: 2`, alerts limited to 1.** One slot is then always free for humans and other agents. The memory check
+  holds runs back when CD and CI need more than this table.
+- **EKS: `slots` from the node group's size**, set in `apps.yaml`.
 - `maxRunners` on each Claude scale set stays at 2, so one repository can use both slots when the others are quiet.
-- `bin/ci-local-memory.sh` should count N agent pods, not one per scale set.
+  The scale sets' `minRunners: 0` means no memory is held while the agents are idle.
 
-With option 1, N × 1536Mi is reserved even when the agents are idle, 3Gi on kind for N = 2. That is about a fifth of
-the node, held from CI and CD most of the time.
+## Delivery
 
-### Migration
+Each step is a pull request, can be rolled back on its own, and is switched on per repository with a `queue: true`
+input on `claude-agent.yaml`. pc-dae-gitops/aws-eks-voters goes first, as it has most of the alerts.
 
-For option 2, a step at a time, each one reversible:
+1. **Intake.** The `intake` job on the general runners, the events API, the store and the acknowledgement comment.
+   The scheduler is in dry-run mode: it logs what it would start, and the agent still starts directly. This tests the
+   rules on real events.
+2. **Rules.** The rules ConfigMap, its reload, validation and CI check.
+3. **The scheduler.** `workflow_dispatch`, slots, class limits and `done`, for one repository, then all of them. With
+   `alert: 1` this delivers #173.
+4. **Resources.** The nodes and pods RBAC and the memory check.
+5. **Duplicates and related items.**
+6. **Messages to the agent's runs**, with the `new-comments` and agent policy changes.
+7. **Cancelling.**
+8. **Metrics and `GET /v1/queue`**, and an issue on the observability repository for the panel.
 
-1. **Move `authorise` to the general runners**, in `claude-agent.yaml`, `claude-reviewer.yaml` and the alert workflow's
-   recovery job where it doesn't need the agent's tools. This is worth doing anyway: it stops every comment taking a
-   1536Mi pod for a few seconds.
-2. **The queue API, in dry-run mode.** The orchestrator accepts entries, orders them, and logs what it would dispatch,
-   without dispatching. `authorise` still starts the agent job directly. This tests the order against real traffic.
-3. **One repository.** A `queue: true` input on `claude-agent.yaml`, set in pc-dae-gitops/aws-eks-voters's
-   `claude.yaml` first, as it has most of the alerts. Its runs go through the queue, the other repositories' don't.
-4. **Every repository**, then lower the Claude scale sets' `minRunners` and `maxRunners` if the queue makes them too
-   high.
-5. **Rollback** at any step: set `queue: false`, or turn off the orchestrator's queue. The runs start directly, as
-   today. If the queue API doesn't answer, `authorise` starts the run directly and logs a warning, so an orchestrator
-   outage never stops the agent. Whether to fail open like this, or wait, is a decision for a human, see below.
-
-For options 1 and 3, keep the ARC agent scale sets running as the fallback until the workers have handled every kind
-of event for a week, then move one repository at a time, as in step 3.
+The nudges and queued-run reruns are kept until step 3 is on for every repository, then removed. Rollback at any step
+is `queue: false`, and the agent starts directly, as today.
 
 ## Decisions for a human
 
-1. **Which option**: 2, recommended, 1 as #328 suggested, or 3.
-2. **N, and the per-class limits**, on kind and on EKS. Suggested: N = 2 and `alert: 1` on kind.
-3. **The class order**, and whether the Claude reviewer should share the agent's slots or have its own limit.
-4. **Fail open or closed** when the orchestrator doesn't answer: start the run anyway (suggested), or keep it in GitHub
-   and retry.
-5. **For options 1 and 3**: whether the agent App's private key may live in the cluster's Vault.
+1. **The design as a whole**, so that its steps can be raised as issues.
+2. **The default rules** above: the classes and their order, `slots: 2`, `alert: 1`, the memory reserve and the
+   ageing time.
+3. **Cancelling running runs**: never, or only when the item closed before the run did anything (suggested).
+4. **When the orchestrator doesn't answer**: start the run directly (suggested), or fail the intake job and leave the
+   event for a human.
+5. **Duplicates of alerts**: `hold` them (suggested), or `merge` them and let the alert workflow close them.
+6. **Whether the Claude reviewer's runs go through the same queue**, and in which class. Suggested: yes, in `agents`.
 
-Once a human has chosen, the work can be split into issues, starting with step 1 of the migration and #173.
+## Options considered
+
+Draft v0.1 compared three ways to cap the runs. Paul Carlton chose the orchestrator-managed one on #174.
+
+| | 1. Fixed pool | 2. Queue, dispatch to ARC (this design) | 3. Queue, pod per job |
+| --- | --- | --- | --- |
+| Memory cap across repositories | Yes, N pods | Yes, N runs and the memory check | Yes, N pods |
+| Memory when idle | N × 1536Mi always reserved | None | None |
+| A fresh pod for each run | Only if the pod is replaced after each job | Yes, as today | Yes |
+| Where the agent App's private key lives | In the cluster, for every repository | In each repository's Actions secrets, as today | In the cluster, for every repository |
+| Run log | Must be built, e.g. through Loki | The Actions run log, as today | Must be built, e.g. through Loki |
+| The `claude-agent` action | Rewritten to run outside Actions | Unchanged, apart from new inputs | Rewritten to run outside Actions |
+| Fallback if the orchestrator is down | None | Run directly, as today | None |
+
+A fixed pool only stays safe if each worker's pod is replaced after every job, as the agent runs with `sudo`. Then it
+is option 3 with its memory held while idle.
 
 ## AI Generation Disclosure
 
@@ -263,24 +392,25 @@ Once a human has chosen, the work can be split into issues, starting with step 1
 | AI Model | Claude Opus 5.5 (`claude-opus-5-5`) |
 | AI Platform | Claude Code, through claude-code-action in GitHub Actions |
 | Human Accountable | Paul Carlton |
-| Date of Generation | 28 December 2026 |
-| Document Status | Draft v0.1 |
+| Date of Generation | 28 December 2026, updated the same day for Paul Carlton's choice of design |
+| Document Status | Draft v0.2 |
 | Review Status | Unreviewed AI output |
 | Classification | Internal |
 | Intended Audience and Distribution Scope | The maintainers of pc-dae-gitops/mac-k8s and its configuration repositories |
 | Personal Data | No |
-| Known Limitations | A design proposal, nothing in it is built or tested. The memory figures are a snapshot of the kind node at about 12:25 UTC on 28 December 2026 and the configuration repository's figures for a 16GB Docker VM, and change with every chart and value change. It hasn't checked whether GitHub's workflow dispatch API returns the run it started, so it finds the run by a `queue-id` in its name. EKS sizing isn't worked out, as the EKS cluster doesn't exist at the moment |
+| Known Limitations | A design proposal, nothing in it is built or tested. The memory figures are a snapshot of the kind node at about 12:25 UTC on 28 December 2026 and the configuration repository's figures for a 16GB Docker VM, and change with every chart and value change. The rules' schema is a sketch for review, not final. It hasn't checked whether GitHub's workflow dispatch API returns the run it started, so it finds the run by the item ID in its name. EKS sizing isn't worked out, as the EKS cluster doesn't exist at the moment. Paul Carlton's comment ends at "The Orchestrator should be sensitive to resources available", so this may not cover all he meant |
 
 ## Input Document Register
 
 | Ref | Title | Type | Author/Source | Date | Classification | How Used |
 | --- | --- | --- | --- | --- | --- | --- |
-| IDR-001 | Issue #174, Design: a fixed pool of Claude agent workers fed by a queue, instead of a runner pod per run | Conversation | pc-dae-gitops/mac-k8s, the Claude agent, for pc-dae-gitops/aws-eks-voters#328 | 28 December 2026 | Internal | The questions this note answers |
-| IDR-002 | pc-dae-gitops/aws-eks-voters#328 and its comments, including Paul Carlton's proposal of a Claude server StatefulSet and the decision to raise this issue | Conversation | pc-dae-gitops/aws-eks-voters, Paul Carlton and the Claude agent | 28 December 2026 | Internal | The problem, its evidence, the goal of stable, capped memory use and prioritised work |
-| IDR-003 | Issue #173, Run alert-triggered Claude agent runs one at a time per cluster, without dropping alerts | Conversation | pc-dae-gitops/mac-k8s, the Claude agent | 28 December 2026 | Internal | Why a workflow `concurrency` group drops events, and the alert class's limit |
-| IDR-004 | `.github/workflows/claude-agent.yaml`, `claude.yaml`, `claude-reviewer.yaml`, `alert-issues.yaml` and `.github/actions/claude-agent` | Source code | pc-dae-gitops/mac-k8s | 28 December 2026 | Internal | Which jobs run on the Claude scale sets, the per-issue `concurrency` group, the token minting and the action's steps |
-| IDR-005 | `local-cluster/apps/arc-runners/chart` | Source code | pc-dae-gitops/mac-k8s | 28 December 2026 | Internal | The runner pods' mounts, `clusterReader`, `targetReader`, `sessionStore`, and the BuildKit sidecar |
-| IDR-006 | `images/claude-orchestrator`, its README and code | Source code | pc-dae-gitops/mac-k8s | 28 December 2026 | Internal | The session store's and actions API's authentication, the state file, the queued notices and `RUNNER_PREFIX` |
-| IDR-007 | `local-cluster/apps/inputs/apps.yaml` and README.md's Memory section | Configuration | pc-dae-gitops/aws-eks-voters | 28 December 2026 | Internal | The Claude, CI and CD scale sets' sizes, priorities and `maxRunners`, and the node's memory budget |
-| IDR-008 | The kind cluster's node and runner pods | Cluster state | `kubectl` in the kind cluster, read only | 28 December 2026 | Internal | The node's allocatable and requested memory, and the agent pods Running and Pending |
-| IDR-009 | AI Training Data / General Knowledge | AI Training Data / General Knowledge | Anthropic | June 2026 | Public | GitHub Actions' `workflow_dispatch`, `concurrency` and OIDC tokens, and Kubernetes scheduling, StatefulSets and `emptyDir` volumes |
+| IDR-001 | Paul Carlton's comment on issue #174, choosing an orchestrator that manages the Claude agents | Conversation | pc-dae-gitops/mac-k8s, Paul Carlton | 28 December 2026 | Internal | The design's requirements: intake, acknowledgement, starting and cancelling runs, duplicates, messages, rules in a reloaded ConfigMap and resource awareness |
+| IDR-002 | Issue #174, Design: a fixed pool of Claude agent workers fed by a queue, instead of a runner pod per run | Conversation | pc-dae-gitops/mac-k8s, the Claude agent, for pc-dae-gitops/aws-eks-voters#328 | 28 December 2026 | Internal | The questions the design answers |
+| IDR-003 | pc-dae-gitops/aws-eks-voters#328 and its comments, including Paul Carlton's proposal of a Claude server StatefulSet | Conversation | pc-dae-gitops/aws-eks-voters, Paul Carlton and the Claude agent | 28 December 2026 | Internal | The problem, its evidence, the goal of stable, capped memory use and prioritised work |
+| IDR-004 | Issue #173, Run alert-triggered Claude agent runs one at a time per cluster, without dropping alerts | Conversation | pc-dae-gitops/mac-k8s, the Claude agent | 28 December 2026 | Internal | Why a workflow `concurrency` group drops events, and the alert class's limit |
+| IDR-005 | `.github/workflows/claude-agent.yaml`, `claude.yaml`, `claude-reviewer.yaml`, `alert-issues.yaml` and `.github/actions/claude-agent`, including `new-comments` | Source code | pc-dae-gitops/mac-k8s | 28 December 2026 | Internal | Which jobs run on the Claude scale sets, the per-issue `concurrency` group, the `authorise` checks, and which comments `new-comments` prints |
+| IDR-006 | `images/claude-orchestrator`, its README and code, and its chart, `local-cluster/apps/claude-orchestrator/chart` | Source code | pc-dae-gitops/mac-k8s | 28 December 2026 | Internal | The session store's authentication, the state file, the nudges and queued-run reruns, how its config is loaded and mounted |
+| IDR-007 | `local-cluster/apps/arc-runners/chart` | Source code | pc-dae-gitops/mac-k8s | 28 December 2026 | Internal | The runner pods' mounts and the BuildKit sidecar |
+| IDR-008 | `local-cluster/apps/inputs/apps.yaml` and README.md's Memory section | Configuration | pc-dae-gitops/aws-eks-voters | 28 December 2026 | Internal | The Claude, CI and CD scale sets' sizes, priorities and `maxRunners`, and the node's memory budget |
+| IDR-009 | The kind cluster's node and runner pods | Cluster state | `kubectl` in the kind cluster, read only | 28 December 2026 | Internal | The node's allocatable and requested memory, and the agent pods Running and Pending |
+| IDR-010 | AI Training Data / General Knowledge | AI Training Data / General Knowledge | Anthropic | June 2026 | Public | GitHub Actions' `workflow_dispatch`, run cancellation and `concurrency`, Kubernetes scheduling, ConfigMap volume updates, StatefulSets and `emptyDir` volumes |

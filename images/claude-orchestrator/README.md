@@ -17,8 +17,9 @@ A small Python server, issue #118, that runs in the kind cluster next to the Cla
   controller undo by recreating, Flux reconciles, and suspends and resumes. It never changes an object's settings,
   which change by pull request. See "The recovery actions API".
 
-A proposal to cap the agent's runs across repositories, with a queue in this server or a fixed pool of agent workers,
-issue #174, is in [WORKER-POOL.md](WORKER-POOL.md), for a human to decide on. None of it is built yet.
+A design for this server to schedule the agent's runs across repositories, with a queue, rules in a ConfigMap and a
+check of the cluster's free memory, issue #174, is in [WORKER-POOL.md](WORKER-POOL.md), for a human to review. None of
+it is built yet.
 
 It runs no Claude itself. It uses its own GitHub App, `pc-dae-claude-orchestrator`, so its comments appear as
 `pc-dae-claude-orchestrator[bot]`, not as the agent.
@@ -479,5 +480,5 @@ make test                      # pytest in a virtual environment
 | IDR-012 | Paul Carlton's comment on issue #144, asking for the orchestrator's rate limit to be configurable, by default once a minute | Conversation | pc-dae-gitops/mac-k8s, Paul Carlton | 27 December 2026 | Internal | The per-object rate limit's window and its default |
 | IDR-011 | `.github/actions/alert-issues/alert_issues.py` and `alerts/README.md` | Source code | pc-dae-gitops/mac-k8s | 27 December 2026 | Internal | The still firing comment's marker, its edits and which App posts it |
 | IDR-013 | Issue #183, "claude-orchestrator chart: don't render config keys an older pinned image rejects", raised from pc-dae-gitops/aws-eks-voters#320, and Paul Carlton's comment choosing both of its options | Conversation | pc-dae-gitops/mac-k8s, the Claude agent and Paul Carlton | 28 December 2026 | Internal | Why the 0.8.0 server rejected the chart's config, leaving default keys out of it, and the check against earlier releases |
-| IDR-014 | Issue #174, Design: a fixed pool of Claude agent workers fed by a queue, and `WORKER-POOL.md` | Conversation | pc-dae-gitops/mac-k8s, the Claude agent | 28 December 2026 | Internal | The link to the worker pool proposal |
+| IDR-014 | Issue #174, Design: a fixed pool of Claude agent workers fed by a queue, and `WORKER-POOL.md` | Conversation | pc-dae-gitops/mac-k8s, the Claude agent | 28 December 2026 | Internal | The link to the design for scheduling the agent's runs |
 | IDR-005 | AI Training Data / General Knowledge | AI Training Data / General Knowledge | Anthropic | June 2026 | Public | GitHub's REST API, Kubernetes TokenReviews, RBAC, ValidatingAdmissionPolicy and CEL, Flux's reconcile annotations and Python's standard library |

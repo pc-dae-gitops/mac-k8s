@@ -15,10 +15,10 @@
 # chart's appVersion, and, given a base commit, that a change to the image raises it, with bin/ci-arc-runner-version.sh,
 # and that the chart's default imageTag is latest, which the configuration repositories override, issue #153.
 # Checks the image's Markdown documents, README.md and WORKER-POOL.md, issue #174: their classification and status
-# labels, that the status matches their AI Generation Disclosure, their Input Document Register, and their relative links.
+# labels, that the status matches their AI Generation Disclosure, their Input Document Register, their relative links, and that their yaml code blocks parse.
 # Installs hadolint and kubeconform with bin/ci-tools.sh. Needs python3, helm, yq and jq.
 # Usage: bin/ci-claude-orchestrator.sh [<base commit> [<head commit>]]
-# Version: 1.8
+# Version: 1.9
 
 set -euo pipefail
 
@@ -451,6 +451,16 @@ for b in bad:
     print(b, file=sys.stderr)
 sys.exit(1 if bad else 0)
 PYEOF
+
+for doc in "${IMAGE_DIR}"/*.md; do
+    # Each yaml code block in the documents, e.g. WORKER-POOL.md's rules, must parse
+    awk -v out="${work}/doc-yaml" '/^```yaml$/ {n++; f=1; next} /^```/ {f=0} f {print > (out "-" n ".yaml")}' "${doc}"
+    for block in "${work}"/doc-yaml-*.yaml; do
+        [[ -e "${block}" ]] || continue
+        yq '.' "${block}" > /dev/null 2>&1 || fail "$(basename "${doc}") has a yaml block that doesn't parse"
+        rm -f "${block}"
+    done
+done
 
 echo "--- the image's version"
 # The chart's appVersion is the version, its imageTag is latest, see above
