@@ -172,7 +172,6 @@ config:
 # the API server, whatever its code does: no creates, no subresources, nothing cluster-scoped or in a denied namespace,
 # deletes only of the allowed kinds with a controller owner or Flux's labels, and updates only of the restart, reconcile
 # and suspend fields. Turn it off only on a cluster without ValidatingAdmissionPolicy, Kubernetes before 1.30. Off, the
-# server gets no delete on custom resources either, so delete-custom-resources, issue #163, is refused by RBAC. Off, the
 # server gets no delete on custom resources either, so delete-custom-resources, issue #163, is refused by RBAC
 admissionPolicy:
   enabled: true
