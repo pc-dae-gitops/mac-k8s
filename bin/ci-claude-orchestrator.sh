@@ -7,14 +7,16 @@
 # session store, so the two agree on the API, and the agent's recovery actions client, cluster-action, against its
 # actions API, issue #136. Checks the chart's actions RBAC grants only the actions' verbs, that the chart's
 # config.actions.kinds and allowed defaults are the server's, that the RBAC and admission policy follow a custom
-# allowed, and that the chart and the server both refuse an invalid one, issue #166, and runs
+# allowed, and that the chart and the server both refuse an invalid one, issue #166, that config.json leaves out the
+# default kinds and allowed and that every earlier release from 0.8.0 loads it, bin/ci-claude-orchestrator-compat.sh,
+# and its test, issue #183, and runs
 # bin/test/claude-orchestrator-admission-test.sh, which checks the RBAC and admission policy against a real API server.
 # Checks the image's version, images/claude-orchestrator/VERSION, is the
 # chart's appVersion, and, given a base commit, that a change to the image raises it, with bin/ci-arc-runner-version.sh,
 # and that the chart's default imageTag is latest, which the configuration repositories override, issue #153.
 # Installs hadolint and kubeconform with bin/ci-tools.sh. Needs python3, helm, yq and jq.
 # Usage: bin/ci-claude-orchestrator.sh [<base commit> [<head commit>]]
-# Version: 1.7
+# Version: 1.8
 
 set -euo pipefail
 
@@ -204,18 +206,38 @@ rules="$(yq '[.[] | select(.apiGroups | any_c(test("^\\*$")) | not)]' <<< "${rul
     fail "the server isn't told its own namespace, POD_NAMESPACE"
 
 echo "--- the recovery actions' verbs and kinds from config.actions.allowed and kinds, issue #166"
-# The chart's defaults are the server's, today's actions
+# The chart's defaults, values.yaml's, are the server's, today's actions
+yq -o=json '.config.actions' "${CHART}/values.yaml" > "${work}/values-actions.json"
 (cd "${IMAGE_DIR}" && "${work}/venv/bin/python" -I -c '
 import json, sys
 sys.path.insert(0, ".")
 from claude_orchestrator import config
-c = json.load(open(sys.argv[1]))["actions"]
+c = json.load(open(sys.argv[1]))
 assert {v: tuple(k) for v, k in c["allowed"].items()} == config.DEFAULT_ALLOWED, c["allowed"]
 kinds = {n: config.Kind(n, k["api"], k["plural"], tuple(k["aliases"])) for n, k in c["kinds"].items()}
 assert kinds == config.DEFAULT_KINDS, kinds
+' "${work}/values-actions.json") || fail "the chart's config.actions.kinds and allowed defaults aren't the server's"
+# config.json leaves out kinds and allowed while they are the defaults, so a release before 0.10.0, which rejects
+# them, still loads it, and the server applies the same defaults, issue #183. That they are left out also checks the
+# chart's claude-orchestrator.newActionDefaults are values.yaml's
+for rendered in config actions-config; do
+    [[ "$(jq -c '.actions | (has("kinds"), has("allowed"))' "${work}/${rendered}.json" | tr '\n' ' ')" == "false false " ]] ||
+        fail "the chart's ${rendered}.json has the default config.actions.kinds or allowed, which releases before 0.10.0 reject"
+done
+(cd "${IMAGE_DIR}" && "${work}/venv/bin/python" -I -c '
+import sys
+sys.path.insert(0, ".")
+from claude_orchestrator import config
 a = config.load(sys.argv[1]).actions
 assert a.allowed == config.DEFAULT_ALLOWED and a.kinds == config.DEFAULT_KINDS
-' "${work}/actions-config.json") || fail "the chart's config.actions.kinds and allowed defaults aren't the server's"
+' "${work}/actions-config.json") || fail "the server doesn't apply the default kinds and allowed the chart leaves out"
+# Turning a verb off renders allowed, without it
+helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator --set config.actions.allowed.restart=null |
+    yq 'select(.kind == "ConfigMap") | .data["config.json"]' > "${work}/no-restart.json" ||
+    fail "helm template with config.actions.allowed.restart=null"
+[[ "$(jq -c '.actions | (has("kinds"), (.allowed | has("restart")), (.allowed | has("delete")))' "${work}/no-restart.json" |
+    tr '\n' ' ')" == "false false true " ]] ||
+    fail "config.actions.allowed.restart=null doesn't render allowed without restart, and without the default kinds"
 cat > "${work}/custom-actions.yaml" <<'VALUES'
 config:
   actions:
@@ -272,6 +294,11 @@ for invalid in 'config.actions.allowed.force[0]=Deployment' 'config.actions.allo
         fail "the chart renders an invalid ${invalid}"
     fi
 done
+
+echo "--- earlier releases load the chart's config, issue #183"
+PYTHON="${work}/venv/bin/python" "${ROOT_DIR}/bin/ci-claude-orchestrator-compat.sh" ||
+    fail "an earlier release doesn't load the chart's config"
+"${ROOT_DIR}/bin/ci-claude-orchestrator-compat-test.sh" || fail "bin/ci-claude-orchestrator-compat-test.sh"
 
 echo "--- the recovery actions' RBAC and admission policy against a real API server"
 PYTHON="${work}/venv/bin/python" "${ROOT_DIR}/bin/test/claude-orchestrator-admission-test.sh" ||
