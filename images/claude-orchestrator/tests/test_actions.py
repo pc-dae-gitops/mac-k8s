@@ -54,6 +54,9 @@ class FakeKube:
         if path not in self.objects:
             return 404, {"message": "not found"}
         if method == "DELETE":
+            if body.get("dryRun") == ["All"]:
+                # Checked, not made, issue #164: the object as it is
+                return 200, copy.deepcopy(self.objects[path])
             if "preconditions" in body:
                 assert body["preconditions"]["uid"] == self.objects[path]["metadata"]["uid"]
             if self.objects[path]["metadata"].get("finalizers"):
@@ -388,6 +391,62 @@ def test_delete_custom_resources(env):
     assert status == 200, answer
     assert "- VMSingle.operator.victoriametrics.com victoria-metrics/vm: already gone" in answer["message"]
     assert "- VMRule.operator.victoriametrics.com victoria-metrics/rules: already gone" in answer["message"]
+
+
+# --- uninstall-without-hooks waits for delete-custom-resources, issue #164
+
+def dry_run_deletes(kube: FakeKube) -> List[str]:
+    return [r[1] for r in kube.writes() if r[0] == "DELETE" and (r[2] or {}).get("dryRun") == ["All"]]
+
+
+def test_uninstall_without_hooks_waits_for_the_custom_resources(env):
+    stuck_operator(env)
+    status, answer = env.act("uninstall-without-hooks", "hr", "victoria-metrics", "upstream")
+    assert status == 409, answer
+    assert "still has 2 custom resources" in answer["message"]
+    assert "VMSingle.operator.victoriametrics.com victoria-metrics/vm" in answer["message"]
+    assert "run delete-custom-resources" in answer["message"]
+    # Only dry runs, of the inventory's own custom resources: nothing changed, and no notice
+    assert dry_run_deletes(env.kube) == [VMSINGLE, VMRULE] == [r[1] for r in env.kube.writes()]
+    assert VMSINGLE in env.kube.objects and VMRULE in env.kube.objects
+    assert "disableHooks" not in str(env.kube.objects[STUCK_HR]["spec"]) and env.github.comments() == []
+    # delete-custom-resources deletes the VMRule, the operator's finalizer holds the VMSingle
+    env.now[0] += 60
+    assert env.act("delete-custom-resources", "hr", "victoria-metrics", "upstream")[0] == 200
+    env.now[0] += 60
+    status, answer = env.act("uninstall-without-hooks", "hr", "victoria-metrics", "upstream")
+    assert status == 409 and "still has 1 custom resource:" in answer["message"]
+    assert "VMSingle.operator.victoriametrics.com victoria-metrics/vm." in answer["message"]
+    # Once the operator has removed it, the uninstall goes ahead
+    del env.kube.objects[VMSINGLE]
+    env.now[0] += 60
+    status, answer = env.act("uninstall-without-hooks", "hr", "victoria-metrics", "upstream")
+    assert status == 200, answer
+    assert env.kube.objects[STUCK_HR]["spec"]["uninstall"] == {"disableHooks": True}
+
+
+def test_uninstall_without_hooks_when_the_check_fails_is_502(env):
+    stuck_operator(env)
+    env.kube.fail[("DELETE", VMSINGLE)] = 500
+    status, answer = env.act("uninstall-without-hooks", "hr", "victoria-metrics", "upstream")
+    assert status == 502 and "couldn't check whether" in answer["message"]
+    assert "disableHooks" not in str(env.kube.objects[STUCK_HR]["spec"])
+
+
+def test_uninstall_without_hooks_without_an_inventory_or_custom_resources_goes_ahead(env):
+    stuck_hr(env)
+    assert env.act("uninstall-without-hooks", "hr", "victoria-metrics", "upstream")[0] == 200
+    assert dry_run_deletes(env.kube) == []
+
+
+def test_uninstall_without_hooks_with_delete_custom_resources_off_doesnt_check(tmp_path):
+    env = Env(tmp_path, actions_config={"allowed": {"uninstall-without-hooks": ["HelmRelease"]}})
+    try:
+        stuck_operator(env)
+        assert env.act("uninstall-without-hooks", "hr", "victoria-metrics", "upstream")[0] == 200
+        assert dry_run_deletes(env.kube) == []
+    finally:
+        env.server.shutdown()
 
 
 def test_delete_custom_resources_in_a_dry_run(env):

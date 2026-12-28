@@ -235,8 +235,8 @@ without looking for it.
   - `delete-custom-resources` a HelmRelease in the same state: it deletes the custom resources in the HelmRelease's
     `status.inventory`, in the release's namespace, of a kind whose CRD the release installed, while the operator still
     runs to remove their finalizers, and lists what became of each and what it skipped. Run it again, a minute apart,
-    until each one is `already gone`, then run `uninstall-without-hooks`. When one stays `waiting on its finalizers`,
-    find out why from the operator's logs before you uninstall it. It never deletes what another release or a human
+    until each one is `already gone`, then run `uninstall-without-hooks`, which refuses while any of them remain. When
+    one stays `waiting on its finalizers`, find out why from the operator's logs before you uninstall it. It never deletes what another release or a human
     created, e.g. a custom resource of the same kind from another app, so say in your comment that those may remain
     and, if they must go, write the commands for a human to run.
   The server checks and logs it, refuses settings changes, Secrets, PVCs, Flux's, the system's and the agents' own

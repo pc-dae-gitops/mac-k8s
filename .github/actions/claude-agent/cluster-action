@@ -15,7 +15,8 @@
 #            resume     Kustomization or HelmRelease the agent suspended, never one a human did
 #            uninstall-without-hooks
 #                       HelmRelease already being deleted whose Ready reason is UninstallFailed, e.g. a failing
-#                       pre-delete hook: sets spec.uninstall.disableHooks and requests a reconcile, issue #161
+#                       pre-delete hook: sets spec.uninstall.disableHooks and requests a reconcile, issue #161.
+#                       Refused while delete-custom-resources' custom resources remain, issue #164
 #            delete-custom-resources
 #                       HelmRelease, the same: deletes the custom resources in its inventory, of CRDs it installed, in
 #                       its namespace, so the operator removes them before uninstall-without-hooks removes it, #163
