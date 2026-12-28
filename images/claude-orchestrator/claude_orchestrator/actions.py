@@ -18,6 +18,12 @@ builds every patch itself from the action, never from the request, and only thes
              HelmRelease: spec.uninstall.disableHooks true and requestedAt, issue #161, only one already being deleted,
              a metadata.deletionTimestamp, whose Ready condition's reason is UninstallFailed, e.g. a pre-delete hook
              that can't run. It changes how an object already being deleted is removed, never what is still live
+  delete-custom-resources
+             HelmRelease: deletes the custom resources the release itself created, issue #163, under the same
+             conditions as uninstall-without-hooks, so its operator removes them while it still runs, before the
+             uninstall without hooks removes the operator. Only those in its status.inventory, in the release's
+             namespace, of a kind whose CRD is in the inventory too, i.e. the release installed it, never another
+             group's. The agent repeats it until every one has gone, then asks for uninstall-without-hooks
 
 Those are the defaults. Which of these verbs are on, and for which kinds, comes from config.actions.allowed and kinds,
 issue #166, within what each verb is valid for, config.valid_for: the configuration can narrow or widen them, but can't
@@ -35,6 +41,7 @@ import re
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass
 from typing import Callable, Deque, Dict, List, Optional, Tuple
 
 from .config import NAMESPACE, VERBS, Config, Kind, Repository
@@ -62,9 +69,36 @@ __all__ = ["Actions", "Kind", "RateLimiter", "Refused", "VERBS"]
 
 PAST = {"restart": "restarted", "delete": "deleted", "reconcile": "asked Flux to reconcile",
         "force": "asked Flux to force a reinstall of", "suspend": "suspended", "resume": "resumed",
-        "uninstall-without-hooks": "set spec.uninstall.disableHooks and asked Flux to retry the uninstall of"}
+        "uninstall-without-hooks": "set spec.uninstall.disableHooks and asked Flux to retry the uninstall of",
+        "delete-custom-resources": "deleted the custom resources of"}
 # The Ready condition's reason helm-controller sets when an uninstall fails
 UNINSTALL_FAILED = "UninstallFailed"
+CRD_GROUP = "apiextensions.k8s.io"
+# API groups whose objects delete-custom-resources never deletes, whatever a release's inventory says: Kubernetes' own,
+# which have no dot or end .k8s.io, and Flux's. The admission policy holds the server to the same
+NOT_CUSTOM_SUFFIXES = (".k8s.io", ".fluxcd.io")
+
+
+@dataclass(frozen=True)
+class CustomResource:
+    group: str
+    version: str
+    kind: str
+    plural: str
+    namespace: str
+    name: str
+
+    @property
+    def path(self) -> str:
+        return f"/apis/{self.group}/{self.version}/namespaces/{self.namespace}/{self.plural}/{self.name}"
+
+    def __str__(self) -> str:
+        return f"{self.kind}.{self.group} {self.namespace}/{self.name}"
+
+
+def custom_group(group: str) -> bool:
+    """Whether objects of this API group may be custom resources delete-custom-resources deletes."""
+    return "." in group and not any(group.endswith(s) or group == s[1:] for s in NOT_CUSTOM_SUFFIXES)
 
 
 class Refused(Exception):
@@ -207,10 +241,24 @@ class Actions:
             raise Refused(502, f"couldn't read {obj}: {e}")
         now = iso(self.clock())
         patch = self.plan(action, kind, current, repository, number, now)
+        details: List[str] = []
+        if action == "delete-custom-resources":
+            resources, skipped = self.release_custom_resources(obj, current)
+            if not resources:
+                raise Refused(404, f"{obj}'s inventory has no custom resources the release created in its namespace, "
+                                   "so nothing to delete" + "".join(f"; skipped {s}" for s in skipped))
+            details = [f"skipped {s}" for s in skipped]
         why = self.limits.take(repository.repo, f"{kind.kind}/{namespace}/{name}", action != "resume")
         if why:
             raise Refused(429, why)
-        if self.dry_run:
+        if action == "delete-custom-resources":
+            if self.dry_run:
+                result = f"Dry run: would have {PAST[action]} {obj}, nothing was changed"
+                details = [f"would delete {cr}" for cr in resources] + details
+            else:
+                result = f"{PAST[action][0].upper()}{PAST[action][1:]} {obj}"
+                details = self.delete_custom_resources(resources) + details
+        elif self.dry_run:
             result = f"Dry run: would have {PAST[action]} {obj}, nothing was changed"
         else:
             try:
@@ -227,6 +275,8 @@ class Actions:
                     raise Refused(403, f"the cluster refused it, its RBAC or admission policy: {e}")
                 raise Refused(502, f"couldn't {action} {obj}: {e}")
             result = f"{PAST[action][0].upper()}{PAST[action][1:]} {obj}"
+        if details:
+            result += ":\n" + "\n".join(f"- {d}" for d in details)
         self.notice(gh, repository.repo, number, request, result)
         return {"message": result, "dryRun": self.dry_run, "action": action, "kind": kind.kind,
                 "namespace": namespace, "name": name}
@@ -257,6 +307,9 @@ class Actions:
         obj = f"{kind.kind} {meta.get('namespace')}/{meta.get('name')}"
         if action == "uninstall-without-hooks":
             return self.plan_uninstall_without_hooks(obj, current, now)
+        if action == "delete-custom-resources":
+            self.check_uninstall_failed(obj, current, "delete-custom-resources")
+            return {}
         if meta.get("deletionTimestamp"):
             raise Refused(409, f"{obj} is already being deleted")
         if action == "restart":
@@ -297,21 +350,110 @@ class Actions:
         """Issue #161: a HelmRelease that Git no longer has, being deleted, whose uninstall fails, e.g. on a chart's
         invalid pre-delete hook Job. Nothing in Git owns it any more, so a pull request can't set disableHooks, and
         delete and force don't help. Only then may the server set it, which changes nothing still live."""
-        meta = current.get("metadata") or {}
         spec = current.get("spec") or {}
-        if not meta.get("deletionTimestamp"):
-            raise Refused(409, f"{obj} isn't being deleted: uninstall-without-hooks is only for a HelmRelease that is "
-                               "already being deleted and whose uninstall failed, change a live one's "
-                               "spec.uninstall by pull request")
-        ready = [c for c in (current.get("status") or {}).get("conditions") or [] if c.get("type") == "Ready"]
-        reason = ready[0].get("reason") if ready else None
-        if reason != UNINSTALL_FAILED:
-            raise Refused(409, f"{obj}'s Ready condition's reason is {reason or 'not set'}, not {UNINSTALL_FAILED}: "
-                               "uninstall-without-hooks is only for an uninstall that failed")
+        Actions.check_uninstall_failed(obj, current, "uninstall-without-hooks")
         if (spec.get("uninstall") or {}).get("disableHooks") is True:
             raise Refused(409, f"{obj} already has spec.uninstall.disableHooks, and its uninstall still fails: "
                                "find the cause in helm-controller's logs and the HelmRelease's events")
         return {"spec": {"uninstall": {"disableHooks": True}}, "metadata": {"annotations": {REQUESTED_AT: now}}}
+
+    @staticmethod
+    def check_uninstall_failed(obj: str, current: dict, action: str) -> None:
+        """Refuses unless the HelmRelease is already being deleted and its uninstall failed, issues #161 and #163."""
+        meta = current.get("metadata") or {}
+        if not meta.get("deletionTimestamp"):
+            raise Refused(409, f"{obj} isn't being deleted: {action} is only for a HelmRelease that is already being "
+                               "deleted and whose uninstall failed, change a live one by pull request")
+        ready = [c for c in (current.get("status") or {}).get("conditions") or [] if c.get("type") == "Ready"]
+        reason = ready[0].get("reason") if ready else None
+        if reason != UNINSTALL_FAILED:
+            raise Refused(409, f"{obj}'s Ready condition's reason is {reason or 'not set'}, not {UNINSTALL_FAILED}: "
+                               f"{action} is only for an uninstall that failed")
+
+    def release_custom_resources(self, obj: str, current: dict) -> Tuple[List[CustomResource], List[str]]:
+        """Issue #163: the custom resources in the HelmRelease's status.inventory, in the release's namespace, of a
+        kind whose CRD is in the inventory too, so the release installed it. Returns them, and why any other custom
+        resource in the inventory is skipped. Each kind's plural comes from the API's discovery document."""
+        meta = current.get("metadata") or {}
+        spec = current.get("spec") or {}
+        release_ns = spec.get("targetNamespace") or meta.get("namespace")
+        entries = ((current.get("status") or {}).get("inventory") or {}).get("entries") or []
+        parsed = []
+        crds = set()
+        for entry in entries:
+            parts = str(entry.get("id", "")).split("_")
+            if len(parts) != 4:
+                continue
+            namespace, name, group, kind = parts
+            if group == CRD_GROUP and kind == "CustomResourceDefinition" and not namespace:
+                crds.add(name)
+            elif group and namespace:
+                parsed.append((namespace, name, group, kind, str(entry.get("v", ""))))
+        if not entries:
+            raise Refused(409, f"{obj} has no status.inventory, so the server can't tell which custom resources the "
+                               "release created")
+        found: List[CustomResource] = []
+        skipped: List[str] = []
+        discovery: Dict[str, Dict[str, Tuple[str, bool]]] = {}
+        for namespace, name, group, kind, version in parsed:
+            what = f"{kind}.{group} {namespace}/{name}"
+            if not custom_group(group):
+                continue  # a built-in or Flux kind, e.g. a Deployment, which the uninstall removes
+            if namespace != release_ns:
+                skipped.append(f"{what}: not in the release's namespace, {release_ns}")
+                continue
+            if namespace in self.denied:
+                skipped.append(f"{what}: namespace {namespace} is denied")
+                continue
+            if not NAME.match(name) or not NAME.match(group) or not re.match(r"^[a-z0-9]+$", version):
+                skipped.append(f"{what}: not a valid name, group or version")
+                continue
+            key = f"{group}/{version}"
+            if key not in discovery:
+                try:
+                    resources = (self.kube.get(f"/apis/{key}") or {}).get("resources") or []
+                except KubeError as e:
+                    if e.status != 404:
+                        raise Refused(502, f"couldn't read the API's discovery document for {key}: {e}")
+                    resources = []
+                discovery[key] = {r.get("kind"): (r.get("name"), bool(r.get("namespaced")))
+                                  for r in resources if "/" not in str(r.get("name", ""))}
+            plural, namespaced = discovery[key].get(kind, ("", False))
+            if not plural:
+                skipped.append(f"{what}: the API doesn't serve {kind} in {key}")
+                continue
+            if not namespaced:
+                skipped.append(f"{what}: {kind} is cluster-scoped")
+                continue
+            if f"{plural}.{group}" not in crds:
+                skipped.append(f"{what}: its CRD, {plural}.{group}, isn't in the release's inventory, so the release "
+                               "didn't install it")
+                continue
+            found.append(CustomResource(group, version, kind, plural, namespace, name))
+        return found, skipped
+
+    def delete_custom_resources(self, resources: List[CustomResource]) -> List[str]:
+        """Deletes each, in the background, and says what became of it: deleted, still being deleted, held by its
+        finalizers until its operator removes them, or already gone."""
+        results = []
+        for cr in resources:
+            try:
+                answer = self.kube.delete(cr.path) or {}
+            except KubeError as e:
+                if e.status == 404:
+                    results.append(f"{cr}: already gone")
+                elif e.status in (403, 422):
+                    results.append(f"{cr}: the cluster refused it, its RBAC or admission policy: {e}")
+                else:
+                    results.append(f"{cr}: couldn't delete it: {e}")
+                continue
+            meta = answer.get("metadata") or {}
+            if answer.get("kind") != "Status" and meta.get("deletionTimestamp"):
+                finalizers = ", ".join(meta.get("finalizers") or []) or "none"
+                results.append(f"{cr}: being deleted, waiting on its finalizers, {finalizers}")
+            else:
+                results.append(f"{cr}: deleted")
+        return results
 
     # --- notices
 
@@ -319,6 +461,13 @@ class Actions:
     def quote(text: str) -> str:
         """The agent's reason, quoted on one line, with no HTML, so it can't add a marker or hide anything."""
         return " ".join(text.split()).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    @staticmethod
+    def quote_result(result: str) -> str:
+        """The result, with each line of a list of resources indented under it, with no HTML."""
+        lines = result.split("\n")
+        return "\n".join([lines[0].replace("<", "&lt;").replace(">", "&gt;")] +
+                         ["  " + line.replace("<", "&lt;").replace(">", "&gt;") for line in lines[1:]])
 
     def comment(self, gh: GitHub, repo: str, number: int, kind: str, text: str) -> None:
         """A notice, which never starts the agent: the trigger phrase broken up, as the poll's notices."""
@@ -337,7 +486,7 @@ class Actions:
         text = (f"The Claude agent asked the orchestration server to **{request['action']}** {obj} in the "
                 f"{self.config.runner_prefix} cluster.\n\n"
                 f"- **Reason:** {self.quote(request['reason'])}\n"
-                f"- **Result:** {result}\n")
+                f"- **Result:** {self.quote_result(result)}\n")
         if request["action"] == "suspend" and not self.dry_run:
             text += (f"\nIt stays suspended until the agent resumes it, or a human does, e.g. "
                      f"`flux resume {request['kind'].lower()} {request['name']} -n {request['namespace']}`. "
@@ -348,7 +497,13 @@ class Actions:
                      "while the operator is still there to remove their finalizers. Once the operator is gone, those "
                      "resources keep their finalizers and stay stuck deleting, and so does their namespace. Check for "
                      f"them, e.g. `kubectl get <the chart's custom resources> -n {request['namespace']}` and "
-                     f"`kubectl get namespace {request['namespace']}`, and remove what is left.\n")
+                     f"`kubectl get namespace {request['namespace']}`, and remove what is left. "
+                     "`delete-custom-resources` deletes the release's own custom resources while the operator "
+                     "still runs, issue #163.\n")
+        if request["action"] == "delete-custom-resources" and not self.dry_run:
+            text += ("\nA custom resource held by its finalizers is removed by its operator, which then deletes what "
+                     "it owns, e.g. its Deployments. The agent asks again until every one has gone, and only then "
+                     "for `uninstall-without-hooks`, which removes the operator.\n")
         self.comment(gh, repo, number, "action", text)
 
     # --- reminders about suspends that have lasted

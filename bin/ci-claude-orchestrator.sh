@@ -174,7 +174,16 @@ done
 grep -q "kind: ValidatingAdmissionPolicyBinding" "${work}/actions.yaml" || fail "config.actions.enabled doesn't render the admission policy's binding"
 grep -q "kind: ValidatingAdmissionPolicy$" "${work}/actions-no-policy.yaml" && fail "admissionPolicy.enabled=false still renders it"
 rules="$(yq 'select(.kind == "ClusterRole" and (.metadata.name | test("-actions$"))) | .rules' "${work}/actions.yaml")"
-# No wildcards, no Secrets or other refused kinds, and only get, list, patch and delete
+# No wildcards, no Secrets or other refused kinds, and only get, list, patch and delete. The one exception is
+# delete-custom-resources' delete on every group, issue #163, which the admission policy narrows to a release's custom
+# resources: exactly that rule, delete only, and only with the admission policy. yq's == treats * as a glob, hence test
+wildcard='{"apiGroups":["*"],"resources":["*"],"verbs":["delete"]}'
+[[ "$(yq -o json -I 0 '[.[] | select(.apiGroups | any_c(test("^\\*$")))]' <<< "${rules}")" == "[${wildcard}]" ]] ||
+    fail "the actions ClusterRole's only wildcard isn't delete-custom-resources' delete on every group"
+[[ -z "$(yq 'select(.kind == "ClusterRole" and (.metadata.name | test("-actions$"))) | .rules[] |
+    select(.apiGroups | any_c(test("^\\*$")))' "${work}/actions-no-policy.yaml")" ]] ||
+    fail "admissionPolicy.enabled=false still grants delete on every group"
+rules="$(yq '[.[] | select(.apiGroups | any_c(test("^\\*$")) | not)]' <<< "${rules}")"
 [[ "$(yq '[.[].verbs[]] | unique | sort | join(",")' <<< "${rules}")" == "delete,get,list,patch" ]] ||
     fail "the actions ClusterRole grants verbs other than get, list, patch and delete"
 [[ "$(yq '[.[] | (.apiGroups[], .resources[], .verbs[]) | select(test("\*"))] | length' <<< "${rules}")" == 0 ]] ||
@@ -221,6 +230,7 @@ config:
       suspend: []
       resume: []
       uninstall-without-hooks: null
+      delete-custom-resources: null
 VALUES
 helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator -f "${work}/repos.yaml" \
     -f "${work}/custom-actions.yaml" > "${work}/custom.yaml" || fail "helm template with a custom config.actions.allowed"
@@ -239,6 +249,8 @@ policy_vars="$(yq 'select(.kind == "ValidatingAdmissionPolicy") | .spec.variable
     fail "the admission policy allows uninstall-without-hooks that is off"
 [[ "$(yq '.deletable' <<< "${policy_vars}")" == "variables.resource in ['/pods', 'cert-manager.io/certificates'] &&"* ]] ||
     fail "the admission policy's deletes don't follow allowed.delete"
+[[ "$(yq '.releaseCustomResource' <<< "${policy_vars}")" == false ]] ||
+    fail "the admission policy allows delete-custom-resources' deletes that are off"
 yq 'select(.kind == "ConfigMap") | .data["config.json"]' "${work}/custom.yaml" > "${work}/custom-config.json"
 (cd "${IMAGE_DIR}" && "${work}/venv/bin/python" -I -c '
 import sys

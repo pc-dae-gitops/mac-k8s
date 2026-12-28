@@ -692,7 +692,7 @@ else
         fail "action.yml: Run Claude doesn't get restrict_untrusted_prs from pr-trust, defaulting to true"
 fi
 
-echo "--- agent-policy.md: self healing, issue #143"
+echo "--- agent-policy.md: self healing, issues #143 and #163"
 # Humans only approve pull requests: the policy must keep telling the agent to heal alerts itself and hand over last
 policy="$(tr -s ' \n' ' ' < "${AGENT}/agent-policy.md")"
 for rule in \
@@ -702,7 +702,9 @@ for rule in \
     "When \`cluster-action\` refuses for its rate limit, HTTP 429, don't hand the problem to a human for that" \
     "at the time its message says to try again after" \
     "Before you ask a human to change the cluster, look for a way to make the same change through Git" \
-    "raise an issue, with \`raise-issue\`, on the repository that could automate that kind of step"; do
+    "raise an issue, with \`raise-issue\`, on the repository that could automate that kind of step" \
+    "with \`delete-custom-resources\` first" \
+    "until each one is \`already gone\`, then run \`uninstall-without-hooks\`"; do
     grep -qF -- "${rule}" <<< "${policy}" || fail "agent-policy.md no longer says: ${rule}"
 done
 

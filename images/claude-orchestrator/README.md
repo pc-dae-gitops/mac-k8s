@@ -219,6 +219,7 @@ which are on and for which kinds, see "Choosing the verbs and kinds".
 | `suspend` | Kustomization, HelmRelease | Sets `spec.suspend: true`, with the annotations `claude-orchestrator/suspended-by: <owner>/<repo>#<number>` and `claude-orchestrator/suspended-at` |
 | `resume` | Kustomization, HelmRelease | Sets `spec.suspend: false`, removes those annotations and requests a reconcile, **only** when `suspended-by` is there: what a human suspended stays suspended |
 | `uninstall-without-hooks` | HelmRelease | Sets `spec.uninstall.disableHooks: true` and requests a reconcile, **only** when the HelmRelease is already being deleted, it has a `metadata.deletionTimestamp`, and its `Ready` condition's reason is `UninstallFailed`, issue #161. For a release Git no longer has, so a pull request can't set it, whose uninstall fails on a hook, e.g. a chart's invalid pre-delete hook Job. It changes only how an object already being deleted is removed. The notice warns that what the skipped hooks would have cleaned up, e.g. an operator's custom resources with its finalizer, is left behind |
+| `delete-custom-resources` | HelmRelease | Deletes the custom resources the release itself created, issue #163, under the same conditions as `uninstall-without-hooks`, so the operator still running removes their finalizers, and what they own, e.g. a VMSingle's Deployment and PVC, before `uninstall-without-hooks` removes the operator. Only those in the HelmRelease's `status.inventory`, in the release's namespace, `spec.targetNamespace` or its own, of a kind whose CRD is in the inventory too, so the release installed it, never Kubernetes' own or Flux's groups, `*.k8s.io` and `*.fluxcd.io`. Each kind's plural comes from the API's discovery document. Deletes are in the background, without a uid, as the server can't read custom resources. The answer lists each one: deleted, being deleted, waiting on its finalizers, already gone, or refused, and what it skipped and why. The agent asks again until every one has gone, then for `uninstall-without-hooks` |
 
 Everything else is refused:
 
@@ -226,7 +227,8 @@ Everything else is refused:
   above, so a request can never carry a patch: the server builds each patch from the action
 - a verb that `config.actions.allowed` leaves off, or a kind it doesn't list for that verb
 - whatever the configuration says: Secrets, ConfigMaps, PersistentVolumeClaims, PersistentVolumes, ServiceAccounts,
-  RBAC, Namespaces, CRDs and every cluster-scoped kind. Kustomizations, HelmReleases and other Flux objects can't be
+  RBAC, Namespaces, CRDs and every cluster-scoped kind, and custom resources other than `delete-custom-resources`' own.
+  Kustomizations, HelmReleases and other Flux objects can't be
   deleted either, as deleting one garbage-collects or uninstalls everything it manages, PVCs included
 - anything in `actions.deniedNamespaces`, by default `kube-system`, `kube-public`, `kube-node-lease`, `flux-system`,
   `vault`, `external-secrets` and `kyverno`, and always the server's own namespace and every repository's runner
@@ -240,8 +242,8 @@ Its responses:
 | `200` | Done, or in a dry run what it would have done, `{"message", "dryRun", "action", "kind", "namespace", "name"}` |
 | `400` | An action, kind or field not on the allowlist, or a bad name, namespace or reason |
 | `401`, `403` | No token, or a token that isn't the repository's runner's, as for the session store. `403` too for a denied namespace, a delete nothing would undo, an issue that isn't open, a repository whose `RUNNER_PREFIX` is the other cluster's, or a change the cluster's RBAC or admission policy refused |
-| `404` | Actions are off, or there's no such object |
-| `409` | The object's state doesn't allow it: already suspended, not suspended, suspended by a human, paused, or being deleted, or, for `uninstall-without-hooks`, not being deleted, its uninstall not failed, or its hooks already off |
+| `404` | Actions are off, or there's no such object, or, for `delete-custom-resources`, the inventory has no custom resources the release created in its namespace |
+| `409` | The object's state doesn't allow it: already suspended, not suspended, suspended by a human, paused, or being deleted, or, for `uninstall-without-hooks` and `delete-custom-resources`, not being deleted or its uninstall not failed, for `uninstall-without-hooks` its hooks already off, and for `delete-custom-resources` no `status.inventory` |
 | `429` | More than `maxPerHour` actions for the repository in the last hour, or `maxPerObject` on one object in the last `perObjectWindowMinutes`. The message says when to try again |
 | `502`, `503` | The Kubernetes or GitHub API failed, or `RUNNER_PREFIX` couldn't be read: it fails safe and doesn't act |
 
@@ -268,14 +270,18 @@ Its responses:
   again every 24 hours until it is resumed. The reminders it has posted are kept in `/data/state.json`.
 - **Least-privilege RBAC**, only with `actions.enabled`, rendered from `config.actions.allowed`: `get` on each kind
   it names, `list` on the kinds `suspend` and `resume` name, for the reminders, `patch` on the kinds the other verbs
-  name, and `delete` on the kinds `delete` names. No Secrets, no `create` or `update`, no wildcards.
+  name, and `delete` on the kinds `delete` names. No Secrets, no `create` or `update`, no wildcards but one: with
+  `delete-custom-resources` on, `delete` on every group, as RBAC can't name the groups a chart's CRDs will have. It is
+  delete only, no `get` or `list`, so it reads nothing, and only granted with the admission policy, which narrows it to
+  a release's custom resources.
   `bin/ci-claude-orchestrator.sh` checks exactly that, for the defaults and a custom `allowed`.
 - **An admission policy.** RBAC can't limit which fields a patch changes, or which namespaces a ClusterRole reaches. So
   the chart adds a ValidatingAdmissionPolicy, `admissionPolicy.enabled: true` by default, that holds the server's
   ServiceAccount to the rule in the API server itself, whatever the server's code does. It refuses every create,
   subresource, cluster-scoped request and request in a denied namespace. It allows a delete only of the kinds
   `allowed.delete` names, never a Secret, ConfigMap, PVC, PV, Namespace or ServiceAccount, with a controller owner or
-  Flux's labels, and an update only when it changes nothing but the restart, reconcile and
+  Flux's labels, or, with `delete-custom-resources` on, of a custom resource, an API group with a dot outside
+  `*.k8s.io` and `*.fluxcd.io`, with helm-controller's `helm.toolkit.fluxcd.io/name` label, and an update only when it changes nothing but the restart, reconcile and
   suspend fields above, for the kinds `allowed` names for each, or a HelmRelease's `spec.uninstall.disableHooks` to `true` when it is already being deleted,
   never labels, finalizers or owner references. It is a native Kubernetes policy, not a Kyverno
   one, so it holds even when Kyverno's webhook is down, and it needs Kubernetes 1.30 or later.
@@ -300,7 +306,7 @@ its `checksum/config` annotation, and the chart renders the actions RBAC and adm
   | `restart` | Deployments, StatefulSets and DaemonSets, `apps/v1` |
   | `delete` | Any namespaced kind but Secrets, ConfigMaps, PVCs, PVs, Namespaces, ServiceAccounts, nodes, resource quotas, limit ranges, the RBAC, admission, API extension, certificate, storage, `policy` and `kyverno.io` groups, and Flux objects |
   | `reconcile`, `suspend`, `resume` | Flux objects, a `*.toolkit.fluxcd.io` group |
-  | `force`, `uninstall-without-hooks` | HelmReleases, `helm.toolkit.fluxcd.io` |
+  | `force`, `uninstall-without-hooks`, `delete-custom-resources` | HelmReleases, `helm.toolkit.fluxcd.io` |
 
 - An unknown verb or kind, a kind a verb isn't valid for, a malformed `kinds` entry, or an `actions.deniedNamespaces`
   that leaves out one of the seven defaults, fails `helm template` and the server's startup, rather than being ignored.
