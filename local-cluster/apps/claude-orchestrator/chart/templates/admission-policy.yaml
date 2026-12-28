@@ -12,7 +12,8 @@
 #   that changes nothing but the reconcile.fluxcd.io/requestedAt, reconcile.fluxcd.io/forceAt and
 #   claude-orchestrator/suspended-* annotations, and spec.suspend of a kind allowed.suspend or resume names, and of a
 #   HelmRelease already being deleted, a deletionTimestamp, that sets spec.uninstall.disableHooks true and changes
-#   nothing else in spec.uninstall, issue #161, uninstall-without-hooks, when allowed
+#   nothing else in spec.uninstall, but for the CRD's defaults it creates, issue #161 and #198,
+#   uninstall-without-hooks, when allowed
 # - with allowed.delete-custom-resources, issue #163, a delete of a named custom resource too, an API group with a dot
 #   outside *.k8s.io and *.fluxcd.io, with helm-controller's helm.toolkit.fluxcd.io/name label, a release's own
 # The kinds come from config.actions.allowed and kinds, issue #166, so the policy follows the configuration
@@ -73,15 +74,20 @@ spec:
     - name: newAnnotations
       expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
     # A HelmRelease already being deleted whose update sets spec.uninstall.disableHooks true, keeps the rest of its
-    # spec.uninstall, and doesn't remove it: uninstall-without-hooks, issue #161. Never for a live one
+    # spec.uninstall, and doesn't remove it: uninstall-without-hooks, issue #161. Never for a live one. When the update
+    # creates spec.uninstall, the API server adds the CRD's defaults to it before admission, so a key the old
+    # spec.uninstall didn't have may also be a default's, at the default's value, issue #198
+    - name: uninstallDefaults
+      expression: "{'deletionPropagation': 'background'}"
     - name: uninstallWithoutHooks
       expression: >-
         {{ include "claude-orchestrator.resourceIn" (dict "plan" $plan "verbs" (list "uninstall-without-hooks")) }} &&
         has(oldObject.metadata.deletionTimestamp) && has(object.spec) && 'uninstall' in object.spec &&
         'disableHooks' in object.spec.uninstall && object.spec.uninstall.disableHooks == true &&
         object.spec.uninstall.all(k, k == 'disableHooks' ||
-          (has(oldObject.spec) && 'uninstall' in oldObject.spec && k in oldObject.spec.uninstall &&
-           object.spec.uninstall[k] == oldObject.spec.uninstall[k])) &&
+          (has(oldObject.spec) && 'uninstall' in oldObject.spec && k in oldObject.spec.uninstall ?
+           object.spec.uninstall[k] == oldObject.spec.uninstall[k] :
+           k in variables.uninstallDefaults && object.spec.uninstall[k] == variables.uninstallDefaults[k])) &&
         (has(oldObject.spec) && 'uninstall' in oldObject.spec ? oldObject.spec.uninstall : {}).all(k,
           k in object.spec.uninstall)
     - name: fluxAnnotations
