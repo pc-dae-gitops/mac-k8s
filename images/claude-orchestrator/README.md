@@ -95,6 +95,13 @@ open pull requests the agent opened:
    - waits for the agent's runs on the pull request and on the issues it closes
    - waits for every workflow run on the approved commit, rerunning failures that look transient (a cancelled run,
      or a log that matches `transientPattern`), at most `maxReruns` times
+   - before merging, compares the approved commit with the base branch's head, and when the base has changed one of
+     the repository's `versionFiles` since the pull request's merge base, and the pull request changes it too, doesn't
+     merge, issue #182. Its version checks ran against a base without that release, and GitHub still reports it
+     mergeable when both sides set the same version. It posts a `nudge merge-version` asking the agent to rebase and
+     raise the version again, notes it on the issues it closes, and a human approves again. When the compare fails it
+     looks again each merge poll, and gives up with a notice `mergeGiveUpMinutes` after the approval. The compare
+     lists at most 300 files, so a version file changed among more on the base can go unnoticed
    - squash-merges with the approved commit as the required head, then deletes the branch
    - watches the runs on the default branch and, when one fails, raises an issue labelled `claude` for the agent
    - reports the merge on the issue each closed issue was raised from, its `<!-- claude-origin -->` marker
@@ -326,7 +333,7 @@ The chart's `config` values become `/etc/claude-orchestrator/config.json`. The m
 | --- | --- | --- |
 | `dryRun` | `true` | Logs what it would do, without commenting, rerunning or merging. The session store works either way |
 | `runnerPrefix` | `local` | The `RUNNER_PREFIX` value that means this cluster, `local` for the kind cluster, `aws` for the EKS cluster's server. `""` is `local` too |
-| `repositories` | `[]` | `{repo, namespace, serviceAccount: claude-runner-sa, watch: true, merge: false, selfPaths: []}` for each repository. `namespace` is its Claude agent runner scale set's. `selfPaths`, path prefixes of the server's own release, raise a rollout check after a merge touching one |
+| `repositories` | `[]` | `{repo, namespace, serviceAccount: claude-runner-sa, watch: true, merge: false, selfPaths: [], versionFiles: [VERSION, "*/VERSION"]}` for each repository. `namespace` is its Claude agent runner scale set's. `selfPaths`, path prefixes of the server's own release, raise a rollout check after a merge touching one. `versionFiles`, default `["VERSION", "*/VERSION"]`, glob patterns where `*` also matches `/`, of its image version files: a pull request changing one its base has also changed since its merge base isn't merged, issue #182, `[]` turns that off |
 | `pollSeconds`, `mergePollSeconds` | `300`, `60` | How often it polls, and how often it moves merges in progress on |
 | `nudgeAfterMinutes`, `lookbackHours` | `15`, `72` | How long a comment can go unanswered, and how far back it looks |
 | `maxReruns`, `mergeWaitMinutes`, `mergeWatchMinutes` | `2`, `60`, `60` | As the merge job's inputs. `maxReruns` also caps the reruns of a queued run |

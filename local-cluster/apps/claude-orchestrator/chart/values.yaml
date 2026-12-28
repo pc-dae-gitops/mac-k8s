@@ -97,6 +97,10 @@ config:
   # repository's apps.yaml that pins its imageTag. After merging a pull request that touches one, and watching its runs
   # on the default branch, the server raises an issue asking the agent to check the new server rolled out and works,
   # issue #165, for example selfPaths: [local-cluster/apps/claude-orchestrator/]
+  # versionFiles lists glob patterns, where * also matches /, of the repository's image version files, by default
+  # [VERSION, "*/VERSION"]. Before merging, a pull request that changes one its base branch has also changed since its
+  # merge base isn't merged, as its version checks ran against a stale base, and the agent is asked to rebase it and
+  # raise the version again, issue #182. [] turns that check off
   repositories: []
   # The recovery actions API, issue #136: the agent's cluster-action asks the server to restart a Deployment,
   # StatefulSet or DaemonSet, delete something Flux or a controller recreates, reconcile a Flux object, force a

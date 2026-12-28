@@ -11,9 +11,10 @@ Each poll, for every open issue with the agent's label and every open pull reque
   failed jobs, up to max_reruns, then a nudge
 - for a repository with merge on, a pull request from the agent's branches approved by a human with write access:
   what the merge job in claude-agent.yaml did, wait for the agent's runs on it and the issues it closes, wait for every
-  workflow run on the approved commit, rerunning transient failures, merge with the approved commit as the head, watch
-  the runs on the default branch, raising an issue for the agent when one fails, and report the merge on the issues the
-  closed issues were raised from
+  workflow run on the approved commit, rerunning transient failures, not merge when the base branch has changed an image
+  version file the pull request also changes since its merge base, asking the agent to rebase, issue #182, merge with
+  the approved commit as the head, watch the runs on the default branch, raising an issue for the agent when one fails,
+  and report the merge on the issues the closed issues were raised from
 - a pull request from the agent's branches that conflicts with its base branch, and has no agent run going for it: a
   nudge asking the agent to rebase and resolve the conflicts, once per head and base commit pair, issue #135, and not
   again for a new base once the agent has answered a nudge for the same head, issue #140. A merge in progress for its
@@ -28,12 +29,14 @@ claude-agent.yaml's authorise ignores every other comment of the orchestrator's 
 the merges in progress are kept in the state file on the volume, so a restart carries on.
 """
 
+import fnmatch
 import json
 import logging
 import os
 import re
 import tempfile
 import time
+import urllib.parse
 from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional
 
@@ -990,6 +993,24 @@ class Orchestrator:
             log.info("%s: not merging #%s, it is managed by another cluster's server now", repo, number)
             return
         try:
+            stale = self.stale_versions(gh, m)
+        except (GitHubError, KeyError, TypeError) as e:
+            # Not merged on version checks that may be stale, looked at again next merge poll, issue #182
+            if self.clock() < self.give_up_at(m):
+                log.warning("%s#%s: couldn't compare %s with its base branch, looking again next poll: %s",
+                            repo, number, sha, e)
+                return
+            self.comment(gh, repo, number, "merge",
+                         f"Approved by @{m['approver']}, but it wasn't merged, as the orchestration server couldn't "
+                         f"compare {sha} with its base branch, to check its image versions weren't released there "
+                         f"since its checks ran:\n\n```\n{e}\n```\n\nApprove it again, or merge it yourself.")
+            m.update(phase="failed", timed_out=False)
+            return
+        if stale:
+            self.report_stale_versions(gh, m, *stale)
+            m.update(phase="failed", timed_out=False)
+            return
+        try:
             # sha: only the approved commit is merged, as gh pr merge --match-head-commit
             result = self._act(f"merge {repo}#{number} at {sha}", gh.send, "PUT",
                                f"/repos/{repo}/pulls/{number}/merge", {"merge_method": "squash", "sha": sha})
@@ -1009,6 +1030,53 @@ class Orchestrator:
         m.update(phase="watch", deadline=self.clock() + self.config.merge_watch_minutes * 60, settled=False, empty=0)
         if self.config.dry_run:
             m["phase"] = "done"
+
+    def stale_versions(self, gh: GitHub, m: Dict) -> Optional[tuple]:
+        """The image version files, the repository's versionFiles, that both the pull request and its base branch have
+        changed since the pull request's merge base, issue #182, as (base branch, base head, files), or None. Its checks
+        ran against a base without the base's release, so they can pass on a version the base has already released,
+        and GitHub reports it mergeable when both sides changed the file to the same text. Raises GitHubError when it
+        can't tell."""
+        repository = self.config.repository(m["repo"])
+        patterns = repository.version_files if repository else []
+        if not patterns:
+            return None
+        repo, number, sha = m["repo"], m["number"], m["sha"]
+        pull = gh.get(f"/repos/{repo}/pulls/{number}")
+        base_ref = (pull.get("base") or {}).get("ref") or gh.get(f"/repos/{repo}")["default_branch"]
+        # What the base branch changed since the merge base of the approved commit and the branch's head now
+        compare = gh.get(f"/repos/{repo}/compare/{sha}...{urllib.parse.quote(base_ref, safe='/')}")
+        if not compare.get("ahead_by"):
+            return None
+
+        def versions(files: List[str]) -> set:
+            return {f for f in files if any(fnmatch.fnmatchcase(f, p) for p in patterns)}
+
+        released = versions([f.get("filename", "") for f in compare.get("files") or []])
+        if not released:
+            return None
+        changed = versions([f.get("filename", "") for f in gh.paginate(f"/repos/{repo}/pulls/{number}/files")])
+        both = sorted(released & changed)
+        if not both:
+            return None
+        base_sha = ((compare.get("commits") or [{}])[-1] or {}).get("sha", "")
+        return base_ref, base_sha, both
+
+    def report_stale_versions(self, gh: GitHub, m: Dict, base_ref: str, base_sha: str, files: List[str]) -> None:
+        """Asks the agent to rebase and raise the versions again, once per approved commit, issue #182."""
+        listing = "\n".join(f"- `{f}`" for f in files)
+        at = f" at {base_sha[:12]}" if base_sha else ""
+        text = (f"@{m['approver']} approved {m['sha']}, but it wasn't merged, as `{base_ref}`{at} has changed "
+                f"these image version files since this pull request's merge base, and it changes them too:\n\n"
+                f"{listing}\n\nIts version checks ran against a base without `{base_ref}`'s release, so the "
+                f"version it sets may already be released, and merging it would overwrite or fail to publish that "
+                f"image.\n")
+        self.comment(gh, m["repo"], m["number"], f"nudge merge-version {m['sha']}",
+                     f"{text}\nFetch, rebase the branch on `origin/{base_ref}`, raise each version again by one step "
+                     f"from `{base_ref}`'s, and everything that refers to it, build and test again, push it with "
+                     f"`push-branch --rebased`, and say which versions you chose. A human then approves again.",
+                     f"nudge {m['repo']}#{m['number']} to rebase, {base_ref} changed {', '.join(files)}")
+        self.note_issues(gh, m, text)
 
     def watch(self, gh: GitHub, m: Dict) -> None:
         repo, number = m["repo"], m["number"]
