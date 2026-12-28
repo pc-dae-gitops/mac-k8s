@@ -374,7 +374,7 @@ what a change touches and CI runs the checks for it:
 | `images/arc-runner` | `bin/ci-arc-runner-image.sh`: `hadolint`, the pinned docker CLI and buildx downloads for amd64 and arm64, and a `docker login` without a daemon, the pinned AWS CLI's downloads for both are signed with `awscli-public-key.asc` and it runs, and that the `Makefile`'s builder caps its build cache. `bin/ci-arc-runner-apt-test.sh`: `apt-get-update.sh`, which the Dockerfile runs to retry `apt-get update`, e.g. while Ubuntu's mirrors sync, retries and gives up as it should, and every `apt-get install` uses it. `bin/ci-arc-runner-version.sh`: `VERSION` is `x.y.z`, the chart's `runnerImageTag`, and raised by one patch, minor or major step when anything in the image but the `Makefile`, `VERSION` and Markdown changes |
 | `bin/kind-cluster.sh`, `bin/envs.sh`, `bin/lib.sh`, `bin/registry-gc.sh`, `bin/mac-cleanup.sh`, `bin/runner-prefix.sh`, `bin/eks-teardown.sh`, `bin/test`, `resources/kind*` | `shellcheck`, `bin/test/kind-cluster-test.sh` renders the kind configuration with stub `kind`, `docker` and `kubectl`, and checks the storage classes and the paths local-path-provisioner gets for them, on new and existing clusters, `bin/test/registry-gc-test.sh` runs `registry-gc.sh` against a real registry, `bin/test/mac-cleanup-test.sh` runs `mac-cleanup.sh` with stub `docker` and `launchctl` and checks the launchd agent it writes, `bin/test/deploy-apps-test.sh` runs `deploy-apps.sh` with a stub `vault`, e.g. checks `targetReader`'s Vault policy, and `bin/test/runner-prefix-test.sh` runs `runner-prefix.sh` with stub `gh` and `kubectl`, checking which organisations it sets or removes `RUNNER_PREFIX` on, that `--wait` only sets it once the Claude agent runner scale sets are ready, and that it checks `gh`'s access first, ignoring a `GITHUB_TOKEN` without access and running `gh auth refresh` or `gh auth login` in a terminal |
 | `.github/workflows`, `.github/actions`, `bin/ci-runs-on` | `actionlint`, with the runner labels in `.github/actionlint.yaml`. `bin/ci-runs-on-test.sh` evaluates every job's `runs-on` with GitHub's expression evaluator, `@actions/expressions`, and checks it names the kind cluster's scale set, one of those labels, with `RUNNER_PREFIX` unset, empty or `local`, `aws-<that scale set>` with `aws`, and the `runner` input or `CLAUDE_AGENT_RUNNER` when they're set |
-| `.github/actions`, `.github/workflows/claude-agent.yaml` | `bin/ci-claude-actions.sh`: `shellcheck` on the actions' scripts, and tests of the Claude agent's `raise-issue`, `report-origin`, `wait-pr-checks`, `wait-agent-runs`, `wait-checks`, `watch-merge-runs`, `agent-status`, `new-comments`, `activity-log` and `agent-session` with a stub `gh`, of its prompts and of `claude-agent.yaml`'s `authorise` step, `target-access` with stub `kubectl` and `aws`, and a check that a covered run skips the action's later steps |
+| `.github/actions`, `.github/workflows/claude-agent.yaml`, `.github/workflows/claude-reviewer.yaml` | `bin/ci-claude-actions.sh`: `shellcheck` on the actions' scripts, and tests of the Claude agent's `raise-issue`, `report-origin`, `wait-pr-checks`, `wait-agent-runs`, `wait-checks`, `watch-merge-runs`, `agent-status`, `new-comments`, `activity-log` and `agent-session` with a stub `gh`, of its prompts, of `claude-agent.yaml`'s and `claude-reviewer.yaml`'s `intake` jobs, their checks, runners and `queue` switch, of `claude-intake`'s `send-event` against a stub events API, `target-access` with stub `kubectl` and `aws`, and a check that a covered run skips the action's later steps |
 | `terraform`, `local-cluster/targets/eks/infra`, `resources/eks-config.yaml` | `bin/ci-terraform.sh`: `tofu fmt -check`, `tofu init -backend=false` and `tofu validate` on each module, and checks the Claude agent's role in `terraform/aws/eks/claude-agent.tf` only describes, lists and gets, denies the Terraform state and secret values, and has EKS's view policy, and that `terraform/aws/eks/main.tf` installs the `snapshot-controller` add-on, not `before_compute`, with the EBS CSI driver |
 | `.github/actions/alert-issues`, `.github/workflows/alert-issues.yaml`, `.github/workflows/claude-agent.yaml`, `alerts`, `local-cluster/templates/namespace` | `bin/ci-alert-issues.sh`: tests `alert_issues.py` against a stub GitHub API and on Grafana's rendered payloads in its `testdata`, `kubeconform` on the Flux `Provider` and `Alert` and a check that its address comes from `cluster-config`, checks the namespace template's per-namespace `Alert` matches flux-system's and every app namespace gets one, `actionlint` on the configuration repositories' alerts workflow, and tests the alert queue, `alert_queue.py`, and checks its jobs and settings in `alert-issues.yaml` and `claude-agent.yaml` |
 | `local-cluster/bases/flux/alerts.yaml`, `local-cluster/templates/namespace`, `local-cluster/resourcesets/apps.yaml`, `bin/secrets.sh`, `bin/lib.sh`, `bin/test/eso-template` | `bin/ci-commit-status.sh`: builds Flux's `github` commit status Providers and their ExternalSecrets, the apps ResourceSet with `flux-operator build rset`, `kubeconform` on them, checks each Provider's secret comes from an ExternalSecret of its own, and renders its template, as External Secrets Operator does, with only the token, and with the commit status App, checking it gives the token or the App with the Provider's repository's owner, never both, see Flux commit statuses |
@@ -433,9 +433,14 @@ How it works:
   as does one raised by another repository's agent. Other issues are ignored until the label is added or a comment
   mentions `@claude`. While an issue has the `claude` label, every comment on it is processed without `@claude`. Once
   the label is removed, only comments mentioning `@claude` are. A comment or review mentioning `@claude` always starts
-  the agent. The `authorise` job, on the repository's Claude runner, asks the API for the person's permission, the
+  the agent. The `intake` job, on the repository's general runners, asks the API for the person's permission, the
   events' `author_association` says `CONTRIBUTOR` for organisation members whose membership is private. Anyone else's issues and comments are ignored, the
   repositories are public and the agent can read the cluster.
+- With `queue: true` on `claude-agent.yaml` or `claude-reviewer.yaml`, `intake` also sends each event it allows to
+  the orchestration server's events API, issue #192, from general runners whose arc-runners release has
+  `orchestratorEvents` on, see `images/claude-orchestrator/README.md`. Its scheduler is in dry-run mode, so the agent
+  job still starts directly. When the server doesn't answer, after three tries over a minute, `intake` warns and the
+  agent runs as before. `queue: false`, the default, only authorises.
 - The agent answers questions with a comment. It makes changes on `claude/` branches and opens a pull request.
 - The agent uses `claude-agent.yaml`'s `model` input, `claude-opus-5-5` by default, unless a human picks another for a
   run, `select-model` in the action:
@@ -514,7 +519,7 @@ How it works:
   with `report-origin`: the pull request it opened, the questions it needs answered, or what a human must do, copied in
   full, so the humans following the originating issue see it there. Once the pull request has merged, the merge job
   reports that too. A report is a comment of the agents' App starting with a `<!-- claude-agent-report` marker, the
-  only comment of the App's that `authorise` lets start the agent, so the originating issue's agent carries on with
+  only comment of the App's that `intake` lets start the agent, so the originating issue's agent carries on with
   whatever waited on it. Reports only go to the issue an issue was raised from, so they can't loop.
 - The runner's `claude-runner-sa` can get, list and watch everything in the cluster except Secrets and `pods/exec`, see
   `clusterReader` in the chart's values. It isn't in the namespace's Vault role, so the agent can't read Vault, unlike
@@ -535,7 +540,7 @@ The orchestration server, `images/claude-orchestrator`, issue #118, runs in the 
 - For the repositories it is told to merge for, it does what the `merge` job does, without holding a runner.
 
 It is also the agent's session store, see `agent-session`. Its other comments, notices, never mention `@claude`.
-`authorise` only lets the orchestrator App's comments that mention it, and its issues, start the agent, see
+`intake` only lets the orchestrator App's comments that mention it, and its issues, start the agent, see
 `orchestrator-app-slug` in `claude-agent.yaml`. Its README has the API, the App's permissions, how to deploy it, and
 how to switch a repository's merges from the `merge` job to the server with `merge-on-approval: false`, and back.
 
@@ -547,7 +552,7 @@ doesn't share its blind spots, before a human reviews it.
 | Part | What it does |
 | ---- | ------------ |
 | `.github/workflows/claude-review.yaml`, in each repository | Calls the reusable workflow on pull request events |
-| `.github/workflows/claude-reviewer.yaml` | The reusable workflow: the `authorise` job, then the `review` job on the repository's Claude runner |
+| `.github/workflows/claude-reviewer.yaml` | The reusable workflow: the `intake` job on the repository's general runners, then the `review` job on its Claude runner |
 | `.github/actions/claude-reviewer` | The composite action: installs `reviewer-policy.md` and `submit-review`, chooses the model with `reviewer-model`, and runs claude-code-action read-only |
 
 - Every commit to a pull request from a branch of the repository itself, labelled `claude` or opened by the agent, is

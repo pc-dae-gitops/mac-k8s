@@ -2,7 +2,7 @@
 
 # Tests bin/ci-changes.sh on commits in a scratch git repository, checking its output for each kind of change.
 # Usage: bin/ci-changes-test.sh
-# Version: 1.17
+# Version: 1.18
 
 set -euo pipefail
 
@@ -90,11 +90,15 @@ base="${head}"
 head="$(commit .github/actions/claude-agent/watch-merge-runs)"
 expect "${base}" "${head}" "$(outputs false false false true true false false false)"
 
-# The agent's reusable workflow, its authorise step is tested with the Claude actions, and its alert queue settings with
-# the alert issues
+# The agent's and the reviewer's reusable workflows, their intake jobs are tested with the Claude actions, issue #192,
+# and the agent's alert queue settings with the alert issues
 base="${head}"
 head="$(commit .github/workflows/claude-agent.yaml)"
 expect "${base}" "${head}" "$(outputs false false false true true false true false)"
+
+base="${head}"
+head="$(commit .github/workflows/claude-reviewer.yaml)"
+expect "${base}" "${head}" "$(outputs false false false true true false false false)"
 
 base="${head}"
 head="$(commit .github/actionlint.yaml)"
@@ -130,6 +134,11 @@ expect "${base}" "${head}" "$(outputs false false false true true false false fa
 # The recovery actions' client, issue #136, and their test against a real API server, which is a bin/test script too
 base="${head}"
 head="$(commit .github/actions/claude-agent/cluster-action)"
+expect "${base}" "${head}" "$(outputs false false false true true false false false false false false false true)"
+
+# The intake job's events client, which bin/ci-claude-orchestrator.sh runs against the server, issue #192
+base="${head}"
+head="$(commit .github/actions/claude-intake/send-event)"
 expect "${base}" "${head}" "$(outputs false false false true true false false false false false false false true)"
 
 base="${head}"

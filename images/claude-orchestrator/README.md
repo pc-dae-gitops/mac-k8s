@@ -1,5 +1,5 @@
 **Classification:** Internal
-**Document Status:** Draft v0.7
+**Document Status:** Draft v0.8
 **Review Status:** Unreviewed AI output
 
 # Claude orchestration server
@@ -17,13 +17,19 @@ A small Python server, issue #118, that runs in the kind cluster next to the Cla
   controller undo by recreating, Flux reconciles, and suspends and resumes. It never changes an object's settings,
   which change by pull request. See "The recovery actions API".
 
+- **It takes the agent's events, issue #192**, step 1 of the agent scheduling design, `WORKER-POOL.md`: the intake job
+  of `claude-agent.yaml` and `claude-reviewer.yaml` sends each event it authorises to the events API, with
+  `queue: true`. The server stores it, classifies it, and works out which item it would start. Its scheduler is in
+  dry-run mode: it only logs that, and the agent job still starts directly. See "The events API".
+
 It runs no Claude itself. It uses its own GitHub App, `pc-dae-claude-orchestrator`, so its comments appear as
 `pc-dae-claude-orchestrator[bot]`, not as the agent.
 
 | Path | What it is |
 | ---- | ---------- |
 | `claude_orchestrator/orchestrator.py` | The poll: nudges, reruns and merges |
-| `claude_orchestrator/sessions.py` | The session store's API, its TokenReview check and its storage, and the actions API's route |
+| `claude_orchestrator/sessions.py` | The session store's API, its TokenReview check and its storage, and the actions and events APIs' routes |
+| `claude_orchestrator/events.py` | The events API's checks, its queue file, the built-in rules, the scheduler in dry-run mode and the acknowledgement comment |
 | `claude_orchestrator/actions.py` | The recovery actions: their checks, rate limits, notices and suspend reminders. Which verbs are on, and for which kinds, is in `config.py`, from `config.actions.allowed` and `kinds` |
 | `claude_orchestrator/kube.py` | A small Kubernetes API client for the actions, with the server's own ServiceAccount token |
 | `claude_orchestrator/github.py` | A small GitHub REST client: the App's installation tokens, ETag conditional requests and pagination |
@@ -212,6 +218,53 @@ limit.
 
 `bin/ci-claude-orchestrator.sh` runs the agent's own client, `agent-session`, against this server, so the two agree.
 
+## The events API
+
+Issue #192, step 1 of the agent scheduling design in `WORKER-POOL.md`, whose "Intake", "Items and the queue" and "The
+acknowledgement comment" sections are its specification.
+
+| Request | Response |
+| --- | --- |
+| `POST /v1/events/<owner>/<repo>/<number>` | A JSON object of at most 4KB: `id`, `event`, `action`, `sender`, `objectId`, `url`, `time`, `runId`, `runAttempt` and `workflow`, `agent` or `reviewer`. `202` once it is stored, with `duplicate: true` when it was already |
+
+- **Who sends it:** `.github/actions/claude-intake`'s `send-event`, in the intake job, on the repository's general
+  runners, `<owner>-<repository>-runners`, with `queue: true`. It never sends a comment's body, and the server refuses
+  any field but these, so a job can't put words in the agent's mouth. The server reads what its rules need, the
+  issue's labels and author and the agents' comments' markers, with its own App.
+- **Auth:** the general runner's `arc-runner-sa` token, projected for the audience `claude-orchestrator-events`, see
+  the arc-runners chart's `orchestratorEvents`. A TokenReview checks it, and its namespace and ServiceAccount must be a
+  repository's `intakeNamespace` and `intakeServiceAccount` in `config.repositories`. A repository without an
+  `intakeNamespace`, a Claude runner's token, or a session store token gets `403`.
+- **Idempotent:** the event's `id` is the key, `issue_comment:<comment id>` for a comment, or
+  `issues:<action>:run-<run id>` for an issue's event, which has no ID of its own. A rerun of the intake job adds
+  nothing.
+- **Which cluster:** a repository whose `RUNNER_PREFIX` is another cluster's gets `403`, and `503` when the variable
+  can't be read, cached for five minutes.
+- **Storage:** the items and their events are in `/data/queue.json`, written to a temporary file and renamed, as
+  `state.json` is. Done items are forgotten after 14 days.
+- **The scheduler, in dry-run mode:** every 15 seconds, and when an event arrives, it gives each new event a class,
+  orders the queued items by class, with ageing, then by their oldest event, and logs what it would start with two
+  slots and at most one `alert` run. It marks an item it would start done, as the agent job has started directly.
+  The rules are built in, step 2 moves them to the `claude-orchestrator-rules` ConfigMap:
+
+  | Class | Priority | Matches, tried in this order |
+  | --- | --- | --- |
+  | `agents` | 60 | Any event of the Claude reviewer's workflow, decision 6 |
+  | `finishing` | 100 | On the agent's own pull request: an agents' report, or a Claude reviewer review |
+  | `human` | 80 | An event by a human |
+  | `alert` | 40, at most 1 at a time | An issue labelled `alertLabel`, `alert` |
+  | `agents` | 60 | An issue the agents' or the orchestrator's App opened, an agents' report, or anything else of the orchestrator's App |
+  | `other` | 20 | Anything else |
+
+  `alert` is tried before the second `agents` rule, unlike the design's list, as the alert workflow opens alert issues
+  with the agents' App. An item waiting 30 minutes goes up one class, and again every 30 minutes.
+- **The acknowledgement comment:** with `acknowledge: true`, and `dryRun: false`, each agent item gets one comment,
+  marked `<!-- claude-orchestrator: item -->`, posted on its first event and edited after that. It says what was
+  received, the item's class and place in the queue, or when the scheduler would have started it. It never mentions
+  the trigger phrase, so it starts nothing. The reviewer's items get none.
+
+`bin/ci-claude-orchestrator.sh` runs the intake job's own client, `send-event`, against this server, so the two agree.
+
 ## The recovery actions API
 
 Issue #136. Without it, the agent can only write commands "For a human to run" when something in the cluster needs
@@ -366,6 +419,9 @@ The chart's `config` values become `/etc/claude-orchestrator/config.json`. The m
 | `dryRun` | `true` | Logs what it would do, without commenting, rerunning or merging. The session store works either way |
 | `runnerPrefix` | `local` | The `RUNNER_PREFIX` value that means this cluster, `local` for the kind cluster, `aws` for the EKS cluster's server. `""` is `local` too |
 | `repositories` | `[]` | `{repo, namespace, serviceAccount: claude-runner-sa, watch: true, merge: false, selfPaths: [], versionFiles: [VERSION, "*/VERSION"], componentsFile: .github/merge-components.json}` for each repository. `namespace` is its Claude agent runner scale set's. `selfPaths`, path prefixes of the server's own release, raise a rollout check after a merge touching one. `versionFiles`, default `["VERSION", "*/VERSION"]`, glob patterns where `*` also matches `/`, of its image version files: a pull request changing one its base has also changed since its merge base isn't merged, issue #182, `[]` turns that off. `componentsFile`, a JSON file in the repository grouping its files into components: a pull request changing a file, or a component's files, its base has also changed since its merge base isn't merged, issue #189. Without the file only the same files count, `""` turns that off |
+| `repositories[].intakeNamespace`, `intakeServiceAccount` | `""`, `arc-runner-sa` | The repository's general runners' namespace and ServiceAccount, whose token may send its events, issue #192. The NetworkPolicy lets the namespace in. Empty refuses its events |
+| `eventsAudience` | `claude-orchestrator-events` | The events API's token audience, the arc-runners chart's `orchestratorEvents.audience`. It must differ from `sessionAudience` |
+| `acknowledge` | `false` | Post and edit the acknowledgement comment on each agent item, not while `dryRun` is true |
 | `pollSeconds`, `mergePollSeconds` | `300`, `60` | How often it polls, and how often it moves merges in progress on |
 | `nudgeAfterMinutes`, `lookbackHours` | `15`, `72` | How long a comment can go unanswered, and how far back it looks |
 | `maxReruns`, `mergeWaitMinutes`, `mergeWatchMinutes` | `2`, `60`, `60` | As the merge job's inputs. `maxReruns` also caps the reruns of a queued run |
@@ -472,12 +528,12 @@ make test                      # pytest in a virtual environment
 | AI Platform | Claude Code, through claude-code-action in GitHub Actions |
 | Human Accountable | Paul Carlton |
 | Date of Generation | 22 December 2026, updated 23, 26, 27 and 28 December 2026 |
-| Document Status | Draft v0.7 |
+| Document Status | Draft v0.8 |
 | Review Status | Unreviewed AI output |
 | Classification | Internal |
 | Intended Audience and Distribution Scope | The maintainers of pc-dae-gitops/mac-k8s and its configuration repositories |
 | Personal Data | No |
-| Known Limitations | Tested with recorded GitHub API responses, a local session store, and a read-only dry run against pc-dae-gitops/mac-k8s. Not yet run in the cluster or with the orchestrator GitHub App, which doesn't exist yet. The RUNNER_PREFIX checks are tested with recorded API responses, not with servers running in both clusters. The recovery actions are tested with a fake Kubernetes API, and their RBAC and admission policy against envtest's kube-apiserver with stand-in Flux CRDs, not yet in the kind or EKS cluster |
+| Known Limitations | Tested with recorded GitHub API responses, a local session store, and a read-only dry run against pc-dae-gitops/mac-k8s. Not yet run in the cluster or with the orchestrator GitHub App, which doesn't exist yet. The RUNNER_PREFIX checks are tested with recorded API responses, not with servers running in both clusters. The recovery actions are tested with a fake Kubernetes API, and their RBAC and admission policy against envtest's kube-apiserver with stand-in Flux CRDs, not yet in the kind or EKS cluster. The events API, issue #192, is tested with a fake TokenReview, recorded GitHub API responses and the intake job's client against a local server, not yet with a general runner's projected token in the cluster, and its scheduler only runs in dry-run mode |
 
 ## Input Document Register
 
@@ -497,4 +553,5 @@ make test                      # pytest in a virtual environment
 | IDR-013 | Issue #183, "claude-orchestrator chart: don't render config keys an older pinned image rejects", raised from pc-dae-gitops/aws-eks-voters#320, and Paul Carlton's comment choosing both of its options | Conversation | pc-dae-gitops/mac-k8s, the Claude agent and Paul Carlton | 28 December 2026 | Internal | Why the 0.8.0 server rejected the chart's config, leaving default keys out of it, and the check against earlier releases |
 | IDR-014 | Issue #199, "Orchestrator: a review's commit_id follows a force-pushed head, so don't take it as approval of the new head, and tell the approver to approve again", raised from pc-dae-gitops/aws-eks-voters#367 | Conversation | pc-dae-gitops/mac-k8s, the Claude agent | 28 December 2026 | Internal | The stale approval problem, its evidence on aws-eks-voters#358 and #352, the head arrival check and the approve again comment |
 | IDR-015 | The default branch rulesets of pc-dae-gitops/mac-k8s and pc-dae-gitops/aws-eks-voters, `GET /repos/{repo}/rules/branches/main` | Configuration | GitHub, read with the agent's token | 28 December 2026 | Internal | That both already dismiss stale approvals on push, so GitHub kept these approvals as their diffs didn't change |
+| IDR-016 | Issue #192, "Agent scheduling step 1: an intake job and events API in the orchestrator, scheduler in dry-run", raised from #174, and `WORKER-POOL.md`, Draft v0.4, in pull request #177 | Conversation | pc-dae-gitops/mac-k8s, the Claude agent, for Paul Carlton's accepted design on #174 | 28 December 2026 | Internal | The events API, the intake job, the queue, the default rules, the dry-run scheduler and the acknowledgement comment |
 | IDR-005 | AI Training Data / General Knowledge | AI Training Data / General Knowledge | Anthropic | June 2026 | Public | GitHub's REST API, Kubernetes TokenReviews, RBAC, ValidatingAdmissionPolicy and CEL, Flux's reconcile annotations and Python's standard library |

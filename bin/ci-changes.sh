@@ -6,7 +6,7 @@
 # kind (kind-cluster.sh, the scripts it sources, its configuration and extras, the clean-up scripts registry-gc.sh and
 # mac-cleanup.sh, deploy-apps.sh, aws-creds.sh, runner-prefix.sh and eks-teardown.sh, which runs it, eks-target.sh, and bin/test), workflows
 # (.github/workflows, .github/actions, .github/actionlint.yaml and bin/ci-runs-on, the runs-on test), claude_actions (.github/actions and
-# .github/workflows/claude-agent.yaml, whose authorise step it tests) and
+# .github/workflows/claude-agent.yaml and claude-reviewer.yaml, whose intake jobs it tests, issue #192) and
 # ci_scripts (bin/ci-*.sh and .github/merge-components.json, the orchestration server's components, which
 # bin/ci-merge-components.sh checks are these groups, issue #189) and alert_issues (the alert issues action and workflow,
 # the agent workflow, whose alert queue settings it checks, alerts/, and
@@ -28,7 +28,8 @@
 # kind includes the kind-storage chart's script and storage classes, which bin/kind-cluster.sh runs too.
 # claude_orchestrator is the Claude agent's orchestration server and session store, images/claude-orchestrator, its
 # chart, local-cluster/apps/claude-orchestrator, and the agent's session client, which bin/ci-claude-orchestrator.sh
-# runs against it, .github/actions/claude-agent/agent-session and cluster-action, and the test of its recovery actions'
+# runs against it, .github/actions/claude-agent/agent-session and cluster-action, the intake job's
+# .github/actions/claude-intake/send-event, issue #192, and the test of its recovery actions'
 # RBAC and admission policy against a real API server, bin/test/claude-orchestrator-admission-test.sh.
 # claude_orchestrator_build is for the CD workflow, which
 # builds and pushes its image when images/claude-orchestrator or cd.yaml changes.
@@ -62,7 +63,7 @@ echo "arc_runners_chart=$(check '^(local-cluster/apps/arc-runners/|resources/clu
 echo "arc_runner_image=$(check '^images/arc-runner/')"
 echo "kind=$(check '^(bin/kind-cluster\.sh|bin/setup\.sh|bin/envs\.sh|bin/lib\.sh|bin/registry-gc\.sh|bin/mac-cleanup\.sh|bin/deploy-apps\.sh|bin/aws-creds\.sh|bin/runner-prefix\.sh|bin/eks-teardown\.sh|bin/eks-target\.sh|bin/test/|resources/kind|local-cluster/core/charts/k8s/kind-storage/files/)')"
 echo "workflows=$(check '^(\.github/(workflows/|actions/|actionlint\.yaml$)|bin/ci-runs-on/)')"
-echo "claude_actions=$(check '^(\.github/actions/|\.github/workflows/claude-agent\.yaml$)')"
+echo "claude_actions=$(check '^(\.github/actions/|\.github/workflows/claude-(agent|reviewer)\.yaml$)')"
 echo "ci_scripts=${ci}"
 echo "alert_issues=$(check '^(\.github/actions/alert-issues/|local-cluster/templates/namespace/|\.github/workflows/(alert-issues|claude-agent)\.yaml$|alerts/|bin/secrets\.sh$|bin/lib\.sh$|local-cluster/release\.yaml$|resources/cluster-config\.yaml$|resources/flux\.yaml$|resources/[^/]*-ks\.yaml$|local-cluster/resourcesets/apps\.yaml$|local-cluster/core/charts/crc/release\.yaml$)')"
 echo "terraform=$(check '^(terraform/|local-cluster/targets/eks/infra/|resources/eks-config\.yaml$)')"
@@ -70,5 +71,5 @@ echo "arc_runner_build=$(changed '^(images/arc-runner/|\.github/workflows/cd\.ya
 echo "commit_status=$(check '^(local-cluster/bases/flux/alerts\.yaml$|local-cluster/templates/namespace/|local-cluster/resourcesets/apps\.yaml$|bin/secrets\.sh$|bin/lib\.sh$|bin/test/eso-template/)')"
 echo "helm_release_wait=$(check '^(local-cluster/resourcesets/apps\.yaml$|local-cluster/templates/helm-release[^/]*/|resources/flux-instance\.yaml$)')"
 echo "core_charts=$(check '^(local-cluster/core/charts/|bin/test/kind-storage-test\.sh$)')"
-echo "claude_orchestrator=$(check '^(images/claude-orchestrator/|local-cluster/apps/claude-orchestrator/|\.github/actions/claude-agent/(agent-session|cluster-action)$|bin/test/claude-orchestrator-admission-test\.sh$)')"
+echo "claude_orchestrator=$(check '^(images/claude-orchestrator/|local-cluster/apps/claude-orchestrator/|\.github/actions/claude-agent/(agent-session|cluster-action)$|\.github/actions/claude-intake/send-event$|bin/test/claude-orchestrator-admission-test\.sh$)')"
 echo "claude_orchestrator_build=$(changed '^(images/claude-orchestrator/|\.github/workflows/cd\.yaml$)')"
