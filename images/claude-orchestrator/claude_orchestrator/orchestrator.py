@@ -10,7 +10,9 @@ Each poll, for every open issue with the agent's label and every open pull reque
 - a run whose status comment says the agent is working, but whose workflow run failed or was cancelled: rerun its
   failed jobs, up to max_reruns, then a nudge
 - for a repository with merge on, a pull request from the agent's branches approved by a human with write access:
-  what the merge job in claude-agent.yaml did, wait for the agent's runs on it and the issues it closes, wait for every
+  what the merge job in claude-agent.yaml did, taking an approval only when it was submitted after the head arrived, as
+  GitHub moves an old review's commit_id to a force-pushed head, issue #199, and otherwise asking the approvers once per
+  head to approve again, wait for the agent's runs on it and the issues it closes, wait for every
   workflow run on the approved commit, rerunning transient failures, not merge when the base branch has changed an image
   version file the pull request also changes since its merge base, issue #182, or a file or component, by the
   repository's componentsFile, it also changes, issue #189, asking the agent to rebase, merge with
@@ -706,14 +708,20 @@ class Orchestrator:
             login = r["user"]["login"]
             if login not in latest or r["id"] > latest[login]["id"]:
                 latest[login] = r
-        approvals = sorted((r for r in latest.values()
-                            if r["state"] == "APPROVED" and r.get("commit_id") == head["sha"]),
-                           key=lambda r: r["id"], reverse=True)
-        approval = next((r for r in approvals if self.can_write(gh, repo, r["user"]["login"])), None)
-        if not approval:
-            return
         key = f"{repo}#{number}"
         existing = self.state.merges.get(key)
+        approvals = sorted((r for r in latest.values()
+                            if r["state"] == "APPROVED" and self.can_write(gh, repo, r["user"]["login"])),
+                           key=lambda r: r["id"], reverse=True)
+        if not approvals:
+            return
+        arrived = None
+        if any(r.get("commit_id") == head["sha"] for r in approvals):
+            arrived = self.head_arrived(gh, repo, number)
+        approval = next((r for r in approvals if self.approves_head(r, head["sha"], arrived)), None)
+        if not approval:
+            self.ask_approve_again(gh, repo, number, head["sha"], approvals, existing)
+            return
         # A dry run's record doesn't stop the real merge once actions are turned on
         if existing and existing["review"] == approval["id"] and existing.get("dry", False) == self.config.dry_run:
             return
@@ -728,6 +736,49 @@ class Orchestrator:
             "dry": self.config.dry_run,
         }
         self.state.save()
+
+    def head_arrived(self, gh: GitHub, repo: str, number: int) -> float:
+        """When the pull request's head arrived, issue #199: its latest force-push, or its latest commit's committer
+        date, a push being no earlier than that, by its timeline. After a force-push GitHub reports a review of the old
+        head against the new one, its commit_id follows the head, so only a review submitted since then approves the
+        head. A GitHubError is left to the caller, so an approval isn't taken without it."""
+        arrived = 0.0
+        for e in gh.paginate(f"/repos/{repo}/issues/{number}/timeline", limit=10000):
+            if e.get("event") == "head_ref_force_pushed":
+                arrived = max(arrived, parse_time(e.get("created_at")))
+            elif e.get("event") == "committed":
+                arrived = max(arrived, parse_time((e.get("committer") or {}).get("date")))
+        return arrived
+
+    @staticmethod
+    def approves_head(review: Dict, head_sha: str, arrived: Optional[float]) -> bool:
+        """Whether an approving review approves the head: it is reported against the head and was submitted after the
+        head arrived, issue #199. A review without a submitted time doesn't."""
+        return (review.get("commit_id") == head_sha and arrived is not None
+                and parse_time(review.get("submitted_at")) > arrived)
+
+    def ask_approve_again(self, gh: GitHub, repo: str, number: int, head_sha: str, approvals: List[Dict],
+                          existing: Optional[Dict]) -> None:
+        """Tells the approvers of an earlier head that their approval doesn't count for this one, once per head, issue
+        #199, as GitHub may still show the pull request as approved."""
+        kind = f"approve-again {head_sha}"
+        comments = gh.paginate(f"/repos/{repo}/issues/{number}/comments")
+        if any(c["user"]["login"] == self.config.orchestrator_bot
+               and (c.get("body") or "").startswith(f"{MARKER}: {kind} -->") for c in comments):
+            return
+        def what(r: Dict) -> str:
+            if existing and existing.get("review") == r["id"] and existing.get("sha") != head_sha:
+                return f"of {existing['sha'][:12]}"
+            if r.get("commit_id") and r["commit_id"] != head_sha:
+                return f"of {r['commit_id'][:12]}"
+            return f"at {r.get('submitted_at') or 'an earlier time'}"
+        approvers = ", ".join(f"@{r['user']['login']}" for r in approvals)
+        approved = "; ".join(f"{r['user']['login']}'s {what(r)}" for r in approvals)
+        self.comment(gh, repo, number, kind,
+                     f"{approvers}, #{number}'s head has changed to {head_sha[:12]} since your approval "
+                     f"({approved}), so the orchestration server won't merge it on that approval, even if GitHub still "
+                     f"shows it as approved. Review the changes and approve again to merge it.",
+                     f"ask {approvers} to approve {repo}#{number} again at {head_sha[:12]}")
 
     def closing_issues(self, gh: GitHub, repo: str, number: int) -> List[int]:
         owner, name = repo.split("/", 1)
@@ -968,8 +1019,11 @@ class Orchestrator:
                 continue
             if latest is None or r["id"] > latest["id"]:
                 latest = r
-        return bool(latest and latest["id"] == m["review"] and latest["state"] == "APPROVED"
-                    and latest.get("commit_id") == m["sha"])
+        if not (latest and latest["id"] == m["review"] and latest["state"] == "APPROVED"
+                and latest.get("commit_id") == m["sha"]):
+            return False
+        # Submitted after the head arrived, as a review's commit_id follows a force-pushed head, issue #199
+        return self.approves_head(latest, m["sha"], self.head_arrived(gh, m["repo"], m["number"]))
 
     def note_issues(self, gh: GitHub, m: Dict, text: str) -> None:
         for issue in m["issues"]:

@@ -1,5 +1,5 @@
 **Classification:** Internal
-**Document Status:** Draft v0.6
+**Document Status:** Draft v0.7
 **Review Status:** Unreviewed AI output
 
 # Claude orchestration server
@@ -92,6 +92,15 @@ open pull requests the agent opened:
    default), then nudges the agent once.
 3. **An approved pull request, for a repository with `merge: true`.** This is a pull request from the agent's
    `claude/` branches, approved at its head commit by someone with write access. It does what the merge job did:
+   - takes an approval for the head only when it was submitted after the head arrived, issue #199: after the head's
+     latest force-push, or its latest commit's committer date, by the pull request's timeline. After a force-push,
+     e.g. the agent's rebase, GitHub reports an older review against the new head, its `commit_id` follows the head,
+     and the ruleset's "Dismiss stale pull request approvals when new commits are pushed", which
+     `bin/claude-agent-github.sh` turns on, doesn't dismiss it when the push leaves the pull request's diff as it was,
+     so GitHub still shows it as approved. When the timeline can't be read it doesn't take the approval, and looks again
+     next poll. When the approvers' latest approvals are all for an earlier head, it posts one `approve-again <sha>`
+     comment per head, mentioning them, asking them to review the changes and approve again. The same check stops a
+     merge that gave up on time from resuming on such an approval
    - waits for the agent's runs on the pull request and on the issues it closes
    - waits for every workflow run on the approved commit, rerunning failures that look transient (a cancelled run,
      or a log that matches `transientPattern`), at most `maxReruns` times
@@ -463,7 +472,7 @@ make test                      # pytest in a virtual environment
 | AI Platform | Claude Code, through claude-code-action in GitHub Actions |
 | Human Accountable | Paul Carlton |
 | Date of Generation | 22 December 2026, updated 23, 26, 27 and 28 December 2026 |
-| Document Status | Draft v0.6 |
+| Document Status | Draft v0.7 |
 | Review Status | Unreviewed AI output |
 | Classification | Internal |
 | Intended Audience and Distribution Scope | The maintainers of pc-dae-gitops/mac-k8s and its configuration repositories |
@@ -486,4 +495,6 @@ make test                      # pytest in a virtual environment
 | IDR-012 | Paul Carlton's comment on issue #144, asking for the orchestrator's rate limit to be configurable, by default once a minute | Conversation | pc-dae-gitops/mac-k8s, Paul Carlton | 27 December 2026 | Internal | The per-object rate limit's window and its default |
 | IDR-011 | `.github/actions/alert-issues/alert_issues.py` and `alerts/README.md` | Source code | pc-dae-gitops/mac-k8s | 27 December 2026 | Internal | The still firing comment's marker, its edits and which App posts it |
 | IDR-013 | Issue #183, "claude-orchestrator chart: don't render config keys an older pinned image rejects", raised from pc-dae-gitops/aws-eks-voters#320, and Paul Carlton's comment choosing both of its options | Conversation | pc-dae-gitops/mac-k8s, the Claude agent and Paul Carlton | 28 December 2026 | Internal | Why the 0.8.0 server rejected the chart's config, leaving default keys out of it, and the check against earlier releases |
+| IDR-014 | Issue #199, "Orchestrator: a review's commit_id follows a force-pushed head, so don't take it as approval of the new head, and tell the approver to approve again", raised from pc-dae-gitops/aws-eks-voters#367 | Conversation | pc-dae-gitops/mac-k8s, the Claude agent | 28 December 2026 | Internal | The stale approval problem, its evidence on aws-eks-voters#358 and #352, the head arrival check and the approve again comment |
+| IDR-015 | The default branch rulesets of pc-dae-gitops/mac-k8s and pc-dae-gitops/aws-eks-voters, `GET /repos/{repo}/rules/branches/main` | Configuration | GitHub, read with the agent's token | 28 December 2026 | Internal | That both already dismiss stale approvals on push, so GitHub kept these approvals as their diffs didn't change |
 | IDR-005 | AI Training Data / General Knowledge | AI Training Data / General Knowledge | Anthropic | June 2026 | Public | GitHub's REST API, Kubernetes TokenReviews, RBAC, ValidatingAdmissionPolicy and CEL, Flux's reconcile annotations and Python's standard library |

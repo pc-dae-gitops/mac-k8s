@@ -657,6 +657,7 @@ def test_a_conflicting_approved_pull_request_stops_its_merge():
     approval = {"id": 70, "user": user("human"), "state": "APPROVED", "commit_id": SHA, "body": "",
                 "submitted_at": "2026-12-22T11:59:00Z", "html_url": "r70"}
     conflicting_pull(fake, reviews=[approval])
+    timeline(fake)
     fake.replace("GET", f"{R}/collaborators/human/permission", {"permission": "write"})
     fake.replace("POST", "/graphql", {"data": {"repository": {"pullRequest": {"closingIssuesReferences": {
         "nodes": [{"number": 1}]}}}}})
@@ -709,10 +710,21 @@ def approved_pull(fake: FakeGitHub, approver="human", closes=(1,)):
         {"id": 70, "user": user(approver), "state": "APPROVED", "commit_id": SHA, "body": "",
          "submitted_at": "2026-12-22T11:59:00Z", "html_url": "r70"}])
     fake.replace("GET", f"{R}/collaborators/{approver}/permission", {"permission": "write"})
+    # The head was committed and pushed before the approval, issue #199
+    timeline(fake, committed="2026-12-22T11:00:00Z")
     fake.replace("POST", "/graphql", {"data": {"repository": {"pullRequest": {"closingIssuesReferences": {
         "nodes": [{"number": n} for n in closes]}}}}})
     fake.replace("GET", f"{R}/issues/1", issue(1, body="Fix it\n<!-- claude-origin: other/upstream#7 -->"))
     return pull
+
+
+def timeline(fake, committed="2026-12-22T11:00:00Z", force_pushed=None, number=5):
+    """Records the pull request's timeline: its head commit's committer date and, if it was, when it was force-pushed."""
+    events = [{"event": "committed", "sha": SHA, "committer": {"date": committed}, "author": {"date": committed}},
+              {"event": "reviewed", "id": 70, "submitted_at": "2026-12-22T11:59:00Z"}]
+    if force_pushed:
+        events.append({"event": "head_ref_force_pushed", "created_at": force_pushed, "commit_id": SHA})
+    fake.replace("GET", f"{R}/issues/{number}/timeline", events)
 
 
 def runs_on(fake, sha, runs):
@@ -1259,6 +1271,87 @@ def test_an_approval_by_someone_who_cant_write_or_of_another_commit_isnt_merged(
         o, _ = make(fake, merge=True)
         o.poll()
         assert o.state.merges == {}
+
+
+def test_an_approval_from_before_a_force_push_isnt_taken_for_the_new_head():
+    """Issue #199: after a force-push GitHub reports the old review against the new head. With no record of it in the
+    state, it mustn't start a merge, and the approver is asked, once per head, to approve again."""
+    fake = FakeGitHub()
+    approved_pull(fake)
+    timeline(fake, force_pushed="2026-12-22T11:59:30Z")
+    o, _ = make(fake, merge=True)
+    o.poll()
+    assert o.state.merges == {}
+    [body] = fake.comments()
+    assert body.startswith(f"<!-- claude-orchestrator: approve-again {SHA} -->\n@human, #5's head has changed")
+    assert "approve again" in body and "at 2026-12-22T11:59:00Z" in body
+    assert not [w for w in fake.writes() if w[0] == "PUT"]
+
+    # The next poll finds the comment and doesn't post it again
+    fake.requests.clear()
+    fake.replace("GET", f"{R}/issues/5/comments", [comment(30, ORCHESTRATOR, "2026-12-22T12:00:00Z", body, "Bot")])
+    o.poll()
+    assert fake.writes() == [] and o.state.merges == {}
+
+    # A review submitted after the push starts the merge
+    fake.replace("GET", f"{R}/pulls/5/reviews", [
+        {"id": 71, "user": user("human"), "state": "APPROVED", "commit_id": SHA, "body": "",
+         "submitted_at": "2026-12-22T11:59:45Z", "html_url": "r71"}])
+    runs_on(fake, SHA, [])
+    o.poll()
+    assert o.state.merges[f"{REPO}#5"]["review"] == 71
+
+
+def test_an_approval_of_an_earlier_head_names_the_commit_it_approved():
+    for recorded in (False, True):
+        fake = FakeGitHub()
+        approved_pull(fake)
+        old = "c" * 40
+        timeline(fake, force_pushed="2026-12-22T11:59:30Z")
+        o, _ = make(fake, merge=True)
+        if recorded:
+            # The state's record of the approval says which commit it was for, the review's commit_id has moved
+            o.state.merges[f"{REPO}#5"] = {"repo": REPO, "number": 5, "review": 70, "sha": old, "phase": "failed",
+                                           "started": NOW, "approver": "human", "dry": False}
+        else:
+            fake.replace("GET", f"{R}/pulls/5/reviews", [
+                {"id": 70, "user": user("human"), "state": "APPROVED", "commit_id": old, "body": "",
+                 "submitted_at": "2026-12-22T11:00:00Z", "html_url": "r70"}])
+        o.check_approval(fake.client(), REPO, fake_pull(fake))
+        [body] = fake.comments()
+        assert f"human's of {old[:12]}" in body, body
+        assert o.state.merges.get(f"{REPO}#5", {}).get("review") in (None, 70)
+
+
+def fake_pull(fake):
+    return fake.routes[("GET", f"{R}/pulls/5")][0][1]
+
+
+def test_still_approved_needs_the_review_after_the_head_arrived():
+    """Issue #199: a merge record made from a review submitted before a force-push, e.g. by an earlier release, doesn't
+    keep its merge going."""
+    fake = FakeGitHub()
+    approved_pull(fake)
+    o, _ = make(fake, merge=True)
+    m = {"repo": REPO, "number": 5, "review": 70, "sha": SHA, "approver": "human"}
+    assert o.still_approved(fake.client(), m)
+    timeline(fake, force_pushed="2026-12-22T11:59:30Z")
+    assert not o.still_approved(fake.client(), m)
+    # A review without a submitted time isn't taken either
+    timeline(fake)
+    fake.replace("GET", f"{R}/pulls/5/reviews", [
+        {"id": 70, "user": user("human"), "state": "APPROVED", "commit_id": SHA, "body": ""}])
+    assert not o.still_approved(fake.client(), m)
+
+
+def test_an_approval_isnt_taken_when_the_timeline_cant_be_read():
+    fake = FakeGitHub()
+    approved_pull(fake)
+    fake.replace("GET", f"{R}/issues/5/timeline", {"message": "Server Error"}, status=502)
+    o, _ = make(fake, merge=True)
+    o.poll()
+    assert o.state.merges == {}
+    assert not [b for b in fake.comments() if "approve-again" in b]
 
 
 def test_without_merge_on_approvals_are_left_to_the_merge_job():
