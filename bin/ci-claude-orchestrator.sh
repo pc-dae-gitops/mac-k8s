@@ -14,6 +14,8 @@
 # Checks the image's version, images/claude-orchestrator/VERSION, is the
 # chart's appVersion, and, given a base commit, that a change to the image raises it, with bin/ci-arc-runner-version.sh,
 # and that the chart's default imageTag is latest, which the configuration repositories override, issue #153.
+# Checks the image's Markdown documents, README.md and WORKER-POOL.md, issue #174: their classification and status
+# labels, that the status matches their AI Generation Disclosure, their Input Document Register, and their relative links.
 # Installs hadolint and kubeconform with bin/ci-tools.sh. Needs python3, helm, yq and jq.
 # Usage: bin/ci-claude-orchestrator.sh [<base commit> [<head commit>]]
 # Version: 1.8
@@ -416,6 +418,39 @@ else
     [[ "${rc}" == 1 ]] || fail "cluster-action without a server exited ${rc}, not 1"
     [[ "$(wc -l < "${work}/kube.log")" == 1 ]] || fail "the refused actions wrote to the Kubernetes API"
 fi
+
+echo "--- the image's documents"
+python3 - "${IMAGE_DIR}" <<'PYEOF' || fail "the image's documents"
+import glob, os, re, sys
+d = sys.argv[1]
+docs = sorted(glob.glob(os.path.join(d, "*.md")))
+bad = []
+for path in docs:
+    name = os.path.relpath(path, d)
+    text = open(path, encoding="utf-8").read()
+    head = text.splitlines()[:3]
+    for i, label in enumerate(("Classification", "Document Status", "Review Status")):
+        if i >= len(head) or not re.match(r"\*\*%s:\*\* \S" % label, head[i]):
+            bad.append(f"{name}: line {i + 1} isn't its **{label}:** label")
+    for section in ("## AI Generation Disclosure", "## Input Document Register"):
+        if f"\n{section}\n" not in text:
+            bad.append(f"{name}: no {section} section")
+    status = re.search(r"^\*\*Document Status:\*\* (.+)$", text, re.M)
+    table = re.search(r"^\| Document Status \| (.+?) \|$", text, re.M)
+    if not status or not table or status.group(1).strip() != table.group(1).strip():
+        bad.append(f"{name}: its Document Status label and its disclosure's differ")
+    for link in re.findall(r"\]\(([^)#\s]+)(?:#[^)]*)?\)", text):
+        if re.match(r"[a-z]+:", link):
+            continue
+        if not os.path.exists(os.path.normpath(os.path.join(os.path.dirname(path), link))):
+            bad.append(f"{name}: broken link {link}")
+readme = os.path.join(d, "README.md")
+if os.path.exists(os.path.join(d, "WORKER-POOL.md")) and "(WORKER-POOL.md)" not in open(readme).read():
+    bad.append("README.md doesn't link WORKER-POOL.md")
+for b in bad:
+    print(b, file=sys.stderr)
+sys.exit(1 if bad else 0)
+PYEOF
 
 echo "--- the image's version"
 # The chart's appVersion is the version, its imageTag is latest, see above

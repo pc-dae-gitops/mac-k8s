@@ -1,5 +1,5 @@
 **Classification:** Internal
-**Document Status:** Draft v0.6
+**Document Status:** Draft v0.7
 **Review Status:** Unreviewed AI output
 
 # Claude orchestration server
@@ -16,6 +16,9 @@ A small Python server, issue #118, that runs in the kind cluster next to the Cla
 - **It takes recovery actions for the agent, issue #136**, when they are turned on: restarts, deletes that Flux or a
   controller undo by recreating, Flux reconciles, and suspends and resumes. It never changes an object's settings,
   which change by pull request. See "The recovery actions API".
+
+A proposal to cap the agent's runs across repositories, with a queue in this server or a fixed pool of agent workers,
+issue #174, is in [WORKER-POOL.md](WORKER-POOL.md), for a human to decide on. None of it is built yet.
 
 It runs no Claude itself. It uses its own GitHub App, `pc-dae-claude-orchestrator`, so its comments appear as
 `pc-dae-claude-orchestrator[bot]`, not as the agent.
@@ -453,7 +456,7 @@ make test                      # pytest in a virtual environment
 | AI Platform | Claude Code, through claude-code-action in GitHub Actions |
 | Human Accountable | Paul Carlton |
 | Date of Generation | 22 December 2026, updated 23, 26, 27 and 28 December 2026 |
-| Document Status | Draft v0.6 |
+| Document Status | Draft v0.7 |
 | Review Status | Unreviewed AI output |
 | Classification | Internal |
 | Intended Audience and Distribution Scope | The maintainers of pc-dae-gitops/mac-k8s and its configuration repositories |
@@ -476,4 +479,5 @@ make test                      # pytest in a virtual environment
 | IDR-012 | Paul Carlton's comment on issue #144, asking for the orchestrator's rate limit to be configurable, by default once a minute | Conversation | pc-dae-gitops/mac-k8s, Paul Carlton | 27 December 2026 | Internal | The per-object rate limit's window and its default |
 | IDR-011 | `.github/actions/alert-issues/alert_issues.py` and `alerts/README.md` | Source code | pc-dae-gitops/mac-k8s | 27 December 2026 | Internal | The still firing comment's marker, its edits and which App posts it |
 | IDR-013 | Issue #183, "claude-orchestrator chart: don't render config keys an older pinned image rejects", raised from pc-dae-gitops/aws-eks-voters#320, and Paul Carlton's comment choosing both of its options | Conversation | pc-dae-gitops/mac-k8s, the Claude agent and Paul Carlton | 28 December 2026 | Internal | Why the 0.8.0 server rejected the chart's config, leaving default keys out of it, and the check against earlier releases |
+| IDR-014 | Issue #174, Design: a fixed pool of Claude agent workers fed by a queue, and `WORKER-POOL.md` | Conversation | pc-dae-gitops/mac-k8s, the Claude agent | 28 December 2026 | Internal | The link to the worker pool proposal |
 | IDR-005 | AI Training Data / General Knowledge | AI Training Data / General Knowledge | Anthropic | June 2026 | Public | GitHub's REST API, Kubernetes TokenReviews, RBAC, ValidatingAdmissionPolicy and CEL, Flux's reconcile annotations and Python's standard library |
