@@ -1,5 +1,5 @@
 **Classification:** Internal
-**Document Status:** Draft v0.2
+**Document Status:** Draft v0.3
 **Review Status:** Unreviewed AI output
 
 # Design: the orchestrator schedules the Claude agent's runs
@@ -346,7 +346,10 @@ input on `claude-agent.yaml`. pc-dae-gitops/aws-eks-voters goes first, as it has
    rules on real events.
 2. **Rules.** The rules ConfigMap, its reload, validation and CI check.
 3. **The scheduler.** `workflow_dispatch`, slots, class limits and `done`, for one repository, then all of them. With
-   `alert: 1` this delivers #173.
+   `alert: 1` it covers #173 across every repository the server manages. Pull request #178, open as this is written,
+   meets #173 sooner, per repository, with a queue kept in alert issues' labels and `alert-slot` and `alert-release`
+   jobs on the general runners. Keep it until this step is on for a repository, then turn it off there with
+   `alert-concurrency: 0`, and remove it once every repository has moved.
 4. **Resources.** The nodes and pods RBAC and the memory check.
 5. **Duplicates and related items.**
 6. **Messages to the agent's runs**, with the `new-comments` and agent policy changes.
@@ -392,8 +395,8 @@ is option 3 with its memory held while idle.
 | AI Model | Claude Opus 5.5 (`claude-opus-5-5`) |
 | AI Platform | Claude Code, through claude-code-action in GitHub Actions |
 | Human Accountable | Paul Carlton |
-| Date of Generation | 28 December 2026, updated the same day for Paul Carlton's choice of design |
-| Document Status | Draft v0.2 |
+| Date of Generation | 28 December 2026, updated the same day for Paul Carlton's choice of design, and for pull request #178 |
+| Document Status | Draft v0.3 |
 | Review Status | Unreviewed AI output |
 | Classification | Internal |
 | Intended Audience and Distribution Scope | The maintainers of pc-dae-gitops/mac-k8s and its configuration repositories |
@@ -408,6 +411,7 @@ is option 3 with its memory held while idle.
 | IDR-002 | Issue #174, Design: a fixed pool of Claude agent workers fed by a queue, instead of a runner pod per run | Conversation | pc-dae-gitops/mac-k8s, the Claude agent, for pc-dae-gitops/aws-eks-voters#328 | 28 December 2026 | Internal | The questions the design answers |
 | IDR-003 | pc-dae-gitops/aws-eks-voters#328 and its comments, including Paul Carlton's proposal of a Claude server StatefulSet | Conversation | pc-dae-gitops/aws-eks-voters, Paul Carlton and the Claude agent | 28 December 2026 | Internal | The problem, its evidence, the goal of stable, capped memory use and prioritised work |
 | IDR-004 | Issue #173, Run alert-triggered Claude agent runs one at a time per cluster, without dropping alerts | Conversation | pc-dae-gitops/mac-k8s, the Claude agent | 28 December 2026 | Internal | Why a workflow `concurrency` group drops events, and the alert class's limit |
+| IDR-011 | Pull request #178, Run alert issues' agent runs one at a time, queueing the rest without dropping any | Source code | pc-dae-gitops/mac-k8s, the Claude agent | 28 December 2026 | Internal | The label-based alert queue that meets #173 before the scheduler does, and how to retire it |
 | IDR-005 | `.github/workflows/claude-agent.yaml`, `claude.yaml`, `claude-reviewer.yaml`, `alert-issues.yaml` and `.github/actions/claude-agent`, including `new-comments` | Source code | pc-dae-gitops/mac-k8s | 28 December 2026 | Internal | Which jobs run on the Claude scale sets, the per-issue `concurrency` group, the `authorise` checks, and which comments `new-comments` prints |
 | IDR-006 | `images/claude-orchestrator`, its README and code, and its chart, `local-cluster/apps/claude-orchestrator/chart` | Source code | pc-dae-gitops/mac-k8s | 28 December 2026 | Internal | The session store's authentication, the state file, the nudges and queued-run reruns, how its config is loaded and mounted |
 | IDR-007 | `local-cluster/apps/arc-runners/chart` | Source code | pc-dae-gitops/mac-k8s | 28 December 2026 | Internal | The runner pods' mounts and the BuildKit sidecar |
