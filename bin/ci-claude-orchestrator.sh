@@ -176,8 +176,9 @@ rules="$(yq 'select(.kind == "ClusterRole" and (.metadata.name | test("-actions$
 wildcard='{"apiGroups":["*"],"resources":["*"],"verbs":["delete"]}'
 [[ "$(yq -o json -I 0 '[.[] | select(.apiGroups | any_c(test("^\\*$")))]' <<< "${rules}")" == "[${wildcard}]" ]] ||
     fail "the actions ClusterRole's only wildcard isn't delete-custom-resources' delete on every group"
-yq 'select(.kind == "ClusterRole" and (.metadata.name | test("-actions$"))) | .rules[] | select(.apiGroups | any_c(test("^\\*$")))' \
-    "${work}/actions-no-policy.yaml" | grep -q . && fail "admissionPolicy.enabled=false still grants delete on every group"
+[[ -z "$(yq 'select(.kind == "ClusterRole" and (.metadata.name | test("-actions$"))) | .rules[] |
+    select(.apiGroups | any_c(test("^\\*$")))' "${work}/actions-no-policy.yaml")" ]] ||
+    fail "admissionPolicy.enabled=false still grants delete on every group"
 rules="$(yq '[.[] | select(.apiGroups | any_c(test("^\\*$")) | not)]' <<< "${rules}")"
 [[ "$(yq '[.[].verbs[]] | unique | sort | join(",")' <<< "${rules}")" == "delete,get,list,patch" ]] ||
     fail "the actions ClusterRole grants verbs other than get, list, patch and delete"
