@@ -13,9 +13,40 @@ inputs:
     description: >-
       handle, the default, raises, updates and closes the issues of the repository_dispatch event's alerts. recover closes
       the open Flux issues whose objects have been Ready for flux-recovered-minutes, reading them with kubectl from the
-      runner's cluster, and the cluster TARGET_KUBECONFIG names when it is set, so the runner needs read access to them
+      runner's cluster, and the cluster TARGET_KUBECONFIG names when it is set, so the runner needs read access to them.
+      flux-open sets the flux-issues output to the number of open Flux issues, so the workflow only starts recover's
+      runner when there are some. queue-take, queue-release and queue-next run the agent on alert issues
+      alert-concurrency at a time, see alert_queue.py: queue-take gives the issue input a slot, or queues it, and sets the
+      run output, queue-release frees its slot and starts the next queued issue, queue-next starts queued issues while
+      slots are free
     required: false
     default: handle
+  issue:
+    description: queue-take's and queue-release's alert issue number
+    required: false
+    default: ""
+  alert-concurrency:
+    description: The queue commands', how many alert issues' agent runs may go at once, 0 for no limit
+    required: false
+    default: "1"
+  queued-label:
+    description: The queue commands', the label on alert issues waiting for the agent
+    required: false
+    default: alert-queued
+  running-label:
+    description: The queue commands', the label on alert issues the agent is working on
+    required: false
+    default: alert-running
+  start-label:
+    description: >-
+      The queue commands', the label that starts the agent on a queued alert issue, the agent's workflow's
+      alert-start-label input
+    required: false
+    default: alert-start
+  agent-bot:
+    description: The queue commands', the agent's login, whose status comments say it has answered an issue
+    required: false
+    default: pc-dae-claude-agent[bot]
   app-id:
     description: The Claude agent GitHub App's ID
     required: true
@@ -52,6 +83,14 @@ inputs:
     required: false
     default: "15"
 
+outputs:
+  run:
+    description: queue-take's, true when the issue's agent run may go now, false when it has been queued
+    value: ${{ steps.queue.outputs.run }}
+  flux-issues:
+    description: flux-open's, the number of open Flux issues
+    value: ${{ steps.flux-open.outputs.count }}
+
 runs:
   using: composite
   steps:
@@ -66,13 +105,16 @@ runs:
         repositories: ${{ github.event.repository.name }}
         permission-issues: write
         permission-pull-requests: read
+        # The queue commands read the workflow runs, to find an alert slot whose run has gone. Only they ask for it,
+        # so the other commands don't depend on it
+        permission-actions: ${{ startsWith(inputs.command, 'queue-') && 'read' || '' }}
 
     # A Flux object's grace period record, the time of its first error event, is kept in the Actions cache, one entry
     # per change, the latest restored by the key's prefix. The workflow's concurrency group, one run at a time per
     # Flux object, keeps two runs from racing on it
     - name: Find the Flux object's grace period record
       id: state
-      if: inputs.command != 'recover'
+      if: inputs.command == 'handle'
       shell: bash
       env:
         FLUX_GRACE_MINUTES: ${{ inputs.flux-grace-minutes }}
@@ -88,7 +130,7 @@ runs:
 
     - name: Raise, update and close the alerts' issues
       id: handle
-      if: inputs.command != 'recover'
+      if: inputs.command == 'handle'
       shell: bash
       env:
         FLUX_GRACE_MINUTES: ${{ inputs.flux-grace-minutes }}
@@ -121,3 +163,36 @@ runs:
         AGENT_LABEL: ${{ inputs.agent-label }}
         CLOSE_ON_RESOLVE: ${{ inputs.close-on-resolve }}
       run: python3 -I "${GITHUB_ACTION_PATH}/alert_issues.py" recover
+
+    - name: Count the open Flux issues
+      id: flux-open
+      if: inputs.command == 'flux-open'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        TARGET_REPO: ${{ github.repository }}
+        ALERT_LABEL: ${{ inputs.alert-label }}
+      run: python3 -I "${GITHUB_ACTION_PATH}/alert_issues.py" flux-open >> "${GITHUB_OUTPUT}"
+
+    # The agent's runs on alert issues, a few at a time, issue #173. The App's token, so the start label starts the
+    # agent's workflow
+    - name: Run the agent on alert issues a few at a time
+      id: queue
+      if: startsWith(inputs.command, 'queue-')
+      shell: bash
+      env:
+        COMMAND: ${{ inputs.command }}
+        ISSUE: ${{ inputs.issue }}
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        TARGET_REPO: ${{ github.repository }}
+        ALERT_CONCURRENCY: ${{ inputs.alert-concurrency }}
+        QUEUED_LABEL: ${{ inputs.queued-label }}
+        RUNNING_LABEL: ${{ inputs.running-label }}
+        START_LABEL: ${{ inputs.start-label }}
+        AGENT_BOT: ${{ inputs.agent-bot }}
+      run: |
+        case "${COMMAND}" in
+          queue-take|queue-release) python3 -I "${GITHUB_ACTION_PATH}/alert_queue.py" "${COMMAND#queue-}" "${ISSUE}" ;;
+          queue-next) python3 -I "${GITHUB_ACTION_PATH}/alert_queue.py" next ;;
+          *) echo "::error::Unknown command ${COMMAND}"; exit 2 ;;
+        esac

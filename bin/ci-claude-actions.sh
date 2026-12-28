@@ -21,8 +21,10 @@
 # Checks agent-policy.md keeps its self healing rules, issue #143: the agent recovers alerts with cluster-action and
 # pull requests, doesn't hand a rate limited action to a human, and raises an issue to automate any step it hands over.
 # Needs jq, curl and python3, installs shellcheck and mcp-grafana with bin/ci-tools.sh.
+# Checks claude-agent.yaml's alert queue jobs, issue #173: authorise lets the agents' App's alert-start label through,
+# not its other labels, the dequeued issue gets the new-issue prompt, and the agent job waits for alert-slot.
 # Usage: bin/ci-claude-actions.sh
-# Version: 2.11
+# Version: 2.12
 
 set -euo pipefail
 
@@ -723,11 +725,11 @@ if command -v yq > /dev/null; then
             GITHUB_OUTPUT="${work}/args.out" GITHUB_REPOSITORY=example/repository AUTO_RESPOND="${5}" \
             TRIGGER=@claude LABEL=claude BRANCH_PREFIX=claude/ MAX_TURNS=10 ISSUE_NUMBER=7 ISSUE_TITLE="Alert" \
             ISSUE_BODY="${4}" ISSUE_LABELS="${3}" SENDER="${2}" AGENT_BOT="agent[bot]" ORCHESTRATOR_BOT="orch[bot]" \
-            bash "${work}/args.sh" > /dev/null || return 1
+            LABEL_NAME="${6:-}" START_LABEL="${START-alert-start}" bash "${work}/args.sh" > /dev/null || return 1
         sed -n '/^prompt<<CLAUDE_AGENT_EOF$/,/^CLAUDE_AGENT_EOF$/p' "${work}/args.out" | sed '1d;$d'
     }
-    while IFS='|' read -r event sender labels body auto want; do
-        got="$(prompt_for "${event}" "${sender}" "${labels}" "${body}" "${auto}")" ||
+    while IFS='|' read -r event sender labels body auto want label; do
+        got="$(prompt_for "${event}" "${sender}" "${labels}" "${body}" "${auto}" "${label}")" ||
             { fail "action.yml: the prompt step failed for ${event} by ${sender} with labels ${labels}"; continue; }
         if [[ "${want}" == prompt && "${got}" != "A new issue, #7, has been opened"* ]]; then
             fail "action.yml: no new-issue prompt for ${event} by ${sender} with labels '${labels}', auto-respond ${auto}"
@@ -747,7 +749,15 @@ labeled|agent[bot]|claude|An alert is firing|false|none
 opened|orch[bot]||CD failed after merging #5|false|prompt
 opened|orch[bot]|claude|CD failed after merging #5|false|prompt
 labeled|orch[bot]|claude|CD failed after merging #5|false|none
+labeled|agent[bot]|alert,claude,alert-queued,alert-start|An alert is firing|false|prompt|alert-start
+labeled|agent[bot]|alert,claude,alert-running|An alert is firing|false|none|alert-running
+labeled|someone|alert,claude,alert-start|An alert is firing|false|none|alert-start
 CASES
+    # A queued alert issue started from the queue is an agent's issue, implemented without asking, issue #173
+    [[ "$(prompt_for labeled 'agent[bot]' alert,claude,alert-start 'An alert is firing' false alert-start)" == *"without asking first"* ]] ||
+        fail "action.yml: a queued alert issue started from the queue isn't to be acted on without asking"
+    [[ -z "$(START='' prompt_for labeled 'agent[bot]' alert,claude,alert-start 'An alert is firing' false alert-start)" ]] ||
+        fail "action.yml: the start label gets a prompt when alert issues aren't queued"
     [[ "$(prompt_for opened 'orch[bot]' claude 'CD failed after merging #5' false)" == *"without asking first"* ]] ||
         fail "action.yml: the orchestration server's issue isn't to be implemented without asking"
     [[ "$(prompt_for opened 'agent[bot]' claude 'Raised by the agent' false)" == *"without asking first"*"report-origin 7"* ]] ||
@@ -793,13 +803,13 @@ echo "--- claude-agent.yaml: authorise"
 WORKFLOW="${ROOT_DIR}/.github/workflows/claude-agent.yaml"
 if command -v yq > /dev/null; then
     yq '.jobs.authorise.steps[] | select(.id == "check") | .run' "${WORKFLOW}" > "${work}/authorise.sh"
-    while IFS='|' read -r actor event action permission body want; do
+    while IFS='|' read -r actor event action permission body want label; do
         reset_stub
         jq -n --arg p "${permission}" '{permission: $p}' > "${STUB}/api"
         : > "${work}/authorise.out"
         env -i PATH="${PATH}" STUB="${STUB}" GH_TOKEN=t GITHUB_REPOSITORY=example/repository \
             GITHUB_OUTPUT="${work}/authorise.out" ACTOR="${actor}" AGENT_BOT='agent[bot]' ORCHESTRATOR_BOT='orch[bot]' \
-            TRIGGER=@claude EVENT="${event}" \
+            TRIGGER=@claude EVENT="${event}" LABEL_NAME="${label}" START_LABEL=alert-start \
             ACTION="${action}" REVIEW_BODY="" COMMENT_BODY="${body//\\n/$'\n'}" bash "${work}/authorise.sh" > /dev/null 2>&1 ||
             { fail "authorise: failed for ${actor} ${event}"; continue; }
         got="$(sed -n 's/^allowed=//p' "${work}/authorise.out")"
@@ -818,7 +828,37 @@ orch[bot]|issue_comment|created||<!-- claude-orchestrator: merge -->\nMerged aft
 orch[bot]|issue_comment|created||<!-- claude-agent-report: x/y#1 -->\nMerged|false
 orch[bot]|issues|opened||CD failed after merging #5|true
 orch[bot]|issues|labeled||CD failed after merging #5|false
+agent[bot]|issues|labeled||An alert is firing|true|alert-start
+agent[bot]|issues|labeled||An alert is firing|false|alert-running
+agent[bot]|issues|labeled||An alert is firing|false|alert-queued
+agent[bot]|issues|labeled||An alert is firing|false|claude
+orch[bot]|issues|labeled||An alert is firing|false|alert-start
 CASES
+    # The alert queue, issue #173: alert-slot runs on the general runners before the agent job takes a Claude runner,
+    # the agent job doesn't run for a queued issue, alert-release frees the slot however the agent job finished, and
+    # authorise's if lets the start label through only on alert issues, while alerts are queued
+    [[ "$(yq '.jobs.alert-slot.needs' "${WORKFLOW}")" == authorise &&
+        "$(yq '.jobs.alert-slot.steps[0].with.command' "${WORKFLOW}")" == queue-take &&
+        "$(yq '.jobs.alert-slot.runs-on' "${WORKFLOW}")" == "$(yq '.jobs.merge.runs-on' "${WORKFLOW}")" ]] ||
+        fail "claude-agent.yaml: alert-slot doesn't take a slot after authorise, on the merge job's general runners"
+    slot_if="$(yq '.jobs.alert-slot.if' "${WORKFLOW}")"
+    for condition in "inputs.alert-concurrency > 0" "github.event_name == 'issues'" \
+        "contains(github.event.issue.labels.*.name, inputs.alert-label)" "github.event.action == 'opened'" \
+        "github.event.label.name == inputs.alert-start-label"; do
+        [[ "${slot_if}" == *"${condition}"* ]] || fail "claude-agent.yaml: alert-slot's if doesn't have ${condition}"
+    done
+    agent_if="$(yq '.jobs.agent.if' "${WORKFLOW}")"
+    [[ "$(yq '.jobs.agent.needs | join(",")' "${WORKFLOW}")" == authorise,alert-slot &&
+        "${agent_if}" == *"!cancelled()"* &&
+        "${agent_if}" == *"(needs.alert-slot.result != 'success' || needs.alert-slot.outputs.run == 'true')"* ]] ||
+        fail "claude-agent.yaml: the agent job doesn't wait for alert-slot, or runs for a queued alert issue, or not when alert-slot was skipped or failed"
+    [[ "$(yq '.jobs.alert-release.needs | join(",")' "${WORKFLOW}")" == alert-slot,agent &&
+        "$(yq '.jobs.alert-release.if' "${WORKFLOW}")" == "always() && needs.alert-slot.outputs.run == 'true'" &&
+        "$(yq '.jobs.alert-release.steps[0].with.command' "${WORKFLOW}")" == queue-release ]] ||
+        fail "claude-agent.yaml: alert-release doesn't free the slot whenever the agent job held one"
+    grep -qF "github.event.label.name == inputs.alert-start-label &&
+            contains(github.event.issue.labels.*.name, inputs.alert-label))" <<< "$(yq '.jobs.authorise.if' "${WORKFLOW}")" ||
+        fail "claude-agent.yaml: authorise's if doesn't let the alert queue's start label through on alert issues"
     # The orchestration server's notices don't even start a runner: authorise's if only lets its comments through when
     # they mention the trigger phrase, issue #118
     authorise_if="$(yq '.jobs.authorise.if' "${WORKFLOW}")"

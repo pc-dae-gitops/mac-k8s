@@ -1,5 +1,5 @@
 **Classification:** Public
-**Document Status:** Draft v0.2
+**Document Status:** Draft v0.3
 **Review Status:** Unreviewed AI output
 
 # Alerts to issues
@@ -117,6 +117,45 @@ the search API, which lags.
 No new issue is opened while `max-open-issues`, 10 by default, alert issues are open, so an alert storm can't flood
 the agent. The workflow logs a warning for each alert it skips, and raises it on its next notification once there is
 room.
+
+## One alert at a time
+
+Each alert issue starts an agent run, and each run's runner pod requests well over a gigabyte with its BuildKit
+sidecar. A burst of alerts filled the kind cluster's node, so CI and CD runners waited `Pending` with `Insufficient
+memory`, and `KubePodNotReady` alerts about those pods started more agent runs, issue #173. So the agent works on
+`alert-concurrency` alert issues at a time, one by default, and queues the rest, oldest first, without dropping any.
+A workflow `concurrency` group can't do it: GitHub keeps only one pending run per group and cancels the others, so a
+burst would lose all but the last alert. The queue is kept in the issues' labels instead, which nothing cancels, by
+[`../.github/actions/alert-issues/alert_queue.py`](../.github/actions/alert-issues/alert_queue.py):
+
+| Label | Meaning |
+| --- | --- |
+| `alert-running` | The agent is working on the issue, it holds a slot |
+| `alert-queued` | The issue waits for a slot |
+| `alert-start` | The issue's turn has come, its agent run is starting. The agent's App adds it, so it starts the agent's workflow, whose `authorise` job lets only this label of the App's through |
+
+1. The issue being opened starts the agent's workflow. Its `alert-slot` job, on the repository's general runners, as
+   it only calls the GitHub API, gives the issue a slot when one is free and it is the oldest waiting, else labels it
+   `alert-queued`, comments that it is queued and behind which issues, and the `agent` job doesn't run, so a queued
+   alert never takes a Claude runner's memory. When two alert issues take the last slot at the same moment, each
+   checks again after 10 seconds and the newer gives it back.
+2. When the `agent` job finishes, however it finished, the `alert-release` job frees the slot and labels the oldest
+   queued issue `alert-start`, which starts the agent's workflow on it, with the prompt the issue being opened would
+   have had.
+3. The alerts workflow's 15-minute schedule runs the `alert-queue` job, on the general runners, which starts queued
+   issues while slots are free, so the queue can't stall. Both free a slot whose issue has had no agent run going for
+   15 minutes since it took the slot, e.g. a run whose `alert-release` job never ran.
+
+A comment on an alert issue still starts the agent at once, and so does mentioning the agent on a queued issue. A
+queued issue that closes, its alert resolved, leaves the queue with a comment saying a human can still mention the
+agent, and one the agent has already answered leaves it without a run. `alert-concurrency`, on both the agent's
+workflow and the alerts workflow, sets the number of slots, `0` turns the queue off. Non-alert issues and comments
+aren't queued.
+
+The same `alert-queue` job counts the open Flux issues, and the `flux-recovery` job, on the Claude agent's scale set,
+only runs when there are some, or they couldn't be counted, rather than starting a Claude runner pod every 15 minutes.
+It still needs that scale set when it runs: it reads the Flux objects with `kubectl`, and the general runners have no
+cluster access.
 
 Flux error events fire. Its info events resolve when their reason ends `Succeeded` or `Ready`, e.g. a HelmRelease's
 `UpgradeSucceeded`, or their message starts `Health check passed`. Other Flux info events are ignored. The reusable
@@ -288,7 +327,7 @@ payloads in its `testdata`. It also builds
 `flux/` with kustomize and checks the result with `kubeconform`, after substituting the `cluster-config` variables,
 checks that the `Provider`'s address comes from `cluster-config`, that the namespace template's `Alert` matches it and every app namespace gets one, that the `flux-alerts` Kustomization applies `flux/`
 without waiting, and that `bin/secrets.sh` writes the secret and the `flux-system` Vault policy reads it. It lints the configuration repositories' alerts workflow with `actionlint`, and checks it accepts Grafana's,
-Alertmanager's and Flux's events, and is scheduled for the `flux-recovery` job, which runs `alert_issues.py recover` on the Claude agent's scale set. The tests check `recover` closes an issue whose object is `Ready`, and leaves open one that isn't, one whose alert fired recently, one a human took or an open pull request refers to, and one for a cluster it can't read. It checks the `Alert` doesn't exclude `Health check passed`, that every Kustomization
+Alertmanager's and Flux's events, and is scheduled for the `flux-recovery` job, which runs `alert_issues.py recover` on the Claude agent's scale set when the `alert-queue` job counts open Flux issues. It tests the alert queue, `alert_queue.py`, against an in-memory GitHub: three alerts run one at a time, in turn, none dropped, two taking the last slot at once, stale slots, and closed or answered queued issues, and checks the queue's jobs and settings in both workflows. The tests check `recover` closes an issue whose object is `Ready`, and leaves open one that isn't, one whose alert fired recently, one a human took or an open pull request refers to, and one for a cluster it can't read. It checks the `Alert` doesn't exclude `Health check passed`, that every Kustomization
 that waits gives its health checks at least 2 minutes, and that the action restores and saves the grace period record
 at the path the script writes it to. CI runs it when any of these files change, or `bin/secrets.sh`, `bin/lib.sh`,
 `local-cluster/release.yaml`, `local-cluster/resourcesets/apps.yaml`, `local-cluster/core/charts/crc/release.yaml`,
@@ -298,12 +337,12 @@ at the path the script writes it to. CI runs it when any of these files change, 
 
 | Field | Value |
 | --- | --- |
-| AI Involvement | Co-authored, issue #143 edited "The issue asks the agent" under What happens to an alert |
+| AI Involvement | Co-authored, issue #143 edited "The issue asks the agent" under What happens to an alert, issue #173 added One alert at a time |
 | AI Model | Claude Opus 5.5 (`claude-opus-5-5`) |
 | AI Platform | Claude Code, in the Claude agent's GitHub Actions workflow |
 | Human Accountable | Paul Carlton |
-| Date of Generation | 27 December 2026 |
-| Document Status | Draft v0.2 |
+| Date of Generation | 28 December 2026 |
+| Document Status | Draft v0.3 |
 | Review Status | Unreviewed AI output |
 | Classification | Public |
 | Intended Audience and Distribution Scope | Maintainers of this repository and the configuration repositories it serves |
@@ -317,4 +356,5 @@ at the path the script writes it to. CI runs it when any of these files change, 
 | IDR-001 | Self healing automation, issue #143 | Conversation | Paul Carlton | 27 December 2026 | Internal | The requirement |
 | IDR-002 | Alert issues in pc-dae-gitops/aws-eks-voters, e.g. #223, #255, #256, #257, #261, #264, #265 | Conversation | Claude agent and alert workflow | 26 and 27 December 2026 | Internal | Why the agent handed alerts to humans |
 | IDR-003 | `images/claude-orchestrator/README.md` | Repository document | This repository | 27 December 2026 | Internal | The recovery actions available |
-| IDR-004 | AI Training Data / General Knowledge | AI Training Data / General Knowledge | Anthropic | June 2026 | Public | Flux HelmRelease and Kustomization fields |
+| IDR-004 | AI Training Data / General Knowledge | AI Training Data / General Knowledge | Anthropic | June 2026 | Public | Flux HelmRelease and Kustomization fields, GitHub Actions concurrency groups |
+| IDR-005 | Run alert-triggered Claude agent runs one at a time per cluster, issue #173, raised for pc-dae-gitops/aws-eks-voters#328 | Conversation | Claude agent in pc-dae-gitops/aws-eks-voters | 28 December 2026 | Internal | The requirement for One alert at a time |

@@ -29,6 +29,11 @@
 # kubectl, so it runs on the Claude agent's scale set, [<RUNNER_PREFIX>-]claude-<owner>-<repository>, or
 # CLAUDE_AGENT_RUNNER, unless the recovery-runner input names another: it has read access to the Kind cluster, and to
 # the EKS target cluster through TARGET_KUBECONFIG. Those events only run the default branch's workflow, reviewed code.
+# The alert-queue job runs first, on the general runners, and the flux-recovery job only runs when there are open Flux
+# issues, so the Claude runner's pod, over a gigabyte with its BuildKit sidecar, isn't started every 15 minutes for
+# nothing, issue #173. alert-queue also starts the queued alert issues while the agent's alert slots are free, see the
+# agent workflow's alert-concurrency and .github/actions/alert-issues/alert_queue.py, so the queue can't stall when a
+# run's slot isn't freed.
 name: Alert issues
 
 on:
@@ -59,6 +64,14 @@ on:
         description: The flux-recovery job's self-hosted runner scale set, which needs read access to the clusters, the Claude agent's, CLAUDE_AGENT_RUNNER or [<RUNNER_PREFIX>-]claude-<owner>-<repository>, when empty
         type: string
         default: ""
+      alert-concurrency:
+        description: How many alert issues' agent runs may go at once, the agent workflow's alert-concurrency, which it must match, 0 for no limit
+        type: number
+        default: 1
+      alert-start-label:
+        description: The label that starts the agent on a queued alert issue, the agent workflow's alert-start-label, which it must match
+        type: string
+        default: alert-start
       runner:
         description: The self-hosted runner scale set, [<RUNNER_PREFIX>-]<owner>-<repository>-runners of the calling repository when empty, with no prefix when its RUNNER_PREFIX variable is unset or local
         type: string
@@ -106,10 +119,51 @@ jobs:
           max-open-issues: ${{ inputs.max-open-issues }}
           flux-grace-minutes: ${{ inputs.flux-grace-minutes }}
 
+  # Starts the queued alert issues while the agent's alert slots are free, freeing slots whose runs have gone, and
+  # counts the open Flux issues for flux-recovery. It only calls the GitHub API, so it runs on the general runners
+  alert-queue:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ inputs.runner != '' && inputs.runner || format('{0}{1}-{2}-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}
+    timeout-minutes: 10
+    concurrency:
+      group: alert-issues-${{ github.repository }}-alert-queue
+      cancel-in-progress: false
+    outputs:
+      flux-issues: ${{ steps.flux-open.outputs.flux-issues }}
+    steps:
+      - name: Start the queued alert issues while slots are free
+        if: inputs.alert-concurrency > 0
+        # The Flux issues are still counted when the queue can't be read
+        continue-on-error: true
+        uses: pc-dae-gitops/mac-k8s/.github/actions/alert-issues@main
+        with:
+          command: queue-next
+          app-id: ${{ secrets.CLAUDE_AGENT_APP_ID }}
+          app-private-key: ${{ secrets.CLAUDE_AGENT_APP_PRIVATE_KEY }}
+          alert-label: ${{ inputs.alert-label }}
+          agent-label: ${{ inputs.agent-label }}
+          alert-concurrency: ${{ inputs.alert-concurrency }}
+          start-label: ${{ inputs.alert-start-label }}
+
+      - name: Count the open Flux issues
+        id: flux-open
+        uses: pc-dae-gitops/mac-k8s/.github/actions/alert-issues@main
+        with:
+          command: flux-open
+          app-id: ${{ secrets.CLAUDE_AGENT_APP_ID }}
+          app-private-key: ${{ secrets.CLAUDE_AGENT_APP_PRIVATE_KEY }}
+          alert-label: ${{ inputs.alert-label }}
+          agent-label: ${{ inputs.agent-label }}
+
   flux-recovery:
     # Closes the open Flux issues whose objects have recovered without a recovery event, e.g. a GitRepository that
-    # failed before it had an artifact, or PatchOperationFailed, see alerts/README.md
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # failed before it had an artifact, or PatchOperationFailed, see alerts/README.md. Only when there are some, or
+    # alert-queue couldn't count them
+    needs: alert-queue
+    if: >-
+      !cancelled() &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+      (needs.alert-queue.result != 'success' || needs.alert-queue.outputs.flux-issues != '0')
     runs-on: ${{ inputs.recovery-runner != '' && inputs.recovery-runner || vars.CLAUDE_AGENT_RUNNER || format('{0}claude-{1}-{2}', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}
     timeout-minutes: 10
     concurrency:
