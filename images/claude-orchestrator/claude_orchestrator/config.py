@@ -7,6 +7,8 @@ from typing import Dict, List, Optional, Tuple
 
 REPO_PART = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
 NAMESPACE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
+# A file named VERSION at any depth, e.g. images/arc-runner/VERSION, issue #182
+DEFAULT_VERSION_FILES = ("VERSION", "*/VERSION")
 
 
 def valid_repo_part(part: str) -> bool:
@@ -29,6 +31,10 @@ class Repository:
     # pins its imageTag. Once a pull request touching one is merged and its runs on the default branch are watched, an
     # issue asks the agent to check the new orchestrator rolled out and works, issue #165
     self_paths: List[str] = field(default_factory=list)
+    # Glob patterns, fnmatch's, where * also matches /, of the repository's image version files. Before merging, a pull
+    # request that changes one the base branch has also changed since the pull request's merge base isn't merged, as its
+    # version checks ran against a base without that release, and the agent is asked to rebase it, issue #182
+    version_files: List[str] = field(default_factory=lambda: list(DEFAULT_VERSION_FILES))
 
     @property
     def owner(self) -> str:
@@ -296,6 +302,11 @@ def parse(data: dict) -> Config:
         self_paths = item.get("selfPaths") or []
         if not isinstance(self_paths, list) or not all(isinstance(x, str) and x.strip() for x in self_paths):
             raise ValueError(f"repository {repo}'s selfPaths must be a list of paths")
+        version_files = item.get("versionFiles")
+        if version_files is None:
+            version_files = list(DEFAULT_VERSION_FILES)
+        if not isinstance(version_files, list) or not all(isinstance(x, str) and x.strip() for x in version_files):
+            raise ValueError(f"repository {repo}'s versionFiles must be a list of glob patterns")
         repos.append(
             Repository(
                 repo=repo,
@@ -304,6 +315,7 @@ def parse(data: dict) -> Config:
                 watch=bool(item.get("watch", True)),
                 merge=bool(item.get("merge", False)),
                 self_paths=[x.strip().lstrip("/") for x in self_paths],
+                version_files=[x.strip().lstrip("/") for x in version_files],
             )
         )
     kwargs = {"actions": parse_actions(data.get("actions") or {})}

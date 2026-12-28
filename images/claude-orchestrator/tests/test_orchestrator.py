@@ -691,8 +691,11 @@ def test_an_approved_pull_request_without_merge_on_says_it_needs_approving_again
 def approved_pull(fake: FakeGitHub, approver="human", closes=(1,)):
     pull = {"number": 5, "title": "Fix", "user": user(AGENT, "Bot"), "state": "open", "merged": False,
             "head": {"ref": "claude/issue-1-fix", "sha": SHA, "repo": {"full_name": REPO}},
+            "base": {"ref": "main", "sha": BASE_SHA},
             "html_url": f"https://github.com/{REPO}/pull/5"}
     fake.replace("GET", f"{R}/issues", [])
+    # The base branch hasn't moved on since the pull request's merge base, issue #182
+    fake.replace("GET", f"{R}/compare/{SHA}...main", {"ahead_by": 0, "behind_by": 1, "files": [], "commits": []})
     fake.replace("GET", f"{R}/pulls", [pull])
     fake.replace("GET", f"{R}/pulls/5", pull)
     fake.replace("GET", f"{R}/actions/workflows/claude.yaml/runs", {"workflow_runs": []})
@@ -990,6 +993,106 @@ def test_merge_wait_config_defaults():
     c = parse({"repositories": [{"repo": REPO, "namespace": "ns", "selfPaths": ["/charts/x/"]}]})
     assert (c.merge_wait_minutes, c.merge_give_up_minutes) == (60, 360)
     assert c.repositories[0].self_paths == ["charts/x/"]
+
+
+def stale_base(fake, base_files, pull_files, ahead_by=2):
+    """The base branch has gained commits changing base_files since the pull request's merge base, issue #182."""
+    fake.replace("GET", f"{R}/compare/{SHA}...main", {
+        "ahead_by": ahead_by, "behind_by": 1, "files": [{"filename": f} for f in base_files],
+        "commits": [{"sha": "e" * 40}, {"sha": "f" * 40}][:ahead_by]})
+    fake.replace("GET", f"{R}/pulls/5/files", [{"filename": f} for f in pull_files])
+
+
+def test_a_pull_request_raising_a_version_the_base_has_since_released_isnt_merged():
+    fake = FakeGitHub()
+    approved_pull(fake)
+    runs_on(fake, SHA, [run(200, name="CI", event="pull_request", path=".github/workflows/ci.yaml", workflow_id=2)])
+    stale_base(fake, ["images/claude-orchestrator/VERSION", "images/claude-orchestrator/claude_orchestrator/x.py",
+                      "local-cluster/apps/claude-orchestrator/chart/Chart.yaml"],
+               ["images/claude-orchestrator/VERSION", "images/claude-orchestrator/claude_orchestrator/y.py"])
+    o, _ = make(fake, merge=True)
+    o.poll()
+    o.advance_merges()
+    m = o.state.merges[f"{REPO}#5"]
+    assert m["phase"] == "failed" and not m["timed_out"]
+    assert not [w for w in fake.writes() if w[0] in ("PUT", "DELETE")]
+    [nudge] = [b for b in fake.comments() if b.startswith(f"<!-- claude-orchestrator: nudge merge-version {SHA} -->")]
+    assert nudge.split("\n", 1)[1].startswith("@claude, @human approved")
+    assert "`images/claude-orchestrator/VERSION`" in nudge and "Chart.yaml" not in nudge
+    assert "`main` at ffffffffffff" in nudge and "push-branch --rebased" in nudge
+    # The issue it closes hears of it too, without starting the agent there
+    [note] = [b for m_, path, b in fake.writes() if path == f"{R}/issues/1/comments"]
+    assert "images/claude-orchestrator/VERSION" in note["body"] and "@claude" not in note["body"]
+
+    # Not again for the same approval
+    fake.requests.clear()
+    o.poll()
+    o.advance_merges()
+    assert not fake.writes()
+
+
+@pytest.mark.parametrize("base_files, pull_files, ahead_by", [
+    # Behind the base, which changed no version file
+    (["README.md", "images/arc-runner/Dockerfile"], ["images/claude-orchestrator/VERSION"], 2),
+    # The base changed another image's version
+    (["images/arc-runner/VERSION"], ["images/claude-orchestrator/VERSION", "README.md"], 2),
+    # The base changed a version file the pull request doesn't touch
+    (["images/claude-orchestrator/VERSION"], ["README.md"], 2),
+    # The base hasn't moved on since the merge base
+    ([], ["images/claude-orchestrator/VERSION"], 0),
+])
+def test_a_pull_request_behind_its_base_without_a_clashing_version_merges(base_files, pull_files, ahead_by):
+    fake = FakeGitHub()
+    approved_pull(fake)
+    runs_on(fake, SHA, [run(200, name="CI", event="pull_request", path=".github/workflows/ci.yaml", workflow_id=2)])
+    stale_base(fake, base_files, pull_files, ahead_by)
+    fake.replace("PUT", f"{R}/pulls/5/merge", {"sha": MERGE_SHA, "merged": True})
+    o, _ = make(fake, merge=True)
+    o.poll()
+    o.advance_merges()
+    assert ("PUT", f"{R}/pulls/5/merge", {"merge_method": "squash", "sha": SHA}) in fake.writes()
+    assert not [b for b in fake.comments() if "merge-version" in b]
+
+
+def test_version_files_are_configurable_and_empty_turns_the_check_off():
+    fake = FakeGitHub()
+    approved_pull(fake)
+    runs_on(fake, SHA, [])
+    stale_base(fake, ["images/claude-orchestrator/VERSION"], ["images/claude-orchestrator/VERSION"])
+    fake.replace("PUT", f"{R}/pulls/5/merge", {"sha": MERGE_SHA, "merged": True})
+    config = parse({"repositories": [{"repo": REPO, "namespace": "ns", "merge": True, "versionFiles": []}],
+                    "dryRun": False, "settlePolls": 0})
+    variables(fake)
+    o = Orchestrator(config, lambda repo: fake.client(), State(None), Clock(NOW), sleep=lambda seconds: None)
+    o.poll()
+    o.advance_merges()
+    assert ("PUT", f"{R}/pulls/5/merge", {"merge_method": "squash", "sha": SHA}) in fake.writes()
+    assert not [r for r in fake.requests if "/compare/" in r[1]]
+
+    c = parse({"repositories": [{"repo": REPO, "namespace": "ns"},
+                                {"repo": "a/b", "namespace": "ns", "versionFiles": ["/charts/*/Chart.yaml"]}]})
+    assert c.repositories[0].version_files == ["VERSION", "*/VERSION"]
+    assert c.repositories[1].version_files == ["charts/*/Chart.yaml"]
+    for bad in ("VERSION", [""], [1]):
+        with pytest.raises(ValueError):
+            parse({"repositories": [{"repo": REPO, "namespace": "ns", "versionFiles": bad}]})
+
+
+def test_a_base_it_cant_compare_with_is_looked_at_again_then_fails_the_merge():
+    fake = FakeGitHub()
+    approved_pull(fake)
+    runs_on(fake, SHA, [])
+    fake.replace("GET", f"{R}/compare/{SHA}...main", {"message": "Server Error"}, status=500)
+    o, clock = make(fake, merge=True, settlePolls=0)
+    o.poll()
+    o.advance_merges()
+    m = o.state.merges[f"{REPO}#5"]
+    assert m["phase"] == "merge"
+    assert not [w for w in fake.writes() if w[0] == "PUT"] and not [b for b in fake.comments() if "compare" in b]
+    clock.now = m["give_up"] + 1
+    o.advance_merges()
+    assert m["phase"] == "failed" and not [w for w in fake.writes() if w[0] == "PUT"]
+    assert any(b.startswith("<!-- claude-orchestrator: merge -->") and "couldn't compare" in b for b in fake.comments())
 
 
 def test_a_changed_head_isnt_merged():
