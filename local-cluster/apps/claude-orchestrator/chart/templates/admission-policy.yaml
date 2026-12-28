@@ -7,7 +7,9 @@
 #   owner or Flux's kustomize.toolkit.fluxcd.io/name or helm.toolkit.fluxcd.io/name label
 # - an update only of a deployment, statefulset or daemonset that changes nothing but its pod template's
 #   kubectl.kubernetes.io/restartedAt annotation, or of a Flux object that changes nothing but spec.suspend and the
-#   reconcile.fluxcd.io/requestedAt, reconcile.fluxcd.io/forceAt and claude-orchestrator/suspended-* annotations
+#   reconcile.fluxcd.io/requestedAt, reconcile.fluxcd.io/forceAt and claude-orchestrator/suspended-* annotations,
+#   and of a HelmRelease already being deleted, a deletionTimestamp, that sets spec.uninstall.disableHooks true and
+#   changes nothing else in spec.uninstall, issue #161, uninstall-without-hooks
 # Labels, finalizers and owner references never change. bin/test/claude-orchestrator-admission-test.sh checks it
 # against a real API server
 apiVersion: admissionregistration.k8s.io/v1
@@ -48,6 +50,18 @@ spec:
       expression: "has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"
     - name: newAnnotations
       expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+    # A HelmRelease already being deleted whose update sets spec.uninstall.disableHooks true, keeps the rest of its
+    # spec.uninstall, and doesn't remove it: uninstall-without-hooks, issue #161. Never for a live one
+    - name: uninstallWithoutHooks
+      expression: >-
+        variables.resource == 'helm.toolkit.fluxcd.io/helmreleases' &&
+        has(oldObject.metadata.deletionTimestamp) && has(object.spec) && 'uninstall' in object.spec &&
+        'disableHooks' in object.spec.uninstall && object.spec.uninstall.disableHooks == true &&
+        object.spec.uninstall.all(k, k == 'disableHooks' ||
+          (has(oldObject.spec) && 'uninstall' in oldObject.spec && k in oldObject.spec.uninstall &&
+           object.spec.uninstall[k] == oldObject.spec.uninstall[k])) &&
+        (has(oldObject.spec) && 'uninstall' in oldObject.spec ? oldObject.spec.uninstall : {}).all(k,
+          k in object.spec.uninstall)
     - name: fluxAnnotations
       expression: >-
         ['reconcile.fluxcd.io/requestedAt', 'reconcile.fluxcd.io/forceAt', 'claude-orchestrator/suspended-by',
@@ -105,12 +119,13 @@ spec:
     - expression: >-
         request.operation != 'UPDATE' || !variables.flux || (
         (has(object.spec) ? object.spec : {}).all(k, k == 'suspend' ||
+          (k == 'uninstall' && variables.uninstallWithoutHooks) ||
           (has(oldObject.spec) && k in oldObject.spec && object.spec[k] == oldObject.spec[k])) &&
         (has(oldObject.spec) ? oldObject.spec : {}).all(k, k == 'suspend' || (has(object.spec) && k in object.spec)) &&
         variables.newAnnotations.all(k, k in variables.fluxAnnotations ||
           (k in variables.oldAnnotations && variables.newAnnotations[k] == variables.oldAnnotations[k])) &&
         variables.oldAnnotations.all(k, k in variables.fluxAnnotations || k in variables.newAnnotations))
-      message: "The Claude orchestrator may only change a Flux object's spec.suspend and its reconcile and suspend annotations"
+      message: "The Claude orchestrator may only change a Flux object's spec.suspend and its reconcile and suspend annotations, and a deleting HelmRelease's spec.uninstall.disableHooks"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

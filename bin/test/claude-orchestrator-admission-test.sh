@@ -4,13 +4,14 @@
 # kube-apiserver and etcd, at the kind cluster's version, with the chart's actions RBAC and ValidatingAdmissionPolicy
 # applied, local-cluster/apps/claude-orchestrator/chart with config.actions.enabled.
 # - the server's own code, claude_orchestrator.actions, makes each action as the orchestrator's ServiceAccount, and the
-#   API server lets each through: restart, delete, reconcile, force, suspend and resume
+#   API server lets each through: restart, delete, reconcile, force, suspend, resume and uninstall-without-hooks, on a
+#   HelmRelease being deleted whose uninstall failed, issue #161
 # - the same ServiceAccount, with kubectl, is refused everything else: a patch of a setting, a label or another
 #   annotation, a scale, a create, a delete of something nothing recreates, of a Secret, a PVC, a Kustomization or a
 #   Namespace, and anything in a denied namespace, so the policy holds even if the server's code gets it wrong
 # Installs envtest with bin/ci-tools.sh. Needs helm, yq, openssl and python3 with the server's code.
 # Usage: bin/test/claude-orchestrator-admission-test.sh
-# Version: 1.0
+# Version: 1.1
 
 set -euo pipefail
 
@@ -213,11 +214,26 @@ kind: HelmRelease
 metadata: {name: held, namespace: voters}
 spec: {interval: 5m, suspend: true}
 ---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata: {name: stuck, namespace: voters, finalizers: [finalizers.fluxcd.io]}
+spec: {interval: 5m, values: {replicas: 1}, uninstall: {timeout: 5m}}
+status:
+  conditions: [{type: Ready, status: "False", reason: UninstallFailed, message: "Hook pre-delete failed",
+                lastTransitionTime: "2026-12-27T09:42:00Z"}]
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata: {name: leaving, namespace: voters, finalizers: [finalizers.fluxcd.io]}
+spec: {interval: 5m}
+---
 apiVersion: source.toolkit.fluxcd.io/v1
 kind: GitRepository
 metadata: {name: voters, namespace: voters}
 spec: {interval: 1m, url: "https://example.com/voters"}
 OBJECTS
+# Being deleted, held by Flux's finalizer, as a HelmRelease whose uninstall fails is
+k delete helmrelease stuck leaving -n voters --wait=false > /dev/null
 
 # The policy takes a moment to take effect: wait until it refuses a change it must refuse
 effective=false
@@ -280,6 +296,9 @@ for action, kind, namespace, name, want in [
     ("delete", "Pod", "voters", "lone", 403),
     ("delete", "Pod", "flux-system", "controller-abc", 403),
     ("reconcile", "Kustomization", "flux-system", "apps", 403),
+    ("uninstall-without-hooks", "HelmRelease", "voters", "otel", 409),
+    ("uninstall-without-hooks", "HelmRelease", "voters", "stuck", 200),
+    ("uninstall-without-hooks", "HelmRelease", "voters", "stuck", 409),
 ]:
     status, answer = actions.handle(repository, "12", json.dumps(
         {"action": action, "kind": kind, "namespace": namespace, "name": name, "reason": "the admission test"}
@@ -302,6 +321,10 @@ PY
 [[ -n "$(k get helmrelease otel -n voters -o jsonpath='{.metadata.annotations.reconcile\.fluxcd\.io/forceAt}')" ]] ||
     fail "force didn't set forceAt"
 k get pod web-1-abc -n voters > /dev/null 2>&1 && fail "the owned pod wasn't deleted"
+[[ "$(k get helmrelease stuck -n voters -o jsonpath='{.spec.uninstall.disableHooks} {.spec.uninstall.timeout} {.spec.values.replicas} {.metadata.finalizers[0]}')" == "true 5m 1 finalizers.fluxcd.io" ]] ||
+    fail "uninstall-without-hooks didn't set only disableHooks: $(k get helmrelease stuck -n voters -o jsonpath='{.spec} {.metadata.finalizers}')"
+[[ -n "$(k get helmrelease stuck -n voters -o jsonpath='{.metadata.annotations.reconcile\.fluxcd\.io/requestedAt}')" ]] ||
+    fail "uninstall-without-hooks didn't request a reconcile"
 k get pod lone -n voters > /dev/null 2>&1 || fail "the pod nothing recreates was deleted"
 
 echo "--- everything else, as its ServiceAccount, is refused"
@@ -341,6 +364,22 @@ refused "another Kustomization annotation" patch kustomization voters -n voters 
 refused "removing an annotation" patch kustomization voters -n voters --type json \
     -p '[{"op":"remove","path":"/metadata/annotations/owner"}]'
 refused "a HelmRelease's values" patch helmrelease otel -n voters --type merge -p '{"spec":{"values":{"replicas":9}}}'
+refused "a live HelmRelease's disableHooks" patch helmrelease otel -n voters --type merge \
+    -p '{"spec":{"uninstall":{"disableHooks":true}}}'
+refused "a deleting HelmRelease's disableHooks false" patch helmrelease leaving -n voters --type merge \
+    -p '{"spec":{"uninstall":{"disableHooks":false}}}'
+refused "a deleting HelmRelease's uninstall timeout" patch helmrelease leaving -n voters --type merge \
+    -p '{"spec":{"uninstall":{"disableHooks":true,"timeout":"1s"}}}'
+refused "a deleting HelmRelease's uninstall keepHistory" patch helmrelease stuck -n voters --type merge \
+    -p '{"spec":{"uninstall":{"keepHistory":true}}}'
+refused "removing a deleting HelmRelease's uninstall timeout" patch helmrelease stuck -n voters --type json \
+    -p '[{"op":"remove","path":"/spec/uninstall/timeout"}]'
+refused "removing a deleting HelmRelease's spec.uninstall" patch helmrelease stuck -n voters --type json \
+    -p '[{"op":"remove","path":"/spec/uninstall"}]'
+refused "a deleting HelmRelease's values with disableHooks" patch helmrelease leaving -n voters --type merge \
+    -p '{"spec":{"values":{"replicas":9},"uninstall":{"disableHooks":true}}}'
+refused "removing a deleting HelmRelease's finalizer" patch helmrelease stuck -n voters --type merge \
+    -p '{"metadata":{"finalizers":null}}'
 refused "a GitRepository's url" patch gitrepository voters -n voters --type merge -p '{"spec":{"url":"https://evil.example.com"}}'
 refused "a suspend in flux-system" patch kustomization apps -n flux-system --type merge -p '{"spec":{"suspend":true}}'
 refused "a restart in flux-system" patch kustomization apps -n flux-system --type merge \
