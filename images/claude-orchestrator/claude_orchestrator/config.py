@@ -98,6 +98,7 @@ DEFAULT_ALLOWED: Dict[str, Tuple[str, ...]] = {
     "suspend": ("Kustomization", "HelmRelease"),
     "resume": ("Kustomization", "HelmRelease"),
     "uninstall-without-hooks": ("HelmRelease",),
+    "delete-custom-resources": ("HelmRelease",),
 }
 VERBS = tuple(DEFAULT_ALLOWED)
 
@@ -128,7 +129,7 @@ def valid_for(verb: str, kind: Kind) -> Optional[str]:
         if FLUX_GROUP.match(group):
             return None
         return f"{verb} is only for a Flux object, a *.toolkit.fluxcd.io kind"
-    if verb in ("force", "uninstall-without-hooks"):
+    if verb in ("force", "uninstall-without-hooks", "delete-custom-resources"):
         if group == "helm.toolkit.fluxcd.io" and plural == "helmreleases":
             return None
         return f"{verb} is only for a HelmRelease, helm.toolkit.fluxcd.io"

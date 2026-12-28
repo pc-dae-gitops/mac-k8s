@@ -104,12 +104,12 @@ delete is never for a Secret, ConfigMap, PVC, PV, Namespace, ServiceAccount, RBA
 {{- if not $flux -}}
 {{ .verb }} is only for a Flux object, a *.toolkit.fluxcd.io kind
 {{- end -}}
-{{- else if has .verb (list "force" "uninstall-without-hooks") -}}
+{{- else if has .verb (list "force" "uninstall-without-hooks" "delete-custom-resources") -}}
 {{- if not (and (eq .group "helm.toolkit.fluxcd.io") (eq .plural "helmreleases")) -}}
 {{ .verb }} is only for a HelmRelease, helm.toolkit.fluxcd.io
 {{- end -}}
 {{- else -}}
-{{ .verb }} isn't a built-in verb, only restart, delete, reconcile, force, suspend, resume and uninstall-without-hooks
+{{ .verb }} isn't a built-in verb, only restart, delete, reconcile, force, suspend, resume, uninstall-without-hooks and delete-custom-resources
 {{- end -}}
 {{- end -}}
 
@@ -147,6 +147,9 @@ unknown verb or kind, or a kind a verb isn't valid for, as the server would at s
 {{- $rule := get $rbac $resource | default (dict "group" $group "plural" $kind.plural "verbs" (list "get")) -}}
 {{- if eq $verb "delete" -}}
 {{- $_ := set $rule "verbs" (append $rule.verbs "delete") -}}
+{{- else if eq $verb "delete-custom-resources" -}}
+{{- /* Only reads the HelmRelease, its state and inventory: the deletes are the wildcard rule rbac-actions.yaml adds,
+issue #163 */ -}}
 {{- else -}}
 {{- $_ := set $rule "verbs" (append $rule.verbs "patch") -}}
 {{- end -}}

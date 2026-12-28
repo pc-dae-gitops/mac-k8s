@@ -54,9 +54,14 @@ class FakeKube:
         if path not in self.objects:
             return 404, {"message": "not found"}
         if method == "DELETE":
-            assert body["preconditions"]["uid"] == self.objects[path]["metadata"]["uid"]
+            if "preconditions" in body:
+                assert body["preconditions"]["uid"] == self.objects[path]["metadata"]["uid"]
+            if self.objects[path]["metadata"].get("finalizers"):
+                # Held by its finalizers, as the API server answers: the object, being deleted
+                self.objects[path]["metadata"].setdefault("deletionTimestamp", "2026-12-26T12:00:00Z")
+                return 200, copy.deepcopy(self.objects[path])
             del self.objects[path]
-            return 200, {}
+            return 200, {"kind": "Status", "status": "Success"}
         if method == "PATCH":
             assert content_type == "application/merge-patch+json"
             merge(self.objects[path], body)
@@ -305,6 +310,145 @@ def test_uninstall_without_hooks(env):
     assert len(patches(env.kube)) == 1
 
 
+VM_GROUP = "operator.victoriametrics.com"
+VMSINGLE = f"/apis/{VM_GROUP}/v1beta1/namespaces/victoria-metrics/vmsingles/vm"
+VMRULE = f"/apis/{VM_GROUP}/v1beta1/namespaces/victoria-metrics/vmrules/rules"
+OTHER_NS_VMRULE = f"/apis/{VM_GROUP}/v1beta1/namespaces/voters/vmrules/voters"
+CERT = "/apis/cert-manager.io/v1/namespaces/victoria-metrics/certificates/vm"
+INVENTORY = [
+    "victoria-metrics_upstream-operator_apps_Deployment:v1",
+    "victoria-metrics_upstream-operator__ServiceAccount:v1",
+    "victoria-metrics_vm_operator.victoriametrics.com_VMSingle:v1beta1",
+    "victoria-metrics_rules_operator.victoriametrics.com_VMRule:v1beta1",
+    # Not the release's namespace
+    "voters_voters_operator.victoriametrics.com_VMRule:v1beta1",
+    # Its CRD isn't the release's
+    "victoria-metrics_vm_cert-manager.io_Certificate:v1",
+    # Kubernetes' and Flux's own groups are never custom resources here
+    "victoria-metrics_web_gateway.networking.k8s.io_HTTPRoute:v1",
+    "victoria-metrics_vm_helm.toolkit.fluxcd.io_HelmRelease:v2",
+    "_vmsingles.operator.victoriametrics.com_apiextensions.k8s.io_CustomResourceDefinition:v1",
+    "_vmrules.operator.victoriametrics.com_apiextensions.k8s.io_CustomResourceDefinition:v1",
+    "_upstream-operator_rbac.authorization.k8s.io_ClusterRole:v1",
+]
+
+
+def stuck_operator(env, inventory=INVENTORY, **kwargs):
+    """The stuck HelmRelease of issue #163: the operator chart's custom resources are still there, a VMSingle the
+    operator holds with its finalizer, and a VMRule it doesn't."""
+    stuck_hr(env, **kwargs)
+    hr = env.kube.objects[STUCK_HR]
+    hr.setdefault("status", {})["inventory"] = {"entries": [
+        {"id": i.split(":")[0], "v": i.split(":")[1]} for i in inventory]}
+    env.kube.put(f"/apis/{VM_GROUP}/v1beta1", {"kind": "APIResourceList", "resources": [
+        {"name": "vmsingles", "kind": "VMSingle", "namespaced": True},
+        {"name": "vmsingles/status", "kind": "VMSingle", "namespaced": True},
+        {"name": "vmrules", "kind": "VMRule", "namespaced": True}]})
+    env.kube.put("/apis/cert-manager.io/v1", {"kind": "APIResourceList", "resources": [
+        {"name": "certificates", "kind": "Certificate", "namespaced": True}]})
+    vm = obj("VMSingle", "victoria-metrics", "vm", labels={"helm.toolkit.fluxcd.io/name": "upstream"})
+    vm["metadata"]["finalizers"] = ["apps.victoriametrics.com/finalizer"]
+    env.kube.put(VMSINGLE, vm)
+    env.kube.put(VMRULE, obj("VMRule", "victoria-metrics", "rules", labels={"helm.toolkit.fluxcd.io/name": "upstream"}))
+    env.kube.put(OTHER_NS_VMRULE, obj("VMRule", "voters", "voters"))
+    env.kube.put(CERT, obj("Certificate", "victoria-metrics", "vm"))
+
+
+def deletes(kube: FakeKube) -> List[str]:
+    return [r[1] for r in kube.writes() if r[0] == "DELETE"]
+
+
+def test_delete_custom_resources(env):
+    stuck_operator(env)
+    status, answer = env.act("delete-custom-resources", "hr", "victoria-metrics", "upstream")
+    assert status == 200, answer
+    # Only the inventory's custom resources, of the release's own CRDs, in its namespace
+    assert deletes(env.kube) == [VMSINGLE, VMRULE]
+    assert all(r[2] == {"apiVersion": "v1", "kind": "DeleteOptions"} for r in env.kube.writes())
+    assert not [r for r in env.kube.writes() if r[0] != "DELETE"]
+    message = answer["message"]
+    assert message.startswith("Deleted the custom resources of HelmRelease victoria-metrics/upstream:\n")
+    assert ("- VMSingle.operator.victoriametrics.com victoria-metrics/vm: being deleted, waiting on its finalizers, "
+            "apps.victoriametrics.com/finalizer") in message
+    assert "- VMRule.operator.victoriametrics.com victoria-metrics/rules: deleted" in message
+    assert "skipped VMRule.operator.victoriametrics.com voters/voters: not in the release's namespace" in message
+    assert ("skipped Certificate.cert-manager.io victoria-metrics/vm: its CRD, certificates.cert-manager.io, isn't "
+            "in the release's inventory") in message
+    assert "HTTPRoute" not in message and "Deployment" not in message
+    assert OTHER_NS_VMRULE in env.kube.objects and CERT in env.kube.objects
+    assert VMRULE not in env.kube.objects
+    assert env.kube.objects[VMSINGLE]["metadata"]["deletionTimestamp"]
+    notice = env.github.comments()[0]
+    assert "**delete-custom-resources** `HelmRelease victoria-metrics/upstream`" in notice
+    assert "waiting on its finalizers" in notice and "uninstall-without-hooks" in notice
+    # Once the operator has removed the VMSingle, asking again says so
+    del env.kube.objects[VMSINGLE]
+    env.now[0] += 60
+    status, answer = env.act("delete-custom-resources", "hr", "victoria-metrics", "upstream")
+    assert status == 200, answer
+    assert "- VMSingle.operator.victoriametrics.com victoria-metrics/vm: already gone" in answer["message"]
+    assert "- VMRule.operator.victoriametrics.com victoria-metrics/rules: already gone" in answer["message"]
+
+
+def test_delete_custom_resources_in_a_dry_run(env):
+    env.actions.settings.dry_run = True
+    stuck_operator(env)
+    status, answer = env.act("delete-custom-resources", "HelmRelease", "victoria-metrics", "upstream")
+    assert status == 200 and answer["dryRun"] is True, answer
+    assert "would delete VMSingle.operator.victoriametrics.com victoria-metrics/vm" in answer["message"]
+    assert env.kube.writes() == []
+
+
+def test_delete_custom_resources_of_a_live_helmrelease_is_409(env):
+    stuck_operator(env, deleting=False)
+    status, answer = env.act("delete-custom-resources", "HelmRelease", "victoria-metrics", "upstream")
+    assert status == 409 and "isn't being deleted" in answer["message"]
+    assert env.kube.writes() == [] and env.github.comments() == []
+
+
+@pytest.mark.parametrize("reason", ["Progressing", "InstallFailed", None])
+def test_delete_custom_resources_when_the_uninstall_didnt_fail_is_409(env, reason):
+    stuck_operator(env, reason=reason)
+    status, answer = env.act("delete-custom-resources", "HelmRelease", "victoria-metrics", "upstream")
+    assert status == 409 and "not UninstallFailed" in answer["message"]
+    assert env.kube.writes() == []
+
+
+def test_delete_custom_resources_outside_the_inventory_or_its_crds_is_404(env):
+    stuck_operator(env, inventory=[i for i in INVENTORY if "CustomResourceDefinition" not in i])
+    status, answer = env.act("delete-custom-resources", "HelmRelease", "victoria-metrics", "upstream")
+    assert status == 404 and "nothing to delete" in answer["message"]
+    assert "isn't in the release's inventory, so the release didn't install it" in answer["message"]
+    assert env.kube.writes() == [] and env.github.comments() == []
+    # A refusal doesn't count against the rate limit
+    stuck_operator(env)
+    assert env.act("delete-custom-resources", "HelmRelease", "victoria-metrics", "upstream")[0] == 200
+
+
+def test_delete_custom_resources_without_an_inventory_is_409(env):
+    stuck_hr(env)
+    status, answer = env.act("delete-custom-resources", "HelmRelease", "victoria-metrics", "upstream")
+    assert status == 409 and "no status.inventory" in answer["message"]
+
+
+def test_delete_custom_resources_in_the_release_target_namespace(env):
+    stuck_operator(env)
+    env.kube.objects[STUCK_HR]["spec"]["targetNamespace"] = "voters"
+    status, answer = env.act("delete-custom-resources", "HelmRelease", "victoria-metrics", "upstream")
+    # voters is the release's namespace, but its VMRule's CRD is the release's, so only it
+    assert status == 200, answer
+    assert deletes(env.kube) == [OTHER_NS_VMRULE]
+
+
+def test_delete_custom_resources_a_refused_delete_is_reported(env):
+    stuck_operator(env)
+    env.kube.fail[("DELETE", VMSINGLE)] = 403
+    status, answer = env.act("delete-custom-resources", "HelmRelease", "victoria-metrics", "upstream")
+    assert status == 200, answer
+    assert "victoria-metrics/vm: the cluster refused it" in answer["message"]
+    assert "victoria-metrics/rules: deleted" in answer["message"]
+
+
 def test_uninstall_without_hooks_of_a_live_helmrelease_is_409(env):
     stuck_hr(env, deleting=False)
     status, answer = env.act("uninstall-without-hooks", "HelmRelease", "victoria-metrics", "upstream")
@@ -338,6 +482,7 @@ def test_other_actions_on_a_helmrelease_being_deleted_are_409(env):
     ("restart", "Pod"), ("restart", "HelmRelease"), ("force", "Kustomization"), ("suspend", "Deployment"),
     ("suspend", "GitRepository"), ("reconcile", "Deployment"),
     ("uninstall-without-hooks", "Kustomization"), ("uninstall-without-hooks", "Deployment"),
+    ("delete-custom-resources", "Kustomization"), ("delete-custom-resources", "VMSingle"),
 ])
 def test_refused_kinds_are_400(env, action, kind):
     status, answer = env.act(action, kind, "voters", "x")

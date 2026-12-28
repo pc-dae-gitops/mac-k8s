@@ -5,16 +5,18 @@
 # applied, local-cluster/apps/claude-orchestrator/chart with config.actions.enabled.
 # - the server's own code, claude_orchestrator.actions, makes each action as the orchestrator's ServiceAccount, and the
 #   API server lets each through: restart, delete, reconcile, force, suspend, resume and uninstall-without-hooks, on a
-#   HelmRelease being deleted whose uninstall failed, issue #161
+#   HelmRelease being deleted whose uninstall failed, issue #161, and delete-custom-resources, its own custom resources,
+#   issue #163
 # - the same ServiceAccount, with kubectl, is refused everything else: a patch of a setting, a label or another
 #   annotation, a scale, a create, a delete of something nothing recreates, of a Secret, a PVC, a Kustomization or a
-#   Namespace, and anything in a denied namespace, so the policy holds even if the server's code gets it wrong
+#   Namespace, of a custom resource that isn't a Helm release's, and anything in a denied namespace, so the policy holds
+#   even if the server's code gets it wrong
 # - with a config.actions.allowed of its own, issue #166, that adds a kind, a cert-manager Certificate, to delete, and
 #   turns suspend, resume and uninstall-without-hooks off, the RBAC and policy the chart renders from it let the new
-#   kind's delete through, and refuse what it turned off
+#   kind's delete through, and refuse what it turned off, delete-custom-resources' deletes too
 # Installs envtest with bin/ci-tools.sh. Needs helm, yq, openssl and python3 with the server's code.
 # Usage: bin/test/claude-orchestrator-admission-test.sh
-# Version: 1.2
+# Version: 1.3
 
 set -euo pipefail
 
@@ -122,6 +124,7 @@ CRD
     crd helm.toolkit.fluxcd.io v2 HelmRelease helmreleases
     crd source.toolkit.fluxcd.io v1 GitRepository gitrepositories
     crd cert-manager.io v1 Certificate certificates
+    crd operator.victoriametrics.com v1beta1 VMSingle vmsingles
 } > "${work}/crds.yaml"
 k apply -f "${work}/crds.yaml" > /dev/null
 k wait --for condition=Established crd --all --timeout 60s > /dev/null
@@ -190,7 +193,7 @@ spec:
 ---
 apiVersion: v1
 kind: Secret
-metadata: {name: creds, namespace: voters, labels: {kustomize.toolkit.fluxcd.io/name: voters}}
+metadata: {name: creds, namespace: voters, labels: {kustomize.toolkit.fluxcd.io/name: voters, helm.toolkit.fluxcd.io/name: operator}}
 stringData: {password: not-a-real-one}
 ---
 apiVersion: v1
@@ -231,6 +234,51 @@ kind: HelmRelease
 metadata: {name: leaving, namespace: voters, finalizers: [finalizers.fluxcd.io]}
 spec: {interval: 5m}
 ---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata: {name: operator, namespace: voters, finalizers: [finalizers.fluxcd.io]}
+spec: {interval: 5m}
+status:
+  conditions: [{type: Ready, status: "False", reason: UninstallFailed, message: "Hook pre-delete failed",
+                lastTransitionTime: "2026-12-27T09:42:00Z"}]
+  inventory:
+    entries:
+      - {id: voters_vm_operator.victoriametrics.com_VMSingle, v: v1beta1}
+      - {id: voters_held_operator.victoriametrics.com_VMSingle, v: v1beta1}
+      - {id: voters_web_apps_Deployment, v: v1}
+      - {id: _vmsingles.operator.victoriametrics.com_apiextensions.k8s.io_CustomResourceDefinition, v: v1}
+---
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMSingle
+metadata: {name: vm, namespace: voters, labels: {helm.toolkit.fluxcd.io/name: operator}}
+spec: {retentionPeriod: 14d}
+---
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMSingle
+metadata: {name: held, namespace: voters, labels: {helm.toolkit.fluxcd.io/name: operator},
+           finalizers: [apps.victoriametrics.com/finalizer]}
+spec: {retentionPeriod: 14d}
+---
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMSingle
+metadata: {name: unlabelled, namespace: voters}
+spec: {retentionPeriod: 14d}
+---
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMSingle
+metadata: {name: system, namespace: flux-system, labels: {helm.toolkit.fluxcd.io/name: operator}}
+spec: {retentionPeriod: 14d}
+---
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMSingle
+metadata: {name: spare, namespace: voters, labels: {helm.toolkit.fluxcd.io/name: operator}}
+spec: {retentionPeriod: 14d}
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata: {name: labelled, namespace: voters, labels: {helm.toolkit.fluxcd.io/name: operator}}
+spec: {interval: 5m}
+---
 apiVersion: source.toolkit.fluxcd.io/v1
 kind: GitRepository
 metadata: {name: voters, namespace: voters}
@@ -254,7 +302,7 @@ spec:
     spec: {restartPolicy: Never, containers: [{name: r, image: "busybox:1.37"}]}
 OBJECTS
 # Being deleted, held by Flux's finalizer, as a HelmRelease whose uninstall fails is
-k delete helmrelease stuck leaving -n voters --wait=false > /dev/null
+k delete helmrelease stuck leaving operator -n voters --wait=false > /dev/null
 
 # The policy takes a moment to take effect: wait until it refuses a change it must refuse
 effective=false
@@ -320,6 +368,8 @@ for action, kind, namespace, name, want in [
     ("uninstall-without-hooks", "HelmRelease", "voters", "otel", 409),
     ("uninstall-without-hooks", "HelmRelease", "voters", "stuck", 200),
     ("uninstall-without-hooks", "HelmRelease", "voters", "stuck", 409),
+    ("delete-custom-resources", "HelmRelease", "voters", "otel", 409),
+    ("delete-custom-resources", "HelmRelease", "voters", "operator", 200),
 ]:
     status, answer = actions.handle(repository, "12", json.dumps(
         {"action": action, "kind": kind, "namespace": namespace, "name": name, "reason": "the admission test"}
@@ -347,6 +397,11 @@ k get pod web-1-abc -n voters > /dev/null 2>&1 && fail "the owned pod wasn't del
 [[ -n "$(k get helmrelease stuck -n voters -o jsonpath='{.metadata.annotations.reconcile\.fluxcd\.io/requestedAt}')" ]] ||
     fail "uninstall-without-hooks didn't request a reconcile"
 k get pod lone -n voters > /dev/null 2>&1 || fail "the pod nothing recreates was deleted"
+k get vmsingle vm -n voters > /dev/null 2>&1 && fail "delete-custom-resources didn't delete the release's VMSingle"
+[[ -n "$(k get vmsingle held -n voters -o jsonpath='{.metadata.deletionTimestamp}')" ]] ||
+    fail "delete-custom-resources didn't delete the release's VMSingle its finalizer holds"
+k get deployment web -n voters > /dev/null 2>&1 || fail "delete-custom-resources deleted a Deployment in the inventory"
+k get vmsingle unlabelled -n voters > /dev/null 2>&1 || fail "delete-custom-resources deleted a VMSingle not in the inventory"
 
 echo "--- everything else, as its ServiceAccount, is refused"
 # refused <description> <kubectl arguments>: the ServiceAccount's request must fail, by RBAC or by one of the policy's
@@ -411,6 +466,12 @@ refused "deleting a Flux-labelled Secret" delete secret creds -n voters --wait=f
 refused "deleting a Flux-labelled PVC" delete pvc data -n voters --wait=false
 refused "deleting a Kustomization" delete kustomization voters -n voters --wait=false
 refused "deleting a HelmRelease" delete helmrelease otel -n voters --wait=false
+refused "deleting a Helm-labelled HelmRelease" delete helmrelease labelled -n voters --wait=false
+refused "deleting a custom resource that isn't a release's" delete vmsingle unlabelled -n voters --wait=false
+refused "deleting a release's custom resource in flux-system" delete vmsingle system -n flux-system --wait=false
+refused "deleting every release custom resource" delete vmsingles --all -n voters --wait=false
+refused "deleting a CRD" delete crd vmsingles.operator.victoriametrics.com --wait=false
+refused "reading a custom resource" get vmsingle unlabelled -n voters
 refused "deleting a Namespace" delete namespace voters --wait=false
 refused "deleting every pod" delete pods --all -n voters --wait=false
 refused "creating a pod" run evil -n voters --image evil:1
@@ -419,6 +480,9 @@ refused "updating a Deployment" replace -f <(k get deployment web -n voters -o y
 k get pod lone -n voters > /dev/null 2>&1 || fail "the pod nothing recreates is gone"
 k get secret creds -n voters > /dev/null 2>&1 || fail "the Secret is gone"
 k get pvc data -n voters > /dev/null 2>&1 || fail "the PVC is gone"
+k get vmsingle unlabelled -n voters > /dev/null 2>&1 || fail "the custom resource that isn't a release's is gone"
+k get vmsingle system -n flux-system > /dev/null 2>&1 || fail "the custom resource in flux-system is gone"
+k get helmrelease labelled -n voters > /dev/null 2>&1 || fail "the Helm-labelled HelmRelease is gone"
 refused "deleting a Certificate, which the default config doesn't allow" delete certificate web -n voters --dry-run=server
 
 echo "--- a config.actions.allowed of its own, issue #166"
@@ -434,6 +498,7 @@ config:
       suspend: []
       resume: []
       uninstall-without-hooks: null
+      delete-custom-resources: null
   repositories:
     - repo: example/repository
       namespace: claude-example-repository
@@ -473,6 +538,8 @@ refused "a resume, turned off" patch helmrelease held -n voters --type merge -p 
 refused "uninstall-without-hooks, turned off" patch helmrelease leaving -n voters --type merge \
     -p '{"spec":{"uninstall":{"disableHooks":true}}}'
 refused "deleting a Job, no longer in delete" delete job report -n voters --wait=false
+refused "deleting a release's custom resource, delete-custom-resources turned off" delete vmsingle spare -n voters \
+    --dry-run=server
 refused "deleting a Flux-labelled Secret" delete secret creds -n voters --wait=false
 k get certificate web -n voters > /dev/null 2>&1 || fail "the Certificate is gone after a dry run"
 k get job report -n voters > /dev/null 2>&1 || fail "the Job is gone"

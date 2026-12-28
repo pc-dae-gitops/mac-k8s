@@ -80,7 +80,11 @@ class Kube:
     def merge_patch(self, path: str, patch: dict) -> Optional[dict]:
         return self._call("PATCH", path, patch, "application/merge-patch+json")
 
-    def delete(self, path: str, uid: str) -> Optional[dict]:
-        """Deletes it only if it is still the object that was checked, by its uid, default propagation."""
-        return self._call("DELETE", path, {"apiVersion": "v1", "kind": "DeleteOptions",
-                                           "preconditions": {"uid": uid}})
+    def delete(self, path: str, uid: Optional[str] = None) -> Optional[dict]:
+        """Deletes it, with a uid only if it is still the object that was checked, default propagation. Returns the
+        API server's answer: a Status once it has gone, or the object, with its deletionTimestamp, while finalizers
+        hold it."""
+        options: dict = {"apiVersion": "v1", "kind": "DeleteOptions"}
+        if uid:
+            options["preconditions"] = {"uid": uid}
+        return self._call("DELETE", path, options)

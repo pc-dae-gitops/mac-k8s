@@ -100,7 +100,8 @@ config:
   repositories: []
   # The recovery actions API, issue #136: the agent's cluster-action asks the server to restart a Deployment,
   # StatefulSet or DaemonSet, delete something Flux or a controller recreates, reconcile a Flux object, force a
-  # HelmRelease, or suspend and resume a Kustomization or HelmRelease, never to change an object's settings, which change
+  # HelmRelease, suspend and resume a Kustomization or HelmRelease, or clear a HelmRelease stuck uninstalling, never to
+# change an object's settings, which change
   # by pull request. enabled adds the RBAC it needs, and the admissionPolicy below. See the image's README
   actions:
     enabled: false
@@ -149,8 +150,10 @@ config:
     #                            RBAC, admission, storage or policy object, or a Flux object
     #   reconcile, suspend, resume
     #                            a Flux object, a *.toolkit.fluxcd.io kind
-    #   force, uninstall-without-hooks
-    #                            a HelmRelease
+    #   force, uninstall-without-hooks, delete-custom-resources
+    #                            a HelmRelease. delete-custom-resources, issue #163, deletes a HelmRelease's own
+    #                            custom resources, of any API group, so it adds delete on every group to the RBAC,
+    #                            and only with admissionPolicy.enabled, which narrows it to them
     allowed:
       restart: [Deployment, StatefulSet, DaemonSet]
       delete: [Pod, Job, ReplicaSet, Deployment, StatefulSet, DaemonSet, Service]
@@ -159,11 +162,14 @@ config:
       suspend: [Kustomization, HelmRelease]
       resume: [Kustomization, HelmRelease]
       uninstall-without-hooks: [HelmRelease]
+      delete-custom-resources: [HelmRelease]
 
 # With config.actions.enabled, a ValidatingAdmissionPolicy that holds the server's ServiceAccount to the actions' rule in
 # the API server, whatever its code does: no creates, no subresources, nothing cluster-scoped or in a denied namespace,
 # deletes only of the allowed kinds with a controller owner or Flux's labels, and updates only of the restart, reconcile
-# and suspend fields. Turn it off only on a cluster without ValidatingAdmissionPolicy, Kubernetes before 1.30
+# and suspend fields. Turn it off only on a cluster without ValidatingAdmissionPolicy, Kubernetes before 1.30. Off, the
+# server gets no delete on custom resources either, so delete-custom-resources, issue #163, is refused by RBAC. Off, the
+# server gets no delete on custom resources either, so delete-custom-resources, issue #163, is refused by RBAC
 admissionPolicy:
   enabled: true
 

@@ -13,6 +13,8 @@
 #   claude-orchestrator/suspended-* annotations, and spec.suspend of a kind allowed.suspend or resume names, and of a
 #   HelmRelease already being deleted, a deletionTimestamp, that sets spec.uninstall.disableHooks true and changes
 #   nothing else in spec.uninstall, issue #161, uninstall-without-hooks, when allowed
+# - with allowed.delete-custom-resources, issue #163, a delete of a named custom resource too, an API group with a dot
+#   outside *.k8s.io and *.fluxcd.io, with helm-controller's helm.toolkit.fluxcd.io/name label, a release's own
 # The kinds come from config.actions.allowed and kinds, issue #166, so the policy follows the configuration
 # Labels, finalizers and owner references never change. bin/test/claude-orchestrator-admission-test.sh checks it
 # against a real API server
@@ -54,6 +56,14 @@ spec:
         {{ include "claude-orchestrator.resourceIn" (dict "plan" $plan "verbs" (list "delete")) }} &&
         !(variables.resource in ['/secrets', '/configmaps', '/persistentvolumeclaims', '/persistentvolumes',
         '/namespaces', '/serviceaccounts'])
+    # A custom resource delete-custom-resources may delete, issue #163: an API group a CRD defines, not Kubernetes' own,
+    # which have no dot or end k8s.io, nor Flux's, labelled by helm-controller as a release's
+    - name: releaseCustomResource
+      expression: >-
+        {{ if hasKey $plan.verbs "delete-custom-resources" }}request.resource.group.contains('.') &&
+        !request.resource.group.endsWith('.k8s.io') && !request.resource.group.endsWith('.fluxcd.io') &&
+        request.resource.group != 'k8s.io' && request.resource.group != 'fluxcd.io' &&
+        has(oldObject.metadata.labels) && 'helm.toolkit.fluxcd.io/name' in oldObject.metadata.labels{{ else }}false{{ end }}
     - name: oldMeta
       expression: "oldObject.metadata"
     - name: newMeta
@@ -83,15 +93,15 @@ spec:
       message: "The Claude orchestrator may only update or delete, never create"
     - expression: "!has(request.subResource) || request.subResource == ''"
       message: "The Claude orchestrator may not use a subresource, e.g. scale, status or exec"
-    - expression: "request.namespace != '' && !(request.namespace in {{ include "claude-orchestrator.deniedNamespaces" . }})"
+    - expression: "has(request.namespace) && request.namespace != '' && !(request.namespace in {{ include "claude-orchestrator.deniedNamespaces" . }})"
       message: "The Claude orchestrator may not change anything cluster-scoped or in a denied namespace"
     - expression: >-
-        request.operation != 'DELETE' || (request.name != '' && variables.deletable &&
+        request.operation != 'DELETE' || (request.name != '' && ((variables.deletable &&
         ((has(oldObject.metadata.ownerReferences) &&
           oldObject.metadata.ownerReferences.exists(o, has(o.controller) && o.controller == true)) ||
          (has(oldObject.metadata.labels) && ('kustomize.toolkit.fluxcd.io/name' in oldObject.metadata.labels ||
-          'helm.toolkit.fluxcd.io/name' in oldObject.metadata.labels))))
-      message: "The Claude orchestrator may only delete an object of a kind config.actions.allowed.delete names, that a controller or Flux recreates"
+          'helm.toolkit.fluxcd.io/name' in oldObject.metadata.labels)))) || variables.releaseCustomResource))
+      message: "The Claude orchestrator may only delete an object of a kind config.actions.allowed.delete names, that a controller or Flux recreates, or with allowed.delete-custom-resources a Helm release's own custom resource"
     - expression: "request.operation != 'UPDATE' || variables.workload || variables.flux"
       message: "The Claude orchestrator may only update a workload or Flux object of a kind config.actions.allowed names"
     - expression: >-

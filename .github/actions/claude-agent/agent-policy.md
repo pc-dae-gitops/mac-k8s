@@ -229,8 +229,16 @@ without looking for it.
     `Ready` reason is `UninstallFailed`, e.g. a chart's pre-delete hook Job that can't run: it sets
     `spec.uninstall.disableHooks` and requests a reconcile. First read the chart's hooks, in its source, and find what
     they clean up, e.g. an operator's custom resources, which its finalizer holds until the operator removes it. If
-    any of those still exist, have them deleted before the uninstall removes the operator, with commands for a human
-    to run if nothing you can do deletes them, and say in your comment what the uninstall leaves behind.
+    any of those still exist, have them deleted before the uninstall removes the operator, with
+    `delete-custom-resources` first, and with commands for a human to run for what it can't delete, and say in your
+    comment what the uninstall leaves behind.
+  - `delete-custom-resources` a HelmRelease in the same state: it deletes the custom resources in the HelmRelease's
+    `status.inventory`, in the release's namespace, of a kind whose CRD the release installed, while the operator still
+    runs to remove their finalizers, and lists what became of each and what it skipped. Run it again, a minute apart,
+    until each one is `already gone`, then run `uninstall-without-hooks`. When one stays `waiting on its finalizers`,
+    find out why from the operator's logs before you uninstall it. It never deletes what another release or a human
+    created, e.g. a custom resource of the same kind from another app, so say in your comment that those may remain
+    and, if they must go, write the commands for a human to run.
   The server checks and logs it, refuses settings changes, Secrets, PVCs, Flux's, the system's and the agents' own
   namespaces, and limits how often, and posts a notice on the issue or pull request. Say in your comment what you did
   and why, and check it worked, e.g. the pods rolled or the Kustomization is Ready. Don't repeat an action that didn't
