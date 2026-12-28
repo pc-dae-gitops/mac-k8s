@@ -3,7 +3,7 @@
 import json
 import re
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
 REPO_PART = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
 NAMESPACE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
@@ -39,8 +39,100 @@ class Repository:
         return self.repo.split("/", 1)[1]
 
 
+# Never acted on, whatever the configuration says: config.actions.deniedNamespaces must name each of them, issue #166
 DEFAULT_DENIED_NAMESPACES = ["kube-system", "kube-public", "kube-node-lease", "flux-system", "vault",
                              "external-secrets", "kyverno"]
+MANDATORY_DENIED_NAMESPACES = tuple(DEFAULT_DENIED_NAMESPACES)
+
+KIND_NAME = re.compile(r"^[A-Z][A-Za-z0-9]{0,62}$")
+API_PATH = re.compile(r"^/api/v1$|^/apis/([a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)/v[0-9]+((alpha|beta)[0-9]+)?$")
+PLURAL = re.compile(r"^[a-z][a-z0-9]{0,62}$")
+ALIAS = re.compile(r"^[a-z][a-z0-9]{0,62}$")
+
+
+@dataclass(frozen=True)
+class Kind:
+    kind: str
+    api: str  # the API group's path, e.g. /apis/apps/v1
+    plural: str
+    aliases: Tuple[str, ...] = ()
+
+    def path(self, namespace: str, name: str = "") -> str:
+        return f"{self.api}/namespaces/{namespace}/{self.plural}" + (f"/{name}" if name else "")
+
+    @property
+    def group(self) -> str:
+        """The API group, "" for the core group, as RBAC and admission requests name it."""
+        return "" if self.api == "/api/v1" else self.api.split("/")[2]
+
+    @property
+    def resource(self) -> str:
+        """group/plural, as the chart's admission policy names it, e.g. apps/deployments or /pods."""
+        return f"{self.group}/{self.plural}"
+
+
+# The kinds the actions may name, issue #166: config.actions.kinds adds to these, or replaces one, by its kind
+DEFAULT_KINDS: Dict[str, Kind] = {k.kind: k for k in [
+    Kind("Deployment", "/apis/apps/v1", "deployments", ("deploy",)),
+    Kind("StatefulSet", "/apis/apps/v1", "statefulsets", ("sts",)),
+    Kind("DaemonSet", "/apis/apps/v1", "daemonsets", ("ds",)),
+    Kind("ReplicaSet", "/apis/apps/v1", "replicasets", ("rs",)),
+    Kind("Pod", "/api/v1", "pods", ("po",)),
+    Kind("Service", "/api/v1", "services", ("svc",)),
+    Kind("Job", "/apis/batch/v1", "jobs", ()),
+    Kind("Kustomization", "/apis/kustomize.toolkit.fluxcd.io/v1", "kustomizations", ("ks",)),
+    Kind("HelmRelease", "/apis/helm.toolkit.fluxcd.io/v2", "helmreleases", ("hr",)),
+    Kind("GitRepository", "/apis/source.toolkit.fluxcd.io/v1", "gitrepositories", ("gitrepo",)),
+    Kind("OCIRepository", "/apis/source.toolkit.fluxcd.io/v1", "ocirepositories", ("ocirepo",)),
+    Kind("HelmRepository", "/apis/source.toolkit.fluxcd.io/v1", "helmrepositories", ("helmrepo",)),
+    Kind("HelmChart", "/apis/source.toolkit.fluxcd.io/v1", "helmcharts", ("hc",)),
+]}
+
+# The built-in verbs, and the kinds each is on for by default, today's behaviour. config.actions.allowed chooses which
+# are on and for which kinds, but only within VALID: it can't add a verb, so it can't add a kind of change
+DEFAULT_ALLOWED: Dict[str, Tuple[str, ...]] = {
+    "restart": ("Deployment", "StatefulSet", "DaemonSet"),
+    "delete": ("Pod", "Job", "ReplicaSet", "Deployment", "StatefulSet", "DaemonSet", "Service"),
+    "reconcile": ("Kustomization", "HelmRelease", "GitRepository", "OCIRepository", "HelmRepository", "HelmChart"),
+    "force": ("HelmRelease",),
+    "suspend": ("Kustomization", "HelmRelease"),
+    "resume": ("Kustomization", "HelmRelease"),
+    "uninstall-without-hooks": ("HelmRelease",),
+}
+VERBS = tuple(DEFAULT_ALLOWED)
+
+FLUX_GROUP = re.compile(r"^[a-z0-9-]+\.toolkit\.fluxcd\.io$")
+# What delete may never be on, whatever the configuration says: Secrets, volumes and the objects that grant access or
+# hold the cluster's own configuration, and Flux's objects, whose deletion prunes or uninstalls what they manage
+UNDELETABLE = {"/secrets", "/configmaps", "/persistentvolumeclaims", "/persistentvolumes", "/namespaces",
+               "/serviceaccounts", "/nodes", "/resourcequotas", "/limitranges"}
+UNDELETABLE_GROUPS = {"rbac.authorization.k8s.io", "admissionregistration.k8s.io", "apiextensions.k8s.io",
+                      "apiregistration.k8s.io", "authentication.k8s.io", "authorization.k8s.io",
+                      "certificates.k8s.io", "storage.k8s.io", "policy", "kyverno.io"}
+
+
+def valid_for(verb: str, kind: Kind) -> Optional[str]:
+    """None when verb may be on for kind, else why not. Checked on the kind's API group and plural, never its name, so
+    renaming a kind can't widen a verb. The chart's _helpers.tpl claude-orchestrator.validFor is the same rule."""
+    group, plural = kind.group, kind.plural
+    if verb == "restart":
+        if group == "apps" and plural in ("deployments", "statefulsets", "daemonsets"):
+            return None
+        return "restart is only for a Deployment, StatefulSet or DaemonSet, apps/v1, whose pod template it annotates"
+    if verb == "delete":
+        if kind.resource in UNDELETABLE or group in UNDELETABLE_GROUPS or FLUX_GROUP.match(group):
+            return ("delete is never for a Secret, ConfigMap, PVC, PV, Namespace, ServiceAccount, RBAC, admission, "
+                    "storage or policy object, or a Flux object, whose deletion prunes what it manages")
+        return None
+    if verb in ("reconcile", "suspend", "resume"):
+        if FLUX_GROUP.match(group):
+            return None
+        return f"{verb} is only for a Flux object, a *.toolkit.fluxcd.io kind"
+    if verb in ("force", "uninstall-without-hooks"):
+        if group == "helm.toolkit.fluxcd.io" and plural == "helmreleases":
+            return None
+        return f"{verb} is only for a HelmRelease, helm.toolkit.fluxcd.io"
+    return f"{verb} isn't a built-in verb, only {', '.join(VERBS)}"
 
 
 @dataclass
@@ -60,6 +152,18 @@ class Actions:
     per_object_window_minutes: int = 1
     # A suspend that lasts longer than this gets a reminder on its issue, then again every this many hours
     suspend_reminder_hours: int = 24
+    # The kinds the actions may name, by kind, issue #166
+    kinds: Dict[str, Kind] = field(default_factory=lambda: dict(DEFAULT_KINDS))
+    # Each verb that is on, and the kinds it is on for, issue #166. A verb that isn't here is off
+    allowed: Dict[str, Tuple[str, ...]] = field(default_factory=lambda: dict(DEFAULT_ALLOWED))
+
+    def lookup(self, name: str) -> Optional[Kind]:
+        """The kind a request names, by its kind, plural or an alias, in any case, with or without its group."""
+        name = name.lower().split(".", 1)[0]
+        for kind in self.kinds.values():
+            if name in (kind.kind.lower(), kind.plural, *kind.aliases):
+                return kind
+        return None
 
 
 @dataclass
@@ -235,6 +339,8 @@ _ACTION_KEYS = {
     "perObjectWindowMinutes": "per_object_window_minutes",
     "suspendReminderHours": "suspend_reminder_hours",
 }
+# Parsed by parse_kinds and parse_allowed, issue #166
+_ACTION_TABLES = {"kinds", "allowed"}
 
 
 def parse_actions(data: dict) -> Actions:
@@ -247,10 +353,12 @@ def parse_actions(data: dict) -> Actions:
         data["maxPerObject"] = data["maxPerObjectPerHour"]
         data["perObjectWindowMinutes"] = 60
     data.pop("maxPerObjectPerHour", None)
-    unknown = set(data) - set(_ACTION_KEYS)
+    unknown = set(data) - set(_ACTION_KEYS) - _ACTION_TABLES
     if unknown:
         raise ValueError(f"actions has unknown keys {sorted(unknown)}")
     kwargs = {attr: data[key] for key, attr in _ACTION_KEYS.items() if data.get(key) is not None}
+    kwargs["kinds"] = parse_kinds(data.get("kinds"))
+    kwargs["allowed"] = parse_allowed(data.get("allowed"), kwargs["kinds"])
     actions = Actions(**kwargs)
     actions.enabled = actions.enabled is True
     # Anything but an explicit false is a dry run
@@ -258,11 +366,74 @@ def parse_actions(data: dict) -> Actions:
     for ns in actions.denied_namespaces:
         if not NAMESPACE.match(str(ns)):
             raise ValueError(f"actions.deniedNamespaces: {ns!r} isn't a namespace name")
+    missing = [ns for ns in MANDATORY_DENIED_NAMESPACES if ns not in actions.denied_namespaces]
+    if missing:
+        mandatory = ", ".join(MANDATORY_DENIED_NAMESPACES)
+        raise ValueError(f"actions.deniedNamespaces doesn't name {', '.join(missing)}: the cluster's system, Flux's, "
+                         f"secrets' and policy namespaces are always denied, list {mandatory} as well as any others")
     for key in ("max_per_hour", "max_per_object", "per_object_window_minutes", "suspend_reminder_hours"):
         value = getattr(actions, key)
         if not isinstance(value, int) or isinstance(value, bool) or value < 1:
             raise ValueError(f"actions.{key} must be a whole number above 0, not {value!r}")
     return actions
+
+
+def parse_kinds(data) -> Dict[str, Kind]:
+    """config.actions.kinds, {Kind: {api, plural, aliases}}, on top of DEFAULT_KINDS: an entry adds a kind, or replaces
+    the default one of that name. null or absent leaves the defaults."""
+    kinds = dict(DEFAULT_KINDS)
+    if data is None:
+        return kinds
+    if not isinstance(data, dict):
+        raise ValueError("actions.kinds must be a map of kind to its api, plural and aliases")
+    for name, spec in data.items():
+        if spec is None:
+            continue
+        if not isinstance(name, str) or not KIND_NAME.match(name):
+            raise ValueError(f"actions.kinds: {name!r} isn't a kind, e.g. StatefulSet")
+        if not isinstance(spec, dict) or set(spec) - {"api", "plural", "aliases"}:
+            raise ValueError(f"actions.kinds.{name} must have only api, plural and aliases")
+        api, plural, aliases = spec.get("api"), spec.get("plural"), spec.get("aliases") or []
+        if not isinstance(api, str) or not API_PATH.match(api):
+            raise ValueError(f"actions.kinds.{name}.api {api!r} isn't an API path, /api/v1 or /apis/<group>/<version>")
+        if not isinstance(plural, str) or not PLURAL.match(plural):
+            raise ValueError(f"actions.kinds.{name}.plural {plural!r} isn't a resource's plural, e.g. statefulsets")
+        if not isinstance(aliases, list) or not all(isinstance(a, str) and ALIAS.match(a) for a in aliases):
+            raise ValueError(f"actions.kinds.{name}.aliases must be a list of lower case short names")
+        kinds[name] = Kind(name, api, plural, tuple(aliases))
+    seen: Dict[str, str] = {}
+    for kind in kinds.values():
+        for alias in {kind.kind.lower(), kind.plural, *kind.aliases}:
+            if alias in seen:
+                raise ValueError(f"actions.kinds: {alias} names both {seen[alias]} and {kind.kind}")
+            seen[alias] = kind.kind
+    return kinds
+
+
+def parse_allowed(data, kinds: Dict[str, Kind]) -> Dict[str, Tuple[str, ...]]:
+    """config.actions.allowed, {verb: [Kind, ...]}: the verbs that are on, each for its kinds. Absent is the defaults,
+    a verb that isn't listed, or has no kinds, is off. An unknown verb or kind, or a kind the verb isn't valid for, is
+    an error, so the server doesn't start rather than ignore it."""
+    if data is None:
+        data = {verb: list(k) for verb, k in DEFAULT_ALLOWED.items()}
+    if not isinstance(data, dict):
+        raise ValueError("actions.allowed must be a map of verb to the kinds it is on for")
+    allowed: Dict[str, Tuple[str, ...]] = {}
+    for verb, names in data.items():
+        if verb not in VERBS:
+            raise ValueError(f"actions.allowed: {verb!r} isn't a built-in verb, only {', '.join(VERBS)}")
+        names = names or []
+        if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+            raise ValueError(f"actions.allowed.{verb} must be a list of kinds")
+        for name in names:
+            if name not in kinds:
+                raise ValueError(f"actions.allowed.{verb}: {name} isn't in actions.kinds, add its api and plural there")
+            why = valid_for(verb, kinds[name])
+            if why:
+                raise ValueError(f"actions.allowed.{verb}: {name} ({kinds[name].resource}) isn't valid: {why}")
+        if names:
+            allowed[verb] = tuple(dict.fromkeys(names))
+    return allowed
 
 
 def load(path: str) -> Config:

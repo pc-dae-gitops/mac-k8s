@@ -106,7 +106,8 @@ config:
     enabled: false
     # Logs and posts "would ..." notices on the issue, without acting. The server's own dryRun makes it one too
     dryRun: true
-    # Never acted on. The server's own namespace and every repository's runner namespace are always added
+    # Never acted on. The server's own namespace and every repository's runner namespace are always added. A list of
+    # your own must still name each of these seven, or the chart and the server refuse it, issue #166
     deniedNamespaces:
       - kube-system
       - kube-public
@@ -124,6 +125,40 @@ config:
     perObjectWindowMinutes: 1
     # A suspend that lasts longer than this gets a reminder on its issue, then again every this many hours
     suspendReminderHours: 24
+    # The kinds the actions may name, issue #166: each kind's API path, plural and short names. Add one here to use it
+    # in allowed below, no new image needed
+    kinds:
+      Deployment: {api: /apis/apps/v1, plural: deployments, aliases: [deploy]}
+      StatefulSet: {api: /apis/apps/v1, plural: statefulsets, aliases: [sts]}
+      DaemonSet: {api: /apis/apps/v1, plural: daemonsets, aliases: [ds]}
+      ReplicaSet: {api: /apis/apps/v1, plural: replicasets, aliases: [rs]}
+      Pod: {api: /api/v1, plural: pods, aliases: [po]}
+      Service: {api: /api/v1, plural: services, aliases: [svc]}
+      Job: {api: /apis/batch/v1, plural: jobs, aliases: []}
+      Kustomization: {api: /apis/kustomize.toolkit.fluxcd.io/v1, plural: kustomizations, aliases: [ks]}
+      HelmRelease: {api: /apis/helm.toolkit.fluxcd.io/v2, plural: helmreleases, aliases: [hr]}
+      GitRepository: {api: /apis/source.toolkit.fluxcd.io/v1, plural: gitrepositories, aliases: [gitrepo]}
+      OCIRepository: {api: /apis/source.toolkit.fluxcd.io/v1, plural: ocirepositories, aliases: [ocirepo]}
+      HelmRepository: {api: /apis/source.toolkit.fluxcd.io/v1, plural: helmrepositories, aliases: [helmrepo]}
+      HelmChart: {api: /apis/source.toolkit.fluxcd.io/v1, plural: helmcharts, aliases: [hc]}
+    # Which of the server's built-in verbs are on, and for which kinds, issue #166. The actions RBAC and admission
+    # policy are rendered from this, so they grant exactly what it allows. Set a verb to [] or null to turn it off. It
+    # can't add a verb, and each verb is only valid for some kinds, which the chart and the server check:
+    #   restart                  a Deployment, StatefulSet or DaemonSet, apps/v1
+    #   delete                   any namespaced kind but a Secret, ConfigMap, PVC, PV, Namespace, ServiceAccount, an
+    #                            RBAC, admission, storage or policy object, or a Flux object
+    #   reconcile, suspend, resume
+    #                            a Flux object, a *.toolkit.fluxcd.io kind
+    #   force, uninstall-without-hooks
+    #                            a HelmRelease
+    allowed:
+      restart: [Deployment, StatefulSet, DaemonSet]
+      delete: [Pod, Job, ReplicaSet, Deployment, StatefulSet, DaemonSet, Service]
+      reconcile: [Kustomization, HelmRelease, GitRepository, OCIRepository, HelmRepository, HelmChart]
+      force: [HelmRelease]
+      suspend: [Kustomization, HelmRelease]
+      resume: [Kustomization, HelmRelease]
+      uninstall-without-hooks: [HelmRelease]
 
 # With config.actions.enabled, a ValidatingAdmissionPolicy that holds the server's ServiceAccount to the actions' rule in
 # the API server, whatever its code does: no creates, no subresources, nothing cluster-scoped or in a denied namespace,

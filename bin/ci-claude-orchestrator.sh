@@ -5,7 +5,9 @@
 # helm template and kubeconform, that the config.json the chart renders is one the server loads, with its runnerPrefix,
 # queuedRerunMinutes and the alert re-nudge values, issue #144, its merge waits and a repository's selfPaths, issue #165, local by default and aws when set, and its NetworkPolicy and image. Runs the agent's own session client, .github/actions/claude-agent/agent-session, against the server's
 # session store, so the two agree on the API, and the agent's recovery actions client, cluster-action, against its
-# actions API, issue #136. Checks the chart's actions RBAC grants only the actions' verbs, and runs
+# actions API, issue #136. Checks the chart's actions RBAC grants only the actions' verbs, that the chart's
+# config.actions.kinds and allowed defaults are the server's, that the RBAC and admission policy follow a custom
+# allowed, and that the chart and the server both refuse an invalid one, issue #166, and runs
 # bin/test/claude-orchestrator-admission-test.sh, which checks the RBAC and admission policy against a real API server.
 # Checks the image's version, images/claude-orchestrator/VERSION, is the
 # chart's appVersion, and, given a base commit, that a change to the image raises it, with bin/ci-arc-runner-version.sh,
@@ -187,6 +189,73 @@ rules="$(yq 'select(.kind == "ClusterRole" and (.metadata.name | test("-actions$
     fail "the admission policy doesn't deny the server's, the repositories' and the default namespaces"
 [[ "$(yq 'select(.kind == "StatefulSet") | .spec.template.spec.containers[0].env[0].name' "${work}/actions.yaml")" == POD_NAMESPACE ]] ||
     fail "the server isn't told its own namespace, POD_NAMESPACE"
+
+echo "--- the recovery actions' verbs and kinds from config.actions.allowed and kinds, issue #166"
+# The chart's defaults are the server's, today's actions
+(cd "${IMAGE_DIR}" && "${work}/venv/bin/python" -I -c '
+import json, sys
+sys.path.insert(0, ".")
+from claude_orchestrator import config
+c = json.load(open(sys.argv[1]))["actions"]
+assert {v: tuple(k) for v, k in c["allowed"].items()} == config.DEFAULT_ALLOWED, c["allowed"]
+kinds = {n: config.Kind(n, k["api"], k["plural"], tuple(k["aliases"])) for n, k in c["kinds"].items()}
+assert kinds == config.DEFAULT_KINDS, kinds
+a = config.load(sys.argv[1]).actions
+assert a.allowed == config.DEFAULT_ALLOWED and a.kinds == config.DEFAULT_KINDS
+' "${work}/actions-config.json") || fail "the chart's config.actions.kinds and allowed defaults aren't the server's"
+cat > "${work}/custom-actions.yaml" <<'VALUES'
+config:
+  actions:
+    enabled: true
+    kinds:
+      Certificate: {api: /apis/cert-manager.io/v1, plural: certificates, aliases: [cert]}
+    allowed:
+      restart: [Deployment]
+      delete: [Pod, Certificate]
+      reconcile: [Kustomization]
+      force: null
+      suspend: []
+      resume: []
+      uninstall-without-hooks: null
+VALUES
+helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator -f "${work}/repos.yaml" \
+    -f "${work}/custom-actions.yaml" > "${work}/custom.yaml" || fail "helm template with a custom config.actions.allowed"
+kubeconform -strict -summary -kubernetes-version "${KUBERNETES_VERSION}" "${work}/custom.yaml" ||
+    fail "kubeconform with a custom config.actions.allowed"
+[[ "$(yq 'select(.kind == "ClusterRole" and (.metadata.name | test("-actions$"))) | .rules | to_json(0)' "${work}/custom.yaml")" == \
+    '[{"apiGroups":[""],"resources":["pods"],"verbs":["delete","get"]},{"apiGroups":["apps"],"resources":["deployments"],"verbs":["get","patch"]},{"apiGroups":["cert-manager.io"],"resources":["certificates"],"verbs":["delete","get"]},{"apiGroups":["kustomize.toolkit.fluxcd.io"],"resources":["kustomizations"],"verbs":["get","patch"]}]' ]] ||
+    fail "the actions ClusterRole doesn't match a custom config.actions.allowed"
+policy_vars="$(yq 'select(.kind == "ValidatingAdmissionPolicy") | .spec.variables | map({"key": .name, "value": .expression}) | from_entries' "${work}/custom.yaml")"
+[[ "$(yq '.workload' <<< "${policy_vars}")" == "variables.resource in ['apps/deployments']" ]] ||
+    fail "the admission policy's workloads don't follow allowed.restart"
+[[ "$(yq '.flux' <<< "${policy_vars}")" == "variables.resource in ['kustomize.toolkit.fluxcd.io/kustomizations']" ]] ||
+    fail "the admission policy's Flux objects don't follow allowed"
+[[ "$(yq '.suspendable' <<< "${policy_vars}")" == false ]] || fail "the admission policy allows a suspend that is off"
+[[ "$(yq '.uninstallWithoutHooks' <<< "${policy_vars}")" == "false &&"* ]] ||
+    fail "the admission policy allows uninstall-without-hooks that is off"
+[[ "$(yq '.deletable' <<< "${policy_vars}")" == "variables.resource in ['/pods', 'cert-manager.io/certificates'] &&"* ]] ||
+    fail "the admission policy's deletes don't follow allowed.delete"
+yq 'select(.kind == "ConfigMap") | .data["config.json"]' "${work}/custom.yaml" > "${work}/custom-config.json"
+(cd "${IMAGE_DIR}" && "${work}/venv/bin/python" -I -c '
+import sys
+sys.path.insert(0, ".")
+from claude_orchestrator import config
+a = config.load(sys.argv[1]).actions
+assert a.allowed == {"restart": ("Deployment",), "delete": ("Pod", "Certificate"), "reconcile": ("Kustomization",)}, \
+    a.allowed
+assert a.lookup("cert").resource == "cert-manager.io/certificates"
+' "${work}/custom-config.json") || fail "the server doesn't load the chart's custom config.actions.allowed as expected"
+# An invalid allowed, kinds or deniedNamespaces fails the chart, as it fails the server's startup
+for invalid in 'config.actions.allowed.force[0]=Deployment' 'config.actions.allowed.annotate[0]=Pod' \
+    'config.actions.allowed.delete[0]=Widget' 'config.actions.allowed.delete[0]=Kustomization' \
+    'config.actions.kinds.Creds.api=/api/v1,config.actions.kinds.Creds.plural=secrets,config.actions.allowed.delete[0]=Creds' \
+    'config.actions.kinds.Deployment.api=/api/v1,config.actions.kinds.Deployment.plural=secrets,config.actions.allowed.delete[0]=Deployment' \
+    'config.actions.kinds.Widget.api=https://example.com/x,config.actions.kinds.Widget.plural=widgets,config.actions.allowed.delete[0]=Widget' \
+    'config.actions.deniedNamespaces[0]=voters'; do
+    if helm template x "${CHART}" --set config.actions.enabled=true --set "${invalid}" > /dev/null 2>&1; then
+        fail "the chart renders an invalid ${invalid}"
+    fi
+done
 
 echo "--- the recovery actions' RBAC and admission policy against a real API server"
 PYTHON="${work}/venv/bin/python" "${ROOT_DIR}/bin/test/claude-orchestrator-admission-test.sh" ||

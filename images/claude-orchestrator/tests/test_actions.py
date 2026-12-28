@@ -9,7 +9,7 @@ from typing import Dict, List, Optional
 import pytest
 
 from claude_orchestrator.actions import Actions, RateLimiter
-from claude_orchestrator.config import parse
+from claude_orchestrator.config import DEFAULT_ALLOWED, DEFAULT_DENIED_NAMESPACES, DEFAULT_KINDS, parse
 from claude_orchestrator.kube import Kube
 from claude_orchestrator.orchestrator import iso, parse_time
 from claude_orchestrator.sessions import SessionStore, TokenReviewer, serve
@@ -392,7 +392,7 @@ def test_denied_namespaces_are_403(env, namespace):
 
 
 def test_configured_denied_namespaces(tmp_path):
-    e = Env(tmp_path, {"deniedNamespaces": ["voters"]})
+    e = Env(tmp_path, {"deniedNamespaces": DEFAULT_DENIED_NAMESPACES + ["voters"]})
     try:
         assert e.act("restart", "Deployment", "voters", "sim-manager")[0] == 403
         # The repositories' and its own namespaces stay denied whatever the list
@@ -616,3 +616,142 @@ def test_suspend_reminders(env):
     hr["spec"]["suspend"] = False
     assert env.actions.remind_suspended(reminders) == [] and reminders == {}
     assert len(env.github.comments()) == 2
+
+
+# --- the verbs and kinds come from configuration, issue #166
+
+def test_the_defaults_are_todays_actions():
+    c = parse({"repositories": [], "actions": {"enabled": True}}).actions
+    assert c.allowed == DEFAULT_ALLOWED and c.kinds == DEFAULT_KINDS
+    assert c.allowed["restart"] == ("Deployment", "StatefulSet", "DaemonSet")
+    assert c.allowed["uninstall-without-hooks"] == ("HelmRelease",)
+    # As the chart writes them out
+    written = {"kinds": {k.kind: {"api": k.api, "plural": k.plural, "aliases": list(k.aliases)}
+                         for k in DEFAULT_KINDS.values()},
+               "allowed": {verb: list(kinds) for verb, kinds in DEFAULT_ALLOWED.items()}}
+    d = parse({"repositories": [], "actions": written}).actions
+    assert d.allowed == DEFAULT_ALLOWED and d.kinds == DEFAULT_KINDS
+
+
+def test_removing_a_kind_from_allowed_refuses_it(tmp_path):
+    allowed = {verb: list(kinds) for verb, kinds in DEFAULT_ALLOWED.items()}
+    allowed["delete"].remove("Pod")
+    e = Env(tmp_path, {"allowed": allowed})
+    try:
+        status, answer = e.act("delete", "Pod", "voters", "sim-manager-abc")
+        assert status == 400 and "isn't allowed for Pod" in answer["message"], answer
+        assert e.act("delete", "Job", "voters", "migrate")[0] == 200
+        assert [p for _, p, _ in patches(e.kube)] == [JOB]
+    finally:
+        e.server.shutdown()
+
+
+def test_a_verb_left_out_of_allowed_is_off(tmp_path):
+    e = Env(tmp_path, {"allowed": {"restart": ["Deployment"], "force": []}})
+    try:
+        for action, kind, name in [("force", "HelmRelease", "otel-cluster"), ("suspend", "HelmRelease", "otel-cluster"),
+                                   ("delete", "Pod", "sim-manager-abc")]:
+            status, answer = e.act(action, kind, "otel" if kind == "HelmRelease" else "voters", name)
+            assert status == 400 and "isn't turned on" in answer["message"], answer
+        assert e.act("restart", "StatefulSet", "voters", "x")[0] == 400
+        assert e.act("restart", "Deployment", "voters", "sim-manager")[0] == 200
+        assert e.actions.remind_suspended({}) == []
+    finally:
+        e.server.shutdown()
+
+
+def test_a_new_kind_is_usable_for_delete(tmp_path):
+    allowed = {verb: list(kinds) for verb, kinds in DEFAULT_ALLOWED.items()}
+    allowed["delete"].append("Certificate")
+    e = Env(tmp_path, {"kinds": {"Certificate": {"api": "/apis/cert-manager.io/v1", "plural": "certificates",
+                                                 "aliases": ["cert"]}},
+                       "allowed": allowed})
+    path = "/apis/cert-manager.io/v1/namespaces/voters/certificates/web"
+    e.kube.put(path, obj("Certificate", "voters", "web", labels={"kustomize.toolkit.fluxcd.io/name": "voters"}))
+    try:
+        status, answer = e.act("delete", "cert", "voters", "web")
+        assert status == 200 and answer["message"] == "Deleted Certificate voters/web", answer
+        assert [(m, p) for m, p, _ in patches(e.kube)] == [("DELETE", path)]
+        # Only for the verbs it is listed under
+        assert e.act("restart", "Certificate", "voters", "web")[0] == 400
+    finally:
+        e.server.shutdown()
+
+
+def test_a_new_flux_kind_can_be_suspended_and_is_reminded_about(tmp_path):
+    allowed = {verb: list(kinds) for verb, kinds in DEFAULT_ALLOWED.items()}
+    allowed["suspend"].append("ImageRepository")
+    allowed["resume"].append("ImageRepository")
+    e = Env(tmp_path, {"kinds": {"ImageRepository": {"api": "/apis/image.toolkit.fluxcd.io/v1",
+                                                     "plural": "imagerepositories"}},
+                       "allowed": allowed})
+    path = "/apis/image.toolkit.fluxcd.io/v1/namespaces/voters/imagerepositories/web"
+    e.kube.put(path, obj("ImageRepository", "voters", "web", spec={"image": "x"}))
+    try:
+        assert e.act("suspend", "ImageRepository", "voters", "web")[0] == 200
+        assert e.kube.objects[path]["spec"]["suspend"] is True
+        e.now[0] += 25 * 3600
+        assert e.actions.remind_suspended({}) == ["ImageRepository voters/web"]
+    finally:
+        e.server.shutdown()
+
+
+@pytest.mark.parametrize("allowed, message", [
+    ({"force": ["Deployment"]}, "force is only for a HelmRelease"),
+    ({"uninstall-without-hooks": ["Kustomization"]}, "only for a HelmRelease"),
+    ({"restart": ["Pod"]}, "restart is only for"),
+    ({"restart": ["Job"]}, "restart is only for"),
+    ({"reconcile": ["Deployment"]}, "only for a Flux object"),
+    ({"suspend": ["StatefulSet"]}, "only for a Flux object"),
+    ({"delete": ["Kustomization"]}, "delete is never"),
+    ({"delete": ["HelmRelease"]}, "delete is never"),
+    ({"annotate": ["Deployment"]}, "isn't a built-in verb"),
+    ({"patch": ["Deployment"]}, "isn't a built-in verb"),
+    ({"delete": ["Widget"]}, "isn't in actions.kinds"),
+    ({"delete": "Pod"}, "must be a list"),
+    (["restart"], "must be a map"),
+])
+def test_invalid_allowed_fails_at_startup(allowed, message):
+    with pytest.raises(ValueError, match=message):
+        parse({"repositories": [], "actions": {"allowed": allowed}})
+
+
+@pytest.mark.parametrize("kinds, allowed, message", [
+    # Secrets, PVCs and the like stay out of reach, whatever they are called
+    ({"Creds": {"api": "/api/v1", "plural": "secrets"}}, {"delete": ["Creds"]}, "delete is never"),
+    ({"Secret": {"api": "/api/v1", "plural": "secrets"}}, {"delete": ["Secret"]}, "delete is never"),
+    ({"PersistentVolumeClaim": {"api": "/api/v1", "plural": "persistentvolumeclaims"}},
+     {"delete": ["PersistentVolumeClaim"]}, "delete is never"),
+    ({"Role": {"api": "/apis/rbac.authorization.k8s.io/v1", "plural": "roles"}}, {"delete": ["Role"]},
+     "delete is never"),
+    # Renaming a kind can't widen a verb: the rule is on its group and plural
+    ({"Deployment": {"api": "/apis/batch/v1", "plural": "cronjobs"}}, {"restart": ["Deployment"]}, "restart is only for"),
+    ({"HelmRelease": {"api": "/apis/apps/v1", "plural": "controllerrevisions"}}, {"force": ["HelmRelease"]},
+     "only for a HelmRelease"),
+])
+def test_kinds_cant_widen_a_verb(kinds, allowed, message):
+    with pytest.raises(ValueError, match=message):
+        parse({"repositories": [], "actions": {"kinds": kinds, "allowed": allowed}})
+
+
+@pytest.mark.parametrize("kinds, message", [
+    ({"widget": {"api": "/apis/example.com/v1", "plural": "widgets"}}, "isn't a kind"),
+    ({"Widget": {"api": "/apis/example.com", "plural": "widgets"}}, "isn't an API path"),
+    ({"Widget": {"api": "https://evil.example.com/apis/x/v1", "plural": "widgets"}}, "isn't an API path"),
+    ({"Widget": {"api": "/apis/example.com/v1/../../x", "plural": "widgets"}}, "isn't an API path"),
+    ({"Widget": {"api": "/apis/example.com/v1", "plural": "Widgets"}}, "isn't a resource's plural"),
+    ({"Widget": {"api": "/apis/example.com/v1", "plural": "widgets/x"}}, "isn't a resource's plural"),
+    ({"Widget": {"api": "/apis/example.com/v1", "plural": "widgets", "aliases": ["deploy"]}}, "names both"),
+    ({"Widget": {"api": "/apis/example.com/v1", "plural": "widgets", "verbs": ["get"]}}, "only api, plural"),
+    (["Widget"], "must be a map"),
+])
+def test_invalid_kinds_fail_at_startup(kinds, message):
+    with pytest.raises(ValueError, match=message):
+        parse({"repositories": [], "actions": {"kinds": kinds}})
+
+
+@pytest.mark.parametrize("missing", DEFAULT_DENIED_NAMESPACES)
+def test_a_mandatory_denied_namespace_left_out_fails_at_startup(missing):
+    denied = [ns for ns in DEFAULT_DENIED_NAMESPACES if ns != missing] + ["voters"]
+    with pytest.raises(ValueError, match=f"doesn't name {missing}"):
+        parse({"repositories": [], "actions": {"deniedNamespaces": denied}})
