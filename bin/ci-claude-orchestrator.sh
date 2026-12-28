@@ -226,6 +226,7 @@ config:
       suspend: []
       resume: []
       uninstall-without-hooks: null
+      delete-custom-resources: null
 VALUES
 helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator -f "${work}/repos.yaml" \
     -f "${work}/custom-actions.yaml" > "${work}/custom.yaml" || fail "helm template with a custom config.actions.allowed"
@@ -244,6 +245,8 @@ policy_vars="$(yq 'select(.kind == "ValidatingAdmissionPolicy") | .spec.variable
     fail "the admission policy allows uninstall-without-hooks that is off"
 [[ "$(yq '.deletable' <<< "${policy_vars}")" == "variables.resource in ['/pods', 'cert-manager.io/certificates'] &&"* ]] ||
     fail "the admission policy's deletes don't follow allowed.delete"
+[[ "$(yq '.releaseCustomResource' <<< "${policy_vars}")" == false ]] ||
+    fail "the admission policy allows delete-custom-resources' deletes that are off"
 yq 'select(.kind == "ConfigMap") | .data["config.json"]' "${work}/custom.yaml" > "${work}/custom-config.json"
 (cd "${IMAGE_DIR}" && "${work}/venv/bin/python" -I -c '
 import sys
