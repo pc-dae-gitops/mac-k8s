@@ -62,8 +62,8 @@ touch "${test_dir}/env/.envrc"
 touch "${test_dir}/CA.cer" "${test_dir}/CA.key"
 
 # The cluster's state as kind creates it: its standard class and local-path-provisioner's default config.json, the
-# classes resources/kind-storageclass.yaml adds, another provisioner's class, and a local-path volume whose class
-# has been deleted
+# classes the kind-storage chart's storageclasses.yaml adds, another provisioner's class, and a local-path volume whose
+# class has been deleted
 function reset_state() {
   rm -rf "${test_dir}/state"
   mkdir -p "${test_dir}/state"
@@ -191,8 +191,8 @@ function class_path() {
 
 function check_storage() {
   local name="${1}"
-  grep -qx "apply -f .*resources/kind-storageclass.yaml" "${test_dir}/out/kubectl.log" ||
-    fail "${name}: expected resources/kind-storageclass.yaml applied"
+  grep -qx "apply -f .*local-cluster/core/charts/k8s/kind-storage/files/storageclasses.yaml" "${test_dir}/out/kubectl.log" ||
+    fail "${name}: expected the kind-storage chart's storageclasses.yaml applied"
   [ "$(jq -c .nodePathMap "${test_dir}/state/config.json")" == "[]" ] || fail "${name}: expected nodePathMap []"
   [ "$(class_path local-node)" == "/var/local-path-node" ] || fail "${name}: expected local-node on /var/local-path-node, got $(class_path local-node)"
   for class in standard hostpath old; do
@@ -203,12 +203,12 @@ function check_storage() {
     fail "${name}: expected only the local-path classes in storageClassConfigs, got $(jq -c '.storageClassConfigs | keys' "${test_dir}/state/config.json")"
 }
 
-echo "Test: resources/kind-storageclass.yaml has the local-node class on local-path-provisioner"
+echo "Test: the kind-storage chart's storageclasses.yaml has the local-node class on local-path-provisioner"
 yq -e 'select(.metadata.name == "local-node") | .provisioner == "rancher.io/local-path" and
   .volumeBindingMode == "WaitForFirstConsumer" and .reclaimPolicy == "Delete"' \
-  "${SCRIPT_DIR}/../../resources/kind-storageclass.yaml" >/dev/null || fail "kind-storageclass.yaml: local-node class missing or wrong"
-[ "$(yq ea '[select(.kind == "StorageClass") | .metadata.name] | sort | join(" ")' "${SCRIPT_DIR}/../../resources/kind-storageclass.yaml")" == "hostpath local-node" ] ||
-  fail "kind-storageclass.yaml: expected the hostpath and local-node classes"
+  "${SCRIPT_DIR}/../../local-cluster/core/charts/k8s/kind-storage/files/storageclasses.yaml" >/dev/null || fail "storageclasses.yaml: local-node class missing or wrong"
+[ "$(yq ea '[select(.kind == "StorageClass") | .metadata.name] | sort | join(" ")' "${SCRIPT_DIR}/../../local-cluster/core/charts/k8s/kind-storage/files/storageclasses.yaml")" == "hostpath local-node" ] ||
+  fail "storageclasses.yaml: expected the hostpath and local-node classes"
 
 echo "Test: a new cluster gets the storage classes and their paths"
 reset_state

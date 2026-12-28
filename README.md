@@ -187,20 +187,33 @@ CI runs it.
 
 ### Kind storage classes
 
-kind's local-path-provisioner creates the persistent volumes of three storage classes, `resources/kind-storageclass.yaml`:
+kind's local-path-provisioner creates the persistent volumes of three storage classes,
+`local-cluster/core/charts/k8s/kind-storage/files/storageclasses.yaml`:
 
 | Class | Where its volumes are | When to use it |
 | --- | --- | --- |
 | `standard`, the default, and `hostpath` | `/var/local-path-provisioner` on the node, the Mac's `$KIND_DATA_DIR/storage`, shared through Docker Desktop's file sharing | Most volumes. They're on the Mac, and kept when the cluster is recreated, though a recreated cluster's volumes start empty, as their folders are named after the volume |
 | `local-node` | `/var/local-path-node` on the node, the node container's own disk, in Docker Desktop's VM | Workloads that need extended attributes, which Docker Desktop's file sharing rejects with `operation not supported`, e.g. Mimir's filesystem bucket, `monolithic.storage.storageClass: local-node`. Docker Desktop keeps them while the node container exists, they're lost when the cluster is recreated or Docker Desktop's disk is reset, and they use the VM's disk, not the Mac's folder |
 
-`kind-cluster.sh` applies the classes and sets each one's path in local-path-provisioner's ConfigMap,
-`local-path-storage/local-path-config`, with `storageClassConfigs`, when it creates the cluster and again when it runs
-on an existing one, e.g. `setup.sh --kind`, so an existing cluster gets `local-node` without being recreated. The
-provisioner reloads the ConfigMap within 30 seconds. Once `storageClassConfigs` is set, it refuses to create or delete
-volumes of a class it doesn't list, so `kind-cluster.sh` lists every `rancher.io/local-path` class, and every class a
-local-path volume has. Run it again after adding another local-path class. A PVC's class can't be changed, so moving a
-workload to `local-node` means deleting its PVC, and its data, and the StatefulSet or pod that uses it.
+`local-cluster/core/charts/k8s/kind-storage/files/kind-storage.sh` applies the classes and sets each one's path in
+local-path-provisioner's ConfigMap, `local-path-storage/local-path-config`, with `storageClassConfigs`. Two things run
+it:
+
+- `kind-cluster.sh`, when it creates the cluster and again when it runs on an existing one, e.g. `setup.sh --kind`
+- the cluster itself, through the `kind-storage` chart, which `core-k8s` deploys on kind clusters only, `kindCluster`
+  true in the `cluster-config` ConfigMap. Its Job, in `local-path-storage`, runs the script when the script, the
+  storage classes or the image change, as its name has their checksum, and its CronJob runs it every 15 minutes, for
+  classes and volumes added since. So a merge to this repository is enough to change a running cluster's classes and
+  paths, without running `setup.sh`. Its ServiceAccount can only read, create and patch storage classes, list
+  persistent volumes, and read and patch `local-path-config`. The release doesn't wait for the Job, so a failed Job
+  doesn't hold up `core-k8s`, see `kubectl -n local-path-storage get jobs` and its pod's logs
+
+The provisioner reloads the ConfigMap within 30 seconds, and its helper pod creates a class's folder on the node the
+first time it creates a volume there. Once `storageClassConfigs` is set, it refuses to create or delete volumes of a
+class it doesn't list, so the script lists every `rancher.io/local-path` class, and every class a local-path volume has.
+The CronJob picks up another local-path class within 15 minutes, or run `setup.sh --kind`. A PVC's class can't be
+changed, so moving a workload to `local-node` means deleting its PVC, and its data, and the StatefulSet or pod that uses
+it. `bin/test/kind-storage-test.sh` runs the script as the chart's ServiceAccount against a real API server, CI runs it.
 
 ## Disk space on a Mac
 

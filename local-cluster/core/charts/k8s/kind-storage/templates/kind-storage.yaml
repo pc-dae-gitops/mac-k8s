@@ -1,0 +1,108 @@
+{{- if eq (toString .Values.kindCluster) "true" }}
+{{- $registry := include "addon.registry" (list . "docker.io") }}
+{{- $image := printf "%s/%s:%s" $registry .Values.image.repository (toString .Values.image.tag) }}
+{{- $script := .Files.Get "files/kind-storage.sh" }}
+{{- $storageClasses := .Files.Get "files/storageclasses.yaml" }}
+{{- /* A new Job, so it runs again, when the script, the storage classes or the image change */}}
+{{- $checksum := print $script $storageClasses $image | sha256sum | trunc 10 }}
+# Applies the kind cluster's storage classes and sets local-path-provisioner's path for each class, as
+# bin/kind-cluster.sh does, so a change to them reaches a running cluster without setup.sh, see files/kind-storage.sh
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kind-storage
+  namespace: {{ .Values.namespace }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kind-storage
+  namespace: {{ .Values.namespace }}
+data:
+  kind-storage.sh: |-{{- $script | trimSuffix "\n" | nindent 4 }}
+  storageclasses.yaml: |-{{- $storageClasses | trimSuffix "\n" | nindent 4 }}
+---
+# kubectl apply of the storage classes, and the local-path classes and volumes, for the classes config.json lists
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kind-storage
+rules:
+  - apiGroups: [storage.k8s.io]
+    resources: [storageclasses]
+    verbs: [get, list, create, patch]
+  - apiGroups: [""]
+    resources: [persistentvolumes]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kind-storage
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kind-storage
+subjects:
+  - kind: ServiceAccount
+    name: kind-storage
+    namespace: {{ .Values.namespace }}
+---
+# Only local-path-provisioner's own ConfigMap
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kind-storage
+  namespace: {{ .Values.namespace }}
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [local-path-config]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kind-storage
+  namespace: {{ .Values.namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kind-storage
+subjects:
+  - kind: ServiceAccount
+    name: kind-storage
+    namespace: {{ .Values.namespace }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kind-storage-{{ $checksum }}
+  namespace: {{ .Values.namespace }}
+spec:
+  backoffLimit: 4
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kind-storage
+    spec: {{- include "kind-storage.pod" (dict "root" . "image" $image) | nindent 6 }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: kind-storage
+  namespace: {{ .Values.namespace }}
+spec:
+  schedule: {{ .Values.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: kind-storage
+        spec: {{- include "kind-storage.pod" (dict "root" . "image" $image) | nindent 10 }}
+{{- end }}
