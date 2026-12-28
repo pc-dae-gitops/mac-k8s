@@ -51,6 +51,16 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 {{- /* Checks config.actions.allowed, as the server does at startup, issue #166 */ -}}
 {{- $_ := include "claude-orchestrator.actionsPlan" . -}}
+{{- /* Leaves out the config.actions keys a release added while they are the chart's defaults, which the server
+applies itself, so an older image the chart is used with, at an imageTag pinned elsewhere, still loads the config, until
+someone sets one, issue #183. Releases before 0.10.0 reject config.actions.allowed and kinds */ -}}
+{{- if kindIs "map" $config.actions -}}
+{{- range $key, $default := (include "claude-orchestrator.newActionDefaults" . | fromYaml) -}}
+{{- if and (hasKey $config.actions $key) (eq (toJson (get $config.actions $key)) (toJson $default)) -}}
+{{- $_ := unset $config.actions $key -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- $_ := set $config "dataDir" "/data" -}}
 {{- $_ := set $config "listenPort" (int .Values.service.port) -}}
 {{- toPrettyJson $config -}}
@@ -182,4 +192,33 @@ variables.resource in [{{ join ", " ($resources | uniq | sortAlpha) }}]
 {{- else -}}
 false
 {{- end -}}
+{{- end -}}
+
+{{- /* The defaults of the config.actions keys added since the oldest release the chart supports, bin/ci-claude-orchestrator.sh's
+OLDEST_RELEASE, as values.yaml sets them. The config helper leaves a key out of config.json while it is its default,
+issue #183, and bin/ci-claude-orchestrator.sh checks these are values.yaml's and the server's defaults. A key a later
+release adds to config.actions goes here too, with its default */ -}}
+{{- define "claude-orchestrator.newActionDefaults" -}}
+kinds:
+  Deployment: {api: /apis/apps/v1, plural: deployments, aliases: [deploy]}
+  StatefulSet: {api: /apis/apps/v1, plural: statefulsets, aliases: [sts]}
+  DaemonSet: {api: /apis/apps/v1, plural: daemonsets, aliases: [ds]}
+  ReplicaSet: {api: /apis/apps/v1, plural: replicasets, aliases: [rs]}
+  Pod: {api: /api/v1, plural: pods, aliases: [po]}
+  Service: {api: /api/v1, plural: services, aliases: [svc]}
+  Job: {api: /apis/batch/v1, plural: jobs, aliases: []}
+  Kustomization: {api: /apis/kustomize.toolkit.fluxcd.io/v1, plural: kustomizations, aliases: [ks]}
+  HelmRelease: {api: /apis/helm.toolkit.fluxcd.io/v2, plural: helmreleases, aliases: [hr]}
+  GitRepository: {api: /apis/source.toolkit.fluxcd.io/v1, plural: gitrepositories, aliases: [gitrepo]}
+  OCIRepository: {api: /apis/source.toolkit.fluxcd.io/v1, plural: ocirepositories, aliases: [ocirepo]}
+  HelmRepository: {api: /apis/source.toolkit.fluxcd.io/v1, plural: helmrepositories, aliases: [helmrepo]}
+  HelmChart: {api: /apis/source.toolkit.fluxcd.io/v1, plural: helmcharts, aliases: [hc]}
+allowed:
+  restart: [Deployment, StatefulSet, DaemonSet]
+  delete: [Pod, Job, ReplicaSet, Deployment, StatefulSet, DaemonSet, Service]
+  reconcile: [Kustomization, HelmRelease, GitRepository, OCIRepository, HelmRepository, HelmChart]
+  force: [HelmRelease]
+  suspend: [Kustomization, HelmRelease]
+  resume: [Kustomization, HelmRelease]
+  uninstall-without-hooks: [HelmRelease]
 {{- end -}}

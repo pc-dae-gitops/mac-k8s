@@ -1,5 +1,5 @@
 **Classification:** Internal
-**Document Status:** Draft v0.5
+**Document Status:** Draft v0.6
 **Review Status:** Unreviewed AI output
 
 # Claude orchestration server
@@ -297,6 +297,13 @@ its `checksum/config` annotation, and the chart renders the actions RBAC and adm
 
 - An unknown verb or kind, a kind a verb isn't valid for, a malformed `kinds` entry, or an `actions.deniedNamespaces`
   that leaves out one of the seven defaults, fails `helm template` and the server's startup, rather than being ignored.
+- `config.json` leaves out `actions.kinds` and `actions.allowed` while they are the chart's defaults, and the server
+  applies the same defaults itself, issue #183. The configuration repositories render the chart from `main` but run the
+  image at the `imageTag` they pin, and releases before 0.10.0 reject both keys, so this keeps an older pinned image
+  starting until someone sets one of them. Set them only once the pinned `imageTag` is 0.10.0 or later. A key a later
+  release adds to `config.actions` goes in the chart's `claude-orchestrator.newActionDefaults`, in `_helpers.tpl`, the
+  same way. `bin/ci-claude-orchestrator-compat.sh` loads the chart's rendered config with every release's server from
+  0.8.0, its `OLDEST_RELEASE`, below the current version; raise that once no configuration repository pins an older one.
 
 For example, to let the agent delete Flux-managed cert-manager Certificates, and turn `force` off:
 
@@ -421,6 +428,7 @@ The merge job and the server must never both merge, so switch one repository at 
 make test                      # pytest in a virtual environment
 ../../bin/ci-claude-orchestrator.sh   # everything CI runs: pytest, hadolint, the chart, the session and actions clients
 ../../bin/test/claude-orchestrator-admission-test.sh  # the actions' RBAC and admission policy, against envtest's API server
+../../bin/ci-claude-orchestrator-compat.sh   # every earlier release from 0.8.0 loads the config the chart renders
 ```
 
 ## AI Generation Disclosure
@@ -431,8 +439,8 @@ make test                      # pytest in a virtual environment
 | AI Model | Claude Opus 5.5 (`claude-opus-5-5`) |
 | AI Platform | Claude Code, through claude-code-action in GitHub Actions |
 | Human Accountable | Paul Carlton |
-| Date of Generation | 22 December 2026, updated 23, 26 and 27 December 2026 |
-| Document Status | Draft v0.5 |
+| Date of Generation | 22 December 2026, updated 23, 26, 27 and 28 December 2026 |
+| Document Status | Draft v0.6 |
 | Review Status | Unreviewed AI output |
 | Classification | Internal |
 | Intended Audience and Distribution Scope | The maintainers of pc-dae-gitops/mac-k8s and its configuration repositories |
@@ -454,4 +462,5 @@ make test                      # pytest in a virtual environment
 | IDR-010 | Issue #144, Claude orchestrator: nudge the agent when an alert issue is still firing after it answered, raised from #143 | Conversation | pc-dae-gitops/mac-k8s, the Claude agent | 27 December 2026 | Internal | The re-nudge rules, its limits and the cases its tests cover |
 | IDR-012 | Paul Carlton's comment on issue #144, asking for the orchestrator's rate limit to be configurable, by default once a minute | Conversation | pc-dae-gitops/mac-k8s, Paul Carlton | 27 December 2026 | Internal | The per-object rate limit's window and its default |
 | IDR-011 | `.github/actions/alert-issues/alert_issues.py` and `alerts/README.md` | Source code | pc-dae-gitops/mac-k8s | 27 December 2026 | Internal | The still firing comment's marker, its edits and which App posts it |
+| IDR-013 | Issue #183, "claude-orchestrator chart: don't render config keys an older pinned image rejects", raised from pc-dae-gitops/aws-eks-voters#320, and Paul Carlton's comment choosing both of its options | Conversation | pc-dae-gitops/mac-k8s, the Claude agent and Paul Carlton | 28 December 2026 | Internal | Why the 0.8.0 server rejected the chart's config, leaving default keys out of it, and the check against earlier releases |
 | IDR-005 | AI Training Data / General Knowledge | AI Training Data / General Knowledge | Anthropic | June 2026 | Public | GitHub's REST API, Kubernetes TokenReviews, RBAC, ValidatingAdmissionPolicy and CEL, Flux's reconcile annotations and Python's standard library |
