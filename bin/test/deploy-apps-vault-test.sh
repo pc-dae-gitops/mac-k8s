@@ -23,7 +23,9 @@ PATH="${HOME}/.local/bin:${PATH}"
 test_dir="$(mktemp -d "${TMPDIR:-/tmp}/deploy-apps-vault-test.XXXXXX")"
 vault_pid=""
 function cleanup() {
-  [[ -n "${vault_pid}" ]] && kill "${vault_pid}" 2>/dev/null || true
+  if [[ -n "${vault_pid}" ]]; then
+    kill "${vault_pid}" 2>/dev/null || true
+  fi
   rm -rf "${test_dir}"
 }
 trap cleanup EXIT
