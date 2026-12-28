@@ -7,7 +7,7 @@
 # node name regex and IP prefixes it gives the approver accept the kind nodes' requests and nothing else, and renders the
 # upstream chart with those values. For kube-state-metrics, issue #126, checks it exports Flux's gotk_resource_info, with
 # the labels the Flux readiness alerts need, for every Flux kind, and that the upstream chart renders the config, its
-# argument and the ClusterRole rules for those kinds. For Kyverno, issues #130 and #134, checks the upstream chart renders
+# argument and the ClusterRole rules for those kinds. For Kyverno, issues #130, #134 and #196, checks the upstream chart renders
 # the kind cluster's controller CPU requests and the cleanup, background and reports controllers' raised memory limits.
 # For kind-storage, issue #172, checks it renders only on a kind cluster, in local-path-storage, its image with and
 # without a mirror, that its ConfigMap has the script and storage classes, and that its Job's name changes when they do,
@@ -194,7 +194,7 @@ else
     fail "kube-state-metrics: helm template of the upstream chart ${repository} ${version}"
 fi
 
-# Kyverno's controller resources on a kind cluster, issues #130 and #134: the cleanup, background and reports
+# Kyverno's controller resources on a kind cluster, issues #130, #134 and #196: the cleanup, background and reports
 # controllers' memory limits are raised above their peaks, their memory requests aren't, and nothing is overridden
 # elsewhere
 kyverno="${CHARTS}/common/kyverno"
@@ -214,7 +214,7 @@ if helm template kyverno kyverno --repo "${repository}" --version "${version}" -
             .spec.template.spec.containers[0].resources.$2" "${work}/kyverno-upstream.yaml"
     }
     for expected in "cleanup-controller limits.memory 192Mi" "cleanup-controller requests.memory 64Mi" \
-        "cleanup-controller requests.cpu 25m" "background-controller limits.memory 192Mi" \
+        "cleanup-controller requests.cpu 25m" "background-controller limits.memory 256Mi" \
         "background-controller requests.memory 64Mi" "reports-controller limits.memory 192Mi" \
         "reports-controller requests.memory 64Mi" "reports-controller requests.cpu 25m" \
         "admission-controller requests.cpu 25m"; do
