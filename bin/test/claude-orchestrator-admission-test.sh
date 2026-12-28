@@ -9,9 +9,12 @@
 # - the same ServiceAccount, with kubectl, is refused everything else: a patch of a setting, a label or another
 #   annotation, a scale, a create, a delete of something nothing recreates, of a Secret, a PVC, a Kustomization or a
 #   Namespace, and anything in a denied namespace, so the policy holds even if the server's code gets it wrong
+# - with a config.actions.allowed of its own, issue #166, that adds a kind, a cert-manager Certificate, to delete, and
+#   turns suspend, resume and uninstall-without-hooks off, the RBAC and policy the chart renders from it let the new
+#   kind's delete through, and refuse what it turned off
 # Installs envtest with bin/ci-tools.sh. Needs helm, yq, openssl and python3 with the server's code.
 # Usage: bin/test/claude-orchestrator-admission-test.sh
-# Version: 1.1
+# Version: 1.2
 
 set -euo pipefail
 
@@ -118,6 +121,7 @@ CRD
     crd kustomize.toolkit.fluxcd.io v1 Kustomization kustomizations
     crd helm.toolkit.fluxcd.io v2 HelmRelease helmreleases
     crd source.toolkit.fluxcd.io v1 GitRepository gitrepositories
+    crd cert-manager.io v1 Certificate certificates
 } > "${work}/crds.yaml"
 k apply -f "${work}/crds.yaml" > /dev/null
 k wait --for condition=Established crd --all --timeout 60s > /dev/null
@@ -231,6 +235,23 @@ apiVersion: source.toolkit.fluxcd.io/v1
 kind: GitRepository
 metadata: {name: voters, namespace: voters}
 spec: {interval: 1m, url: "https://example.com/voters"}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: {name: web, namespace: voters, labels: {kustomize.toolkit.fluxcd.io/name: voters}}
+spec: {secretName: web-tls}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: web-2-abc, namespace: voters, ownerReferences: ${owner}}
+spec: {containers: [{name: web, image: "nginx:1.29"}]}
+---
+apiVersion: batch/v1
+kind: Job
+metadata: {name: report, namespace: voters, labels: {kustomize.toolkit.fluxcd.io/name: voters}}
+spec:
+  template:
+    spec: {restartPolicy: Never, containers: [{name: r, image: "busybox:1.37"}]}
 OBJECTS
 # Being deleted, held by Flux's finalizer, as a HelmRelease whose uninstall fails is
 k delete helmrelease stuck leaving -n voters --wait=false > /dev/null
@@ -398,6 +419,63 @@ refused "updating a Deployment" replace -f <(k get deployment web -n voters -o y
 k get pod lone -n voters > /dev/null 2>&1 || fail "the pod nothing recreates is gone"
 k get secret creds -n voters > /dev/null 2>&1 || fail "the Secret is gone"
 k get pvc data -n voters > /dev/null 2>&1 || fail "the PVC is gone"
+refused "deleting a Certificate, which the default config doesn't allow" delete certificate web -n voters --dry-run=server
+
+echo "--- a config.actions.allowed of its own, issue #166"
+cat > "${work}/custom.yaml" <<'VALUES'
+config:
+  actions:
+    enabled: true
+    kinds:
+      Certificate: {api: /apis/cert-manager.io/v1, plural: certificates, aliases: [cert]}
+    allowed:
+      restart: [Deployment]
+      delete: [Pod, Certificate]
+      suspend: []
+      resume: []
+      uninstall-without-hooks: null
+  repositories:
+    - repo: example/repository
+      namespace: claude-example-repository
+VALUES
+helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator -f "${work}/custom.yaml" |
+    yq 'select(.kind == "ClusterRole" or .kind == "ValidatingAdmissionPolicy")' > "${work}/custom-policy.yaml"
+k apply -f "${work}/custom-policy.yaml" > /dev/null || fail "the custom config's RBAC and admission policy don't apply"
+for _ in $(seq 20); do
+    [[ "$(k get validatingadmissionpolicy "${vap}" -o jsonpath='{.status.observedGeneration}')" == 2 ]] && break
+    sleep 0.5
+done
+type_errors="$(k get validatingadmissionpolicy "${vap}" -o jsonpath='{.status.typeChecking.expressionWarnings}')"
+[[ -z "${type_errors}" ]] || fail "the custom config's admission policy doesn't type check: ${type_errors}"
+# Wait for the new policy: a suspend, which it turned off, refused by the policy, as the RBAC still allows the patch
+effective=false
+for _ in $(seq 60); do
+    as_sa patch helmrelease otel -n voters --type merge -p '{"spec":{"suspend":true}}' --dry-run=server \
+        > "${work}/probe" 2>&1 || true
+    if grep -q "ValidatingAdmissionPolicy" "${work}/probe"; then
+        effective=true
+        break
+    fi
+    sleep 0.5
+done
+[[ "${effective}" == true ]] || fail "the custom config's admission policy never took effect"
+as_sa delete certificate web -n voters --dry-run=server > "${work}/out" 2>&1 ||
+    fail "deleting a Flux-labelled Certificate, which the custom config adds, was refused: $(head -c 300 "${work}/out")"
+as_sa delete pod web-2-abc -n voters --dry-run=server > "${work}/out" 2>&1 ||
+    fail "deleting an owned pod was refused: $(head -c 300 "${work}/out")"
+as_sa annotate kustomization voters -n voters --overwrite reconcile.fluxcd.io/requestedAt=custom --dry-run=server \
+    > "${work}/out" 2>&1 || fail "a reconcile, still on, was refused: $(head -c 300 "${work}/out")"
+as_sa patch deployment web -n voters --type merge --dry-run=server \
+    -p '{"spec":{"template":{"metadata":{"annotations":{"kubectl.kubernetes.io/restartedAt":"custom"}}}}}' \
+    > "${work}/out" 2>&1 || fail "a restart of a Deployment, still on, was refused: $(head -c 300 "${work}/out")"
+refused "a suspend, turned off" patch kustomization voters -n voters --type merge -p '{"spec":{"suspend":true}}'
+refused "a resume, turned off" patch helmrelease held -n voters --type merge -p '{"spec":{"suspend":false}}'
+refused "uninstall-without-hooks, turned off" patch helmrelease leaving -n voters --type merge \
+    -p '{"spec":{"uninstall":{"disableHooks":true}}}'
+refused "deleting a Job, no longer in delete" delete job report -n voters --wait=false
+refused "deleting a Flux-labelled Secret" delete secret creds -n voters --wait=false
+k get certificate web -n voters > /dev/null 2>&1 || fail "the Certificate is gone after a dry run"
+k get job report -n voters > /dev/null 2>&1 || fail "the Job is gone"
 
 if [[ "${failures}" -gt 0 ]]; then
     echo "${failures} check(s) failed" >&2

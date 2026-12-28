@@ -24,7 +24,7 @@ It runs no Claude itself. It uses its own GitHub App, `pc-dae-claude-orchestrato
 | ---- | ---------- |
 | `claude_orchestrator/orchestrator.py` | The poll: nudges, reruns and merges |
 | `claude_orchestrator/sessions.py` | The session store's API, its TokenReview check and its storage, and the actions API's route |
-| `claude_orchestrator/actions.py` | The recovery actions: their allowlist, checks, rate limits, notices and suspend reminders |
+| `claude_orchestrator/actions.py` | The recovery actions: their checks, rate limits, notices and suspend reminders. Which verbs are on, and for which kinds, is in `config.py`, from `config.actions.allowed` and `kinds` |
 | `claude_orchestrator/kube.py` | A small Kubernetes API client for the actions, with the server's own ServiceAccount token |
 | `claude_orchestrator/github.py` | A small GitHub REST client: the App's installation tokens, ETag conditional requests and pagination |
 | `claude_orchestrator/config.py` | Its configuration, the `config.json` the chart renders from its values |
@@ -189,6 +189,9 @@ things, never change their settings, which change through pull requests that hum
  "reason": "Stuck in CrashLoopBackOff after the database restarted, see the logs quoted on the issue"}
 ```
 
+These are the built-in verbs, and the kinds each is on for by default. `config.actions.allowed` and `kinds` can change
+which are on and for which kinds, see "Choosing the verbs and kinds".
+
 | Action | Kinds | What it does |
 | --- | --- | --- |
 | `restart` | Deployment, StatefulSet, DaemonSet | Sets the pod template's `kubectl.kubernetes.io/restartedAt` annotation, as `kubectl rollout restart`, and nothing else |
@@ -203,9 +206,10 @@ Everything else is refused:
 
 - any other action, e.g. `patch`, `apply`, `scale`, `edit` or `rollback`, and any field in the body other than the five
   above, so a request can never carry a patch: the server builds each patch from the action
-- any other kind: Secrets, ConfigMaps, PersistentVolumeClaims, PersistentVolumes, ServiceAccounts, RBAC, Namespaces,
-  CRDs and every cluster-scoped kind. Kustomizations and HelmReleases can't be deleted either, as deleting one
-  garbage-collects or uninstalls everything it manages, PVCs included
+- a verb that `config.actions.allowed` leaves off, or a kind it doesn't list for that verb
+- whatever the configuration says: Secrets, ConfigMaps, PersistentVolumeClaims, PersistentVolumes, ServiceAccounts,
+  RBAC, Namespaces, CRDs and every cluster-scoped kind. Kustomizations, HelmReleases and other Flux objects can't be
+  deleted either, as deleting one garbage-collects or uninstalls everything it manages, PVCs included
 - anything in `actions.deniedNamespaces`, by default `kube-system`, `kube-public`, `kube-node-lease`, `flux-system`,
   `vault`, `external-secrets` and `kyverno`, and always the server's own namespace and every repository's runner
   namespace
@@ -240,22 +244,60 @@ Its responses:
   issue #144. A resume counts only against the repository's limit, as it undoes the agent's own suspend and can't
   loop. A refusal, `429`, says when to try again. The older `actions.maxPerObjectPerHour: N` still works, as
   `maxPerObject: N` in a 60 minute window, but can't be set with the two newer values.
-- **Suspend reminders.** Each hour it lists the Kustomizations and HelmReleases with `claude-orchestrator/suspended-by`.
+- **Suspend reminders.** Each hour it lists the kinds `allowed.suspend` and `allowed.resume` name, by default
+  Kustomizations and HelmReleases, for those with `claude-orchestrator/suspended-by`.
   When one has been suspended longer than `actions.suspendReminderHours` (24), it posts a reminder on its issue, then
   again every 24 hours until it is resumed. The reminders it has posted are kept in `/data/state.json`.
-- **Least-privilege RBAC**, only with `actions.enabled`: `get` on the kinds above, `list` on Kustomizations and
-  HelmReleases, for the reminders, `patch` on the workloads and Flux kinds, and `delete` on the deletable kinds. No
-  Secrets, no `create` or `update`, no wildcards. `bin/ci-claude-orchestrator.sh` checks exactly that.
+- **Least-privilege RBAC**, only with `actions.enabled`, rendered from `config.actions.allowed`: `get` on each kind
+  it names, `list` on the kinds `suspend` and `resume` name, for the reminders, `patch` on the kinds the other verbs
+  name, and `delete` on the kinds `delete` names. No Secrets, no `create` or `update`, no wildcards.
+  `bin/ci-claude-orchestrator.sh` checks exactly that, for the defaults and a custom `allowed`.
 - **An admission policy.** RBAC can't limit which fields a patch changes, or which namespaces a ClusterRole reaches. So
   the chart adds a ValidatingAdmissionPolicy, `admissionPolicy.enabled: true` by default, that holds the server's
   ServiceAccount to the rule in the API server itself, whatever the server's code does. It refuses every create,
-  subresource, cluster-scoped request and request in a denied namespace. It allows a delete only of the deletable kinds
-  with a controller owner or Flux's labels, and an update only when it changes nothing but the restart, reconcile and
-  suspend fields above, or a HelmRelease's `spec.uninstall.disableHooks` to `true` when it is already being deleted,
+  subresource, cluster-scoped request and request in a denied namespace. It allows a delete only of the kinds
+  `allowed.delete` names, never a Secret, ConfigMap, PVC, PV, Namespace or ServiceAccount, with a controller owner or
+  Flux's labels, and an update only when it changes nothing but the restart, reconcile and
+  suspend fields above, for the kinds `allowed` names for each, or a HelmRelease's `spec.uninstall.disableHooks` to `true` when it is already being deleted,
   never labels, finalizers or owner references. It is a native Kubernetes policy, not a Kyverno
   one, so it holds even when Kyverno's webhook is down, and it needs Kubernetes 1.30 or later.
   `bin/test/claude-orchestrator-admission-test.sh` runs the server's actions, and a list of requests it must refuse,
   against a real API server with the chart's RBAC and policy.
+
+### Choosing the verbs and kinds
+
+Issue #166: the verbs and their checks are in the image, but which are on, and for which kinds, is configuration, so a
+reviewed values change, not a new image, widens or narrows them. A change to `config` rolls the server's pod, through
+its `checksum/config` annotation, and the chart renders the actions RBAC and admission policy from the same values.
+
+- `actions.kinds` maps each kind the actions may name to its API path, plural and short names, e.g.
+  `Certificate: {api: /apis/cert-manager.io/v1, plural: certificates, aliases: [cert]}`. The chart's defaults are the
+  13 kinds above, an entry adds a kind or replaces one.
+- `actions.allowed` maps each built-in verb to the kinds it is on for. A verb that is left out, `[]` or `null`, is off.
+  It can't add a verb, and each verb is only valid for some kinds, judged on the kind's API group and plural, never its
+  name, so renaming a kind can't widen a verb:
+
+  | Verb | Valid for |
+  | --- | --- |
+  | `restart` | Deployments, StatefulSets and DaemonSets, `apps/v1` |
+  | `delete` | Any namespaced kind but Secrets, ConfigMaps, PVCs, PVs, Namespaces, ServiceAccounts, nodes, resource quotas, limit ranges, the RBAC, admission, API extension, certificate, storage, `policy` and `kyverno.io` groups, and Flux objects |
+  | `reconcile`, `suspend`, `resume` | Flux objects, a `*.toolkit.fluxcd.io` group |
+  | `force`, `uninstall-without-hooks` | HelmReleases, `helm.toolkit.fluxcd.io` |
+
+- An unknown verb or kind, a kind a verb isn't valid for, a malformed `kinds` entry, or an `actions.deniedNamespaces`
+  that leaves out one of the seven defaults, fails `helm template` and the server's startup, rather than being ignored.
+
+For example, to let the agent delete Flux-managed cert-manager Certificates, and turn `force` off:
+
+```yaml
+config:
+  actions:
+    kinds:
+      Certificate: {api: /apis/cert-manager.io/v1, plural: certificates, aliases: [cert]}
+    allowed:
+      delete: [Pod, Job, ReplicaSet, Deployment, StatefulSet, DaemonSet, Service, Certificate]
+      force: null
+```
 
 ### Turning it on
 
@@ -280,7 +322,9 @@ The chart's `config` values become `/etc/claude-orchestrator/config.json`. The m
 | `queuedRerunMinutes` | `10` | How long the agent's run for an unanswered comment can have a job queued before it is cancelled and rerun. `0` turns it off |
 | `alertLabel`, `alertRenudgeMinutes`, `alertRenudgeMax` | `alert`, `60`, `3` | Alert issues still firing this long after the agent answered are nudged, up to this many times per issue, then a notice asks a human to look. `alertRenudgeMax: 0` turns it off |
 | `actions.enabled`, `actions.dryRun` | `false`, `true` | The recovery actions API, and whether it only says what it would do |
-| `actions.deniedNamespaces` | the system's, Flux's, Vault's, External Secrets' and Kyverno's | Namespaces it never acts in, as well as its own and the runners' |
+| `actions.deniedNamespaces` | the system's, Flux's, Vault's, External Secrets' and Kyverno's | Namespaces it never acts in, as well as its own and the runners'. A list of your own must still name the seven defaults |
+| `actions.kinds` | the 13 kinds above | Each kind the actions may name: `{api, plural, aliases}` |
+| `actions.allowed` | the table above | Each built-in verb that is on, and the kinds it is on for |
 | `actions.maxPerHour` | `10` | Its rate limit per repository, actions an hour |
 | `actions.maxPerObject`, `actions.perObjectWindowMinutes` | `1`, `1` | Its rate limit per object: this many actions in this many minutes, once a minute by default |
 | `actions.suspendReminderHours` | `24` | How long a suspend lasts before a reminder on its issue |

@@ -19,6 +19,10 @@ builds every patch itself from the action, never from the request, and only thes
              a metadata.deletionTimestamp, whose Ready condition's reason is UninstallFailed, e.g. a pre-delete hook
              that can't run. It changes how an object already being deleted is removed, never what is still live
 
+Those are the defaults. Which of these verbs are on, and for which kinds, comes from config.actions.allowed and kinds,
+issue #166, within what each verb is valid for, config.valid_for: the configuration can narrow or widen them, but can't
+add a verb, so Secrets, PVCs and settings stay out of reach whatever it says.
+
 The request is authorised as the session store's are, a runner's projected token, a TokenReview and the repository its
 namespace maps to, and the issue or pull request must be open. Every request is logged, and every action taken, or in a
 dry run that would be, posts a notice on the issue or pull request. The chart's RBAC and ValidatingAdmissionPolicy
@@ -31,10 +35,9 @@ import re
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass
 from typing import Callable, Deque, Dict, List, Optional, Tuple
 
-from .config import NAMESPACE, Config, Repository
+from .config import NAMESPACE, VERBS, Config, Kind, Repository
 from .github import GitHub, GitHubError
 from .kube import Kube, KubeError
 from .orchestrator import MARKER, iso, parse_time, read_runner_prefix
@@ -53,46 +56,10 @@ FIELDS = {"action", "kind", "namespace", "name", "reason"}
 MAX_REASON = 1000
 
 
-@dataclass(frozen=True)
-class Kind:
-    kind: str
-    api: str  # the API group's path, e.g. /apis/apps/v1
-    plural: str
+# Which verbs are on, and for which kinds, is configuration, config.actions.allowed and kinds, issue #166. The verbs
+# themselves, and their checks, are here: the configuration can't add one
+__all__ = ["Actions", "Kind", "RateLimiter", "Refused", "VERBS"]
 
-    def path(self, namespace: str, name: str = "") -> str:
-        return f"{self.api}/namespaces/{namespace}/{self.plural}" + (f"/{name}" if name else "")
-
-
-_KINDS = [
-    (Kind("Deployment", "/apis/apps/v1", "deployments"), ("deploy",)),
-    (Kind("StatefulSet", "/apis/apps/v1", "statefulsets"), ("sts",)),
-    (Kind("DaemonSet", "/apis/apps/v1", "daemonsets"), ("ds",)),
-    (Kind("ReplicaSet", "/apis/apps/v1", "replicasets"), ("rs",)),
-    (Kind("Pod", "/api/v1", "pods"), ("po",)),
-    (Kind("Service", "/api/v1", "services"), ("svc",)),
-    (Kind("Job", "/apis/batch/v1", "jobs"), ()),
-    (Kind("Kustomization", "/apis/kustomize.toolkit.fluxcd.io/v1", "kustomizations"), ("ks",)),
-    (Kind("HelmRelease", "/apis/helm.toolkit.fluxcd.io/v2", "helmreleases"), ("hr",)),
-    (Kind("GitRepository", "/apis/source.toolkit.fluxcd.io/v1", "gitrepositories"), ("gitrepo",)),
-    (Kind("OCIRepository", "/apis/source.toolkit.fluxcd.io/v1", "ocirepositories"), ("ocirepo",)),
-    (Kind("HelmRepository", "/apis/source.toolkit.fluxcd.io/v1", "helmrepositories"), ("helmrepo",)),
-    (Kind("HelmChart", "/apis/source.toolkit.fluxcd.io/v1", "helmcharts"), ("hc",)),
-]
-# Each kind by its name, plural and short name, lower case
-KINDS: Dict[str, Kind] = {}
-for _kind, _aliases in _KINDS:
-    for _alias in (_kind.kind.lower(), _kind.plural, *_aliases):
-        KINDS[_alias] = _kind
-
-ACTIONS: Dict[str, Tuple[str, ...]] = {
-    "restart": ("Deployment", "StatefulSet", "DaemonSet"),
-    "delete": ("Pod", "Job", "ReplicaSet", "Deployment", "StatefulSet", "DaemonSet", "Service"),
-    "reconcile": ("Kustomization", "HelmRelease", "GitRepository", "OCIRepository", "HelmRepository", "HelmChart"),
-    "force": ("HelmRelease",),
-    "suspend": ("Kustomization", "HelmRelease"),
-    "resume": ("Kustomization", "HelmRelease"),
-    "uninstall-without-hooks": ("HelmRelease",),
-}
 PAST = {"restart": "restarted", "delete": "deleted", "reconcile": "asked Flux to reconcile",
         "force": "asked Flux to force a reinstall of", "suspend": "suspended", "resume": "resumed",
         "uninstall-without-hooks": "set spec.uninstall.disableHooks and asked Flux to retry the uninstall of"}
@@ -203,12 +170,14 @@ class Actions:
             if not isinstance(request.get(key), str):
                 raise Refused(400, f"{key} is required, a string")
         action = request["action"].lower()
-        if action not in ACTIONS:
-            raise Refused(400, f"{request['action']!r} isn't an action, only {', '.join(ACTIONS)}: anything else, and "
-                               "any change to an object's settings, goes through a pull request")
-        kind = KINDS.get(request["kind"].lower().split(".", 1)[0])
-        if not kind or kind.kind not in ACTIONS[action]:
-            raise Refused(400, f"{action} isn't allowed for {request['kind']}, only {', '.join(ACTIONS[action])}")
+        allowed = self.settings.allowed
+        if action not in allowed:
+            why = "isn't turned on on this server, config.actions.allowed" if action in VERBS else "isn't an action"
+            raise Refused(400, f"{request['action']!r} {why}, only {', '.join(allowed) or 'none'}: anything else, "
+                               "and any change to an object's settings, goes through a pull request")
+        kind = self.settings.lookup(request["kind"])
+        if not kind or kind.kind not in allowed[action]:
+            raise Refused(400, f"{action} isn't allowed for {request['kind']}, only {', '.join(allowed[action])}")
         if not NAMESPACE.match(request["namespace"]):
             raise Refused(400, "namespace isn't a namespace name")
         if not NAME.match(request["name"]):
@@ -392,7 +361,9 @@ class Actions:
         now = self.clock()
         reminded = []
         live = set()
-        for kind in (KINDS["kustomization"], KINDS["helmrelease"]):
+        # The kinds the agent may suspend or resume, so it is reminded about what it suspended while it can resume it
+        names = dict.fromkeys(self.settings.allowed.get("suspend", ()) + self.settings.allowed.get("resume", ()))
+        for kind in (self.settings.kinds[name] for name in names):
             try:
                 items = (self.kube.get(f"{kind.api}/{kind.plural}") or {}).get("items") or []
             except KubeError as e:

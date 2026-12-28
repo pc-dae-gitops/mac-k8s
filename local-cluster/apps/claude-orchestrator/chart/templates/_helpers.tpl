@@ -41,6 +41,16 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- fail (printf "config.repositories: %s has no namespace" $r.repo) -}}
 {{- end -}}
 {{- end -}}
+{{- $actions := $config.actions | default dict -}}
+{{- if hasKey $actions "deniedNamespaces" -}}
+{{- range (splitList " " (include "claude-orchestrator.mandatoryDeniedNamespaces" $)) -}}
+{{- if not (has . ($actions.deniedNamespaces | default list)) -}}
+{{- fail (printf "config.actions.deniedNamespaces doesn't name %s, which is always denied, list %s as well as any others" . (include "claude-orchestrator.mandatoryDeniedNamespaces" $)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- /* Checks config.actions.allowed, as the server does at startup, issue #166 */ -}}
+{{- $_ := include "claude-orchestrator.actionsPlan" . -}}
 {{- $_ := set $config "dataDir" "/data" -}}
 {{- $_ := set $config "listenPort" (int .Values.service.port) -}}
 {{- toPrettyJson $config -}}
@@ -66,4 +76,110 @@ no quotes */ -}}
 
 {{- define "claude-orchestrator.actionsEnabled" -}}
 {{- if and .Values.config.actions .Values.config.actions.enabled -}}true{{- end -}}
+{{- end -}}
+
+{{- /* The namespaces config.actions.deniedNamespaces must always name, as the server's MANDATORY_DENIED_NAMESPACES,
+issue #166 */ -}}
+{{- define "claude-orchestrator.mandatoryDeniedNamespaces" -}}
+kube-system kube-public kube-node-lease flux-system vault external-secrets kyverno
+{{- end -}}
+
+{{- /* Whether verb may be on for a kind of group and plural: "" when it may, else why not. The server's
+config.valid_for is the same rule, on the kind's group and plural, never its name, issue #166. Takes a dict of verb,
+group, plural */ -}}
+{{- define "claude-orchestrator.validFor" -}}
+{{- $flux := regexMatch "^[a-z0-9-]+\\.toolkit\\.fluxcd\\.io$" .group -}}
+{{- $resource := printf "%s/%s" .group .plural -}}
+{{- if eq .verb "restart" -}}
+{{- if not (and (eq .group "apps") (has .plural (list "deployments" "statefulsets" "daemonsets"))) -}}
+restart is only for a Deployment, StatefulSet or DaemonSet, apps/v1
+{{- end -}}
+{{- else if eq .verb "delete" -}}
+{{- $undeletable := list "/secrets" "/configmaps" "/persistentvolumeclaims" "/persistentvolumes" "/namespaces" "/serviceaccounts" "/nodes" "/resourcequotas" "/limitranges" -}}
+{{- $groups := list "rbac.authorization.k8s.io" "admissionregistration.k8s.io" "apiextensions.k8s.io" "apiregistration.k8s.io" "authentication.k8s.io" "authorization.k8s.io" "certificates.k8s.io" "storage.k8s.io" "policy" "kyverno.io" -}}
+{{- if or (has $resource $undeletable) (has .group $groups) $flux -}}
+delete is never for a Secret, ConfigMap, PVC, PV, Namespace, ServiceAccount, RBAC, admission, storage or policy object, or a Flux object
+{{- end -}}
+{{- else if has .verb (list "reconcile" "suspend" "resume") -}}
+{{- if not $flux -}}
+{{ .verb }} is only for a Flux object, a *.toolkit.fluxcd.io kind
+{{- end -}}
+{{- else if has .verb (list "force" "uninstall-without-hooks") -}}
+{{- if not (and (eq .group "helm.toolkit.fluxcd.io") (eq .plural "helmreleases")) -}}
+{{ .verb }} is only for a HelmRelease, helm.toolkit.fluxcd.io
+{{- end -}}
+{{- else -}}
+{{ .verb }} isn't a built-in verb, only restart, delete, reconcile, force, suspend, resume and uninstall-without-hooks
+{{- end -}}
+{{- end -}}
+
+{{- /* config.actions.allowed, checked, as JSON: {"verbs": {verb: ["group/plural", ...]}, "rules": [{"group",
+"plural", "verbs"}]}, the resources each verb that is on is for, and the actions RBAC's rules, issue #166. Fails on an
+unknown verb or kind, or a kind a verb isn't valid for, as the server would at startup */ -}}
+{{- define "claude-orchestrator.actionsPlan" -}}
+{{- $actions := .Values.config.actions | default dict -}}
+{{- $kinds := $actions.kinds | default dict -}}
+{{- $verbs := dict -}}
+{{- $rbac := dict -}}
+{{- range $verb, $names := ($actions.allowed | default dict) -}}
+{{- $resources := list -}}
+{{- range $name := ($names | default list) -}}
+{{- $kind := get $kinds $name -}}
+{{- if not $kind -}}
+{{- fail (printf "config.actions.allowed.%s: %s isn't in config.actions.kinds, add its api and plural there" $verb $name) -}}
+{{- end -}}
+{{- if not (regexMatch "^/api/v1$|^/apis/[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?/v[0-9]+((alpha|beta)[0-9]+)?$" (toString $kind.api)) -}}
+{{- fail (printf "config.actions.kinds.%s.api %v isn't an API path, /api/v1 or /apis/<group>/<version>" $name $kind.api) -}}
+{{- end -}}
+{{- if not (regexMatch "^[a-z][a-z0-9]{0,62}$" (toString $kind.plural)) -}}
+{{- fail (printf "config.actions.kinds.%s.plural %v isn't a resource's plural" $name $kind.plural) -}}
+{{- end -}}
+{{- $group := "" -}}
+{{- if ne $kind.api "/api/v1" -}}
+{{- $group = index (splitList "/" $kind.api) 2 -}}
+{{- end -}}
+{{- $why := include "claude-orchestrator.validFor" (dict "verb" $verb "group" $group "plural" $kind.plural) -}}
+{{- if $why -}}
+{{- fail (printf "config.actions.allowed.%s: %s (%s/%s) isn't valid: %s" $verb $name $group $kind.plural $why) -}}
+{{- end -}}
+{{- $resource := printf "%s/%s" $group $kind.plural -}}
+{{- $resources = append $resources $resource -}}
+{{- $rule := get $rbac $resource | default (dict "group" $group "plural" $kind.plural "verbs" (list "get")) -}}
+{{- if eq $verb "delete" -}}
+{{- $_ := set $rule "verbs" (append $rule.verbs "delete") -}}
+{{- else -}}
+{{- $_ := set $rule "verbs" (append $rule.verbs "patch") -}}
+{{- end -}}
+{{- if has $verb (list "suspend" "resume") -}}
+{{- /* The suspend reminders list what the agent suspended */ -}}
+{{- $_ := set $rule "verbs" (append $rule.verbs "list") -}}
+{{- end -}}
+{{- $_ := set $rbac $resource $rule -}}
+{{- end -}}
+{{- if $resources -}}
+{{- $_ := set $verbs $verb ($resources | uniq) -}}
+{{- end -}}
+{{- end -}}
+{{- $rules := list -}}
+{{- range $resource := (keys $rbac | sortAlpha) -}}
+{{- $rule := get $rbac $resource -}}
+{{- $rules = append $rules (dict "group" $rule.group "plural" $rule.plural "verbs" ($rule.verbs | uniq | sortAlpha)) -}}
+{{- end -}}
+{{- toJson (dict "verbs" $verbs "rules" $rules) -}}
+{{- end -}}
+
+{{- /* A CEL test that variables.resource is one of the resources of the verbs given, from actionsPlan: "false" when
+there are none. Takes a dict of plan, the parsed actionsPlan, and verbs, a list */ -}}
+{{- define "claude-orchestrator.resourceIn" -}}
+{{- $resources := list -}}
+{{- range $verb := .verbs -}}
+{{- range (get $.plan.verbs $verb | default list) -}}
+{{- $resources = append $resources (printf "'%s'" .) -}}
+{{- end -}}
+{{- end -}}
+{{- if $resources -}}
+variables.resource in [{{ join ", " ($resources | uniq | sortAlpha) }}]
+{{- else -}}
+false
+{{- end -}}
 {{- end -}}
