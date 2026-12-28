@@ -12,7 +12,8 @@ Each poll, for every open issue with the agent's label and every open pull reque
 - for a repository with merge on, a pull request from the agent's branches approved by a human with write access:
   what the merge job in claude-agent.yaml did, wait for the agent's runs on it and the issues it closes, wait for every
   workflow run on the approved commit, rerunning transient failures, not merge when the base branch has changed an image
-  version file the pull request also changes since its merge base, asking the agent to rebase, issue #182, merge with
+  version file the pull request also changes since its merge base, issue #182, or a file or component, by the
+  repository's componentsFile, it also changes, issue #189, asking the agent to rebase, merge with
   the approved commit as the head, watch the runs on the default branch, raising an issue for the agent when one fails,
   and report the merge on the issues the closed issues were raised from
 - a pull request from the agent's branches that conflicts with its base branch, and has no agent run going for it: a
@@ -29,6 +30,7 @@ claude-agent.yaml's authorise ignores every other comment of the orchestrator's 
 the merges in progress are kept in the state file on the volume, so a restart carries on.
 """
 
+import base64
 import fnmatch
 import json
 import logging
@@ -993,21 +995,26 @@ class Orchestrator:
             log.info("%s: not merging #%s, it is managed by another cluster's server now", repo, number)
             return
         try:
-            stale = self.stale_versions(gh, m)
-        except (GitHubError, KeyError, TypeError) as e:
-            # Not merged on version checks that may be stale, looked at again next merge poll, issue #182
+            stale = self.stale_base(gh, m)
+        except (GitHubError, KeyError, TypeError, ValueError) as e:
+            # Not merged on checks that may be stale, looked at again next merge poll, issues #182 and #189
             if self.clock() < self.give_up_at(m):
                 log.warning("%s#%s: couldn't compare %s with its base branch, looking again next poll: %s",
                             repo, number, sha, e)
                 return
             self.comment(gh, repo, number, "merge",
                          f"Approved by @{m['approver']}, but it wasn't merged, as the orchestration server couldn't "
-                         f"compare {sha} with its base branch, to check its image versions weren't released there "
-                         f"since its checks ran:\n\n```\n{e}\n```\n\nApprove it again, or merge it yourself.")
+                         f"compare {sha} with its base branch, to check the base hasn't released its image versions, "
+                         f"or changed the files or components it changes, since its checks ran:\n\n```\n{e}\n```\n\n"
+                         f"Approve it again, or merge it yourself.")
             m.update(phase="failed", timed_out=False)
             return
-        if stale:
-            self.report_stale_versions(gh, m, *stale)
+        if stale and stale["versions"]:
+            self.report_stale_versions(gh, m, stale["base_ref"], stale["base_sha"], stale["versions"])
+            m.update(phase="failed", timed_out=False)
+            return
+        if stale and (stale["files"] or stale["components"]):
+            self.report_stale_base(gh, m, stale)
             m.update(phase="failed", timed_out=False)
             return
         try:
@@ -1031,15 +1038,49 @@ class Orchestrator:
         if self.config.dry_run:
             m["phase"] = "done"
 
-    def stale_versions(self, gh: GitHub, m: Dict) -> Optional[tuple]:
-        """The image version files, the repository's versionFiles, that both the pull request and its base branch have
-        changed since the pull request's merge base, issue #182, as (base branch, base head, files), or None. Its checks
-        ran against a base without the base's release, so they can pass on a version the base has already released,
-        and GitHub reports it mergeable when both sides changed the file to the same text. Raises GitHubError when it
-        can't tell."""
+    def components(self, gh: GitHub, repo: str, path: str, ref: str) -> Dict[str, List["re.Pattern"]]:
+        """The repository's components, issue #189, from its componentsFile at ref: {"components": {name: regex or
+        [regex, ...]}}, Python regular expressions searched for in each changed file's path, as bin/ci-changes.sh's
+        grep -E. {} when the file isn't there. Raises ValueError when it isn't valid, so a broken file doesn't quietly
+        turn the check off."""
+        if not path:
+            return {}
+        try:
+            content = gh.get(f"/repos/{repo}/contents/{urllib.parse.quote(path)}", {"ref": ref})
+        except GitHubError as e:
+            if e.status == 404:
+                return {}
+            raise
+        try:
+            data = json.loads(base64.b64decode((content or {}).get("content") or "").decode())
+        except (ValueError, UnicodeDecodeError) as e:
+            raise ValueError(f"{path} at {ref} isn't JSON: {e}") from e
+        groups = data.get("components") if isinstance(data, dict) else None
+        if not isinstance(groups, dict):
+            raise ValueError(f"{path} at {ref} has no components object")
+        result: Dict[str, List[re.Pattern]] = {}
+        for name, patterns in groups.items():
+            patterns = [patterns] if isinstance(patterns, str) else patterns
+            if not isinstance(patterns, list) or not patterns or not all(isinstance(x, str) and x for x in patterns):
+                raise ValueError(f"{path}'s component {name} must be a regular expression or a list of them")
+            try:
+                result[name] = [re.compile(x) for x in patterns]
+            except re.error as e:
+                raise ValueError(f"{path}'s component {name} has an invalid regular expression: {e}") from e
+        return result
+
+    def stale_base(self, gh: GitHub, m: Dict) -> Optional[Dict]:
+        """What both the pull request and its base branch have changed since the pull request's merge base, or None
+        when the base hasn't moved on: {base_ref, base_sha, versions, files, components}. versions, issue #182, are
+        the repository's versionFiles both changed: its version checks ran against a base without the base's release,
+        and GitHub reports it mergeable when both sides changed the file to the same text. files and components, issue
+        #189, are the files both changed, and the components, from its componentsFile, whose files both changed: its
+        checks ran on code without the base's change to them, so each side can pass alone and the combination fail.
+        Raises GitHubError when it can't tell, ValueError when the componentsFile isn't valid."""
         repository = self.config.repository(m["repo"])
         patterns = repository.version_files if repository else []
-        if not patterns:
+        components_file = repository.components_file if repository else ""
+        if not patterns and not components_file:
             return None
         repo, number, sha = m["repo"], m["number"], m["sha"]
         pull = gh.get(f"/repos/{repo}/pulls/{number}")
@@ -1048,19 +1089,58 @@ class Orchestrator:
         compare = gh.get(f"/repos/{repo}/compare/{sha}...{urllib.parse.quote(base_ref, safe='/')}")
         if not compare.get("ahead_by"):
             return None
+        base_files = {f.get("filename", "") for f in compare.get("files") or []} - {""}
+        if not base_files:
+            return None
+        pull_files = {f.get("filename", "") for f in gh.paginate(f"/repos/{repo}/pulls/{number}/files")} - {""}
 
-        def versions(files: List[str]) -> set:
+        def versions(files: set) -> set:
             return {f for f in files if any(fnmatch.fnmatchcase(f, p) for p in patterns)}
 
-        released = versions([f.get("filename", "") for f in compare.get("files") or []])
-        if not released:
-            return None
-        changed = versions([f.get("filename", "") for f in gh.paginate(f"/repos/{repo}/pulls/{number}/files")])
-        both = sorted(released & changed)
-        if not both:
+        both_files: List[str] = []
+        both_components: Dict[str, tuple] = {}
+        if components_file:
+            both_files = sorted(base_files & pull_files)
+            for name, regexes in self.components(gh, repo, components_file, base_ref).items():
+                def matching(files: set) -> List[str]:
+                    return sorted(f for f in files if any(r.search(f) for r in regexes))
+                on_base, on_pull = matching(base_files), matching(pull_files)
+                if on_base and on_pull:
+                    both_components[name] = (on_base, on_pull)
+        both_versions = sorted(versions(base_files) & versions(pull_files)) if patterns else []
+        if not (both_versions or both_files or both_components):
             return None
         base_sha = ((compare.get("commits") or [{}])[-1] or {}).get("sha", "")
-        return base_ref, base_sha, both
+        return {"base_ref": base_ref, "base_sha": base_sha, "versions": both_versions, "files": both_files,
+                "components": both_components}
+
+    def report_stale_base(self, gh: GitHub, m: Dict, stale: Dict) -> None:
+        """Asks the agent to rebase, so its checks run again on the combined code, once per approved commit, issue
+        #189."""
+        base_ref, base_sha = stale["base_ref"], stale["base_sha"]
+
+        def files(names: List[str], limit: int = 10) -> str:
+            shown = ", ".join(f"`{f}`" for f in names[:limit])
+            return shown + (f" and {len(names) - limit} more" if len(names) > limit else "")
+
+        lines = []
+        if stale["files"]:
+            lines.append(f"- files both changed: {files(stale['files'])}")
+        for name, (on_base, on_pull) in sorted(stale["components"].items()):
+            lines.append(f"- component `{name}`: `{base_ref}` changed {files(on_base)}, this pull request "
+                         f"changes {files(on_pull)}")
+        at = f" at {base_sha[:12]}" if base_sha else ""
+        text = (f"@{m['approver']} approved {m['sha']}, but it wasn't merged, as `{base_ref}`{at} has changed "
+                f"what this pull request changes since its merge base:\n\n" + "\n".join(lines) + "\n\n"
+                f"Its checks ran on code without `{base_ref}`'s changes, so each can pass alone and the combination "
+                f"fail on `{base_ref}`.\n")
+        what = sorted(stale["components"]) or stale["files"][:3]
+        self.comment(gh, m["repo"], m["number"], f"nudge merge-base {m['sha']}",
+                     f"{text}\nFetch, rebase the branch on `origin/{base_ref}`, resolve anything that no longer fits "
+                     f"together, raise any image version again from `{base_ref}`'s, build and test again, push it "
+                     f"with `push-branch --rebased`, and wait for its checks. A human then approves again.",
+                     f"nudge {m['repo']}#{m['number']} to rebase, {base_ref} changed {', '.join(what)}")
+        self.note_issues(gh, m, text)
 
     def report_stale_versions(self, gh: GitHub, m: Dict, base_ref: str, base_sha: str, files: List[str]) -> None:
         """Asks the agent to rebase and raise the versions again, once per approved commit, issue #182."""

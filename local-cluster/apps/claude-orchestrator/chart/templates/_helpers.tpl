@@ -224,4 +224,5 @@ allowed:
   suspend: [Kustomization, HelmRelease]
   resume: [Kustomization, HelmRelease]
   uninstall-without-hooks: [HelmRelease]
+  delete-custom-resources: [HelmRelease]
 {{- end -}}
