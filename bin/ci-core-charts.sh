@@ -5,9 +5,10 @@
 # kubelet-csr-approver chart, issue #109, checks it renders only on a kind cluster whose kubelet serving certificates are
 # signed by the cluster CA, kindCluster true and kubeletInsecureTLS false, its image with and without a mirror, that the
 # node name regex and IP prefixes it gives the approver accept the kind nodes' requests and nothing else, and renders the
-# upstream chart with those values. For kube-state-metrics, issue #126, checks it exports Flux's gotk_resource_info, with
-# the labels the Flux readiness alerts need, for every Flux kind, and that the upstream chart renders the config, its
-# argument and the ClusterRole rules for those kinds. For Kyverno, issues #130, #134 and #196, checks the upstream chart renders
+# upstream chart with those values. For kube-state-metrics, issues #126 and #218, checks it exports Flux's
+# gotk_resource_info, with the labels the Flux readiness alerts need, for every Flux kind, and External Secrets'
+# externalsecrets_resource_info, with the labels the ExternalSecretNotReady alert needs, for ExternalSecret and
+# PushSecret, and that the upstream chart renders the config, its argument and the ClusterRole rules for those kinds. For Kyverno, issues #130, #134 and #196, checks the upstream chart renders
 # the kind cluster's controller CPU requests and the cleanup, background and reports controllers' raised memory limits.
 # For kind-storage, issue #172, checks it renders only on a kind cluster, in local-path-storage, its image with and
 # without a mirror, that its ConfigMap has the script and storage classes, and that its Job's name changes when they do,
@@ -175,6 +176,27 @@ for kind in GitRepository OCIRepository HelmRepository HelmChart Bucket Kustomiz
         >/dev/null 2>&1 || fail "kube-state-metrics ${kind}: no ClusterRole rule to list and watch ${plural}.${group}"
 done
 
+# kube-state-metrics' External Secrets externalsecrets_resource_info, issue #218, for the ExternalSecretNotReady alert
+for kind in ExternalSecret PushSecret; do
+    resource="$(KIND="${kind}" yq '.customResourceState.config.spec.resources[] |
+        select(.groupVersionKind.kind == strenv(KIND))' "${work}/ksm-values.yaml")"
+    [[ -n "${resource}" ]] || { fail "kube-state-metrics: no custom resource state for ${kind}"; continue; }
+    group="$(yq '.groupVersionKind.group' <<<"${resource}")"
+    [[ "${group}" == "external-secrets.io" ]] || fail "kube-state-metrics ${kind}: group ${group}"
+    [[ "$(yq '.metricNamePrefix + "_" + .metrics[0].name' <<<"${resource}")" == "externalsecrets_resource_info" ]] ||
+        fail "kube-state-metrics ${kind}: metric isn't externalsecrets_resource_info"
+    [[ "$(yq '.metrics[0].each.type' <<<"${resource}")" == "Info" ]] || fail "kube-state-metrics ${kind}: not an Info metric"
+    labels="$(yq -o json -I0 '[.metrics[0].each.info.labelsFromPath, .metrics[0].labelsFromPath] | .[0] * .[1]' \
+        <<<"${resource}")"
+    expected='{"name":["metadata","name"],"exported_namespace":["metadata","namespace"],"ready":["status","conditions","[type=Ready]","status"],"reason":["status","conditions","[type=Ready]","reason"]}'
+    [[ "$(jq -cS . <<<"${labels}")" == "$(jq -cS . <<<"${expected}")" ]] ||
+        fail "kube-state-metrics ${kind}: labels ${labels}, expected ${expected}"
+    plural="$(KIND="${kind}" yq '.externalSecretsResources[] | select(.kind == strenv(KIND)) | .plural' "${ksm}/values.yaml")"
+    GROUP="${group}" PLURAL="${plural}" yq -e '.rbac.extraRules[] | select((.apiGroups[] == strenv(GROUP)) and
+        (.resources[] == strenv(PLURAL)) and (.verbs | contains(["list", "watch"])))' "${work}/ksm-values.yaml" \
+        >/dev/null 2>&1 || fail "kube-state-metrics ${kind}: no ClusterRole rule to list and watch ${plural}.${group}"
+done
+
 # The upstream chart, with the values the HelmRelease gives it, at the version it pins
 repository="$(helm template addon "${ksm}" "${kind_values[@]}" | yq 'select(.kind == "HelmRepository") | .spec.url')"
 version="$(yq '.spec.chart.spec.version' "${work}/ksm-release.yaml")"
@@ -188,6 +210,12 @@ if helm template kube-state-metrics kube-state-metrics --repo "${repository}" --
     [[ "$(yq '[.spec.resources[] | select(.metricNamePrefix == "gotk")] | length' "${work}/ksm-crs.yaml")" -eq \
         "$(yq '.fluxResources | length' "${ksm}/values.yaml")" ]] ||
         fail "kube-state-metrics upstream chart: the ConfigMap doesn't hold a resource for every Flux kind"
+    [[ "$(yq '[.spec.resources[] | select(.metricNamePrefix == "externalsecrets")] | length' "${work}/ksm-crs.yaml")" -eq \
+        "$(yq '.externalSecretsResources | length' "${ksm}/values.yaml")" ]] ||
+        fail "kube-state-metrics upstream chart: the ConfigMap doesn't hold a resource for every External Secrets kind"
+    yq -e 'select(.kind == "ClusterRole") | .rules[] | select(.apiGroups[] == "external-secrets.io") |
+        select(.resources[] == "pushsecrets")' "${work}/ksm-upstream.yaml" >/dev/null 2>&1 ||
+        fail "kube-state-metrics upstream chart: no External Secrets ClusterRole rule"
     yq -e 'select(.kind == "ClusterRole") | .rules[] | select(.apiGroups[] == "kustomize.toolkit.fluxcd.io")' \
         "${work}/ksm-upstream.yaml" >/dev/null 2>&1 || fail "kube-state-metrics upstream chart: no Flux ClusterRole rule"
 else
