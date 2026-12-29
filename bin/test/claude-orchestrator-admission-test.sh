@@ -6,8 +6,8 @@
 # - the server's own code, claude_orchestrator.actions, makes each action as the orchestrator's ServiceAccount, and the
 #   API server lets each through: restart, delete, reconcile, force, suspend, resume and uninstall-without-hooks, on a
 #   HelmRelease being deleted whose uninstall failed, issue #161, also one without spec.uninstall, to which the API
-#   server adds the HelmRelease CRD's deletionPropagation default, issue #198, and delete-custom-resources, its own
-#   custom resources, issue #163
+#   server adds the HelmRelease CRD's deletionPropagation default, issue #198, refused while dry runs of deletes show
+#   its custom resources are still there, issue #164, and delete-custom-resources, its own custom resources, issue #163
 # - the same ServiceAccount, with kubectl, is refused everything else: a patch of a setting, a label or another
 #   annotation, a scale, a create, a delete of something nothing recreates, of a Secret, a PVC, a Kustomization or a
 #   Namespace, of a custom resource that isn't a Helm release's, and anything in a denied namespace, so the policy holds
@@ -17,7 +17,7 @@
 #   kind's delete through, and refuse what it turned off, delete-custom-resources' deletes too
 # Installs envtest with bin/ci-tools.sh. Needs helm, yq, openssl and python3 with the server's code.
 # Usage: bin/test/claude-orchestrator-admission-test.sh
-# Version: 1.4
+# Version: 1.5
 
 set -euo pipefail
 
@@ -386,7 +386,11 @@ for action, kind, namespace, name, want in [
     ("uninstall-without-hooks", "HelmRelease", "voters", "stuck", 409),
     ("uninstall-without-hooks", "HelmRelease", "voters", "bare", 200),
     ("delete-custom-resources", "HelmRelease", "voters", "otel", 409),
+    # Issue #164: refused while its custom resources are there, checked by dry runs of their deletes, which change
+    # nothing, and still while its finalizer holds one
+    ("uninstall-without-hooks", "HelmRelease", "voters", "operator", 409),
     ("delete-custom-resources", "HelmRelease", "voters", "operator", 200),
+    ("uninstall-without-hooks", "HelmRelease", "voters", "operator", 409),
 ]:
     status, answer = actions.handle(repository, "12", json.dumps(
         {"action": action, "kind": kind, "namespace": namespace, "name": name, "reason": "the admission test"}
@@ -417,6 +421,8 @@ k get pod web-1-abc -n voters > /dev/null 2>&1 && fail "the owned pod wasn't del
     fail "uninstall-without-hooks on a HelmRelease without spec.uninstall didn't set only disableHooks and the CRD's default: $(k get helmrelease bare -n voters -o jsonpath='{.spec}')"
 k get pod lone -n voters > /dev/null 2>&1 || fail "the pod nothing recreates was deleted"
 k get vmsingle vm -n voters > /dev/null 2>&1 && fail "delete-custom-resources didn't delete the release's VMSingle"
+[[ "$(k get helmrelease operator -n voters -o jsonpath='{.spec.uninstall.disableHooks}')" == "" ]] ||
+    fail "uninstall-without-hooks went ahead while the release's VMSingle its finalizer holds was there"
 [[ -n "$(k get vmsingle held -n voters -o jsonpath='{.metadata.deletionTimestamp}')" ]] ||
     fail "delete-custom-resources didn't delete the release's VMSingle its finalizer holds"
 k get deployment web -n voters > /dev/null 2>&1 || fail "delete-custom-resources deleted a Deployment in the inventory"

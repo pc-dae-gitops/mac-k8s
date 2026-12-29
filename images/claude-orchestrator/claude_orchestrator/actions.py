@@ -17,7 +17,8 @@ builds every patch itself from the action, never from the request, and only thes
   uninstall-without-hooks
              HelmRelease: spec.uninstall.disableHooks true and requestedAt, issue #161, only one already being deleted,
              a metadata.deletionTimestamp, whose Ready condition's reason is UninstallFailed, e.g. a pre-delete hook
-             that can't run. It changes how an object already being deleted is removed, never what is still live
+             that can't run. It changes how an object already being deleted is removed, never what is still live.
+             Refused while delete-custom-resources' custom resources remain, issue #164
   delete-custom-resources
              HelmRelease: deletes the custom resources the release itself created, issue #163, under the same
              conditions as uninstall-without-hooks, so its operator removes them while it still runs, before the
@@ -241,6 +242,8 @@ class Actions:
             raise Refused(502, f"couldn't read {obj}: {e}")
         now = iso(self.clock())
         patch = self.plan(action, kind, current, repository, number, now)
+        if action == "uninstall-without-hooks":
+            self.check_no_custom_resources_left(obj, current)
         details: List[str] = []
         if action == "delete-custom-resources":
             resources, skipped = self.release_custom_resources(obj, current)
@@ -431,6 +434,37 @@ class Actions:
                 continue
             found.append(CustomResource(group, version, kind, plural, namespace, name))
         return found, skipped
+
+    def check_no_custom_resources_left(self, obj: str, current: dict) -> None:
+        """Issue #164: refuses uninstall-without-hooks while the custom resources delete-custom-resources deletes are
+        still there, as the uninstall would remove their operator and leave them stuck on its finalizers. The server
+        can't read custom resources, so it asks the API server for a dry run of each one's delete, with the delete it
+        has for delete-custom-resources: 404 when it has gone. Only when delete-custom-resources is on, and the
+        HelmRelease has an inventory, else there is nothing it can check, as before."""
+        if "HelmRelease" not in self.settings.allowed.get("delete-custom-resources", ()):
+            return
+        try:
+            resources, _ = self.release_custom_resources(obj, current)
+        except Refused:
+            return  # no status.inventory, so no custom resources the server could have deleted
+        left: List[str] = []
+        for cr in resources:
+            try:
+                self.kube.delete(cr.path, dry_run=True)
+            except KubeError as e:
+                if e.status == 404:
+                    continue
+                raise Refused(502, f"couldn't check whether {cr} has gone, so won't uninstall {obj} without its "
+                                   f"hooks yet: {e}")
+            # A dry run's answer shows a deletionTimestamp whether or not one was set, so it can't say which are
+            # already being deleted, only that they are still there
+            left.append(str(cr))
+        if left:
+            raise Refused(409, f"{obj}'s release still has {len(left)} custom resource{'' if len(left) == 1 else 's'}: "
+                               f"{'; '.join(left)}. Uninstalling without the hooks now would remove their operator "
+                               "and leave them stuck on its finalizers: run delete-custom-resources, a minute apart, "
+                               "until each is already gone, then this again. If one stays, find why in the "
+                               "operator's logs, or ask a human")
 
     def delete_custom_resources(self, resources: List[CustomResource]) -> List[str]:
         """Deletes each, in the background, and says what became of it: deleted, still being deleted, held by its
