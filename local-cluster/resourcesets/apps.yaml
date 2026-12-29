@@ -36,6 +36,7 @@
 #                       the flux-system SecretStore, at apps/<app>/tf-vars, e.g. for an ExternalSecret in the manifests.
 #                       Removing the app or its infra does not delete the Kustomization, which would prune the Terraform
 #                       objects and destroy the infrastructure, suspend it and delete the Terraform objects instead
+# An app's deploy settings, its preScript and postScript, are run by deploy-apps.sh, this ResourceSet ignores them
 apiVersion: fluxcd.controlplane.io/v1
 kind: ResourceSet
 metadata:

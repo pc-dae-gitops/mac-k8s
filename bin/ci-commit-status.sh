@@ -14,9 +14,11 @@
 #   bin/lib.sh, read it
 # - builds the apps ResourceSet with an app that has a secret of each kind, and checks a deploy-apps.sh secret and an
 #   { external: true } one get ExternalSecrets reading the right Vault paths, and a { pushed: true } one gets none
+# - builds it again with the app's deploy-apps.sh pre-deploy and post-deploy scripts, deploy, and checks its objects
+#   are unchanged, the ResourceSet ignores them
 # Needs Go, kubectl, yq and jq, installs kubeconform, flux-operator and shellcheck with bin/ci-tools.sh.
 # Usage: bin/ci-commit-status.sh
-# Version: 1.1
+# Version: 1.2
 
 set -euo pipefail
 
@@ -180,6 +182,17 @@ ${got}"
         fail "the pushed secret, claude-grafana-viewer-token, is in the ResourceSet's objects"
 else
     fail "flux-operator build local-cluster/resourcesets/apps.yaml with each kind of secret"
+fi
+
+echo "--- The apps' deploy-apps.sh pre-deploy and post-deploy scripts render nothing"
+yq '.[0].apps[0].deploy = {"preScript": "bin/apps/grafana-pre.sh", "postScript": "bin/apps/grafana-post.sh"}' \
+    "${work}/secrets-inputs.yaml" >"${work}/deploy-inputs.yaml"
+if flux-operator build rset -f "${ROOT_DIR}/local-cluster/resourcesets/apps.yaml" --inputs-from "${work}/deploy-inputs.yaml" \
+    >"${work}/deploy-build.yaml"; then
+    diff -u "${work}/secrets-build.yaml" "${work}/deploy-build.yaml" >&2 ||
+        fail "the apps ResourceSet's objects change when an app has deploy scripts"
+else
+    fail "flux-operator build local-cluster/resourcesets/apps.yaml with an app's deploy scripts"
 fi
 
 echo "--- bin/secrets.sh and the Vault policies"
