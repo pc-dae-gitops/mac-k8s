@@ -103,6 +103,8 @@ jobs:
         run: bin/test/registry-gc-test.sh
       - name: Test mac-cleanup.sh and its launchd agent
         run: bin/test/mac-cleanup-test.sh
+      - name: Test the check that the cluster repository and mac-k8s checkouts are up to date
+        run: bin/test/check-checkouts-test.sh
       - name: Test deploy-apps.sh's handling of the apps list
         run: bin/test/deploy-apps-test.sh
       - name: Test deploy-apps.sh's Vault policies against a Vault dev server

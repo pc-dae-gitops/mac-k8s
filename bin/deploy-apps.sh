@@ -11,11 +11,13 @@ set -euo pipefail
 
 function usage()
 {
-    echo "usage ${0} [--debug] [--skip-hooks]" >&2
+    echo "usage ${0} [--debug] [--skip-hooks] [--allow-stale]" >&2
     echo "This script will write app secrets to Vault, configure Vault Kubernetes auth and add the corporate environment settings for each app" >&2
     echo "Apps and their secrets are read from <target_path>/apps/inputs/apps.yaml, target_path defaults to local-cluster" >&2
     echo "  --debug: emmit debugging information" >&2
     echo "  --skip-hooks: don't run the apps' deploy.preScript and deploy.postScript scripts" >&2
+    echo "  --allow-stale: don't fail when the cluster repository is behind origin/GITHUB_MGMT_BRANCH, or has" >&2
+    echo "          uncommitted apps.yaml changes, or the mac-k8s checkout is behind origin/main, e.g. offline" >&2
 }
 
 function args()
@@ -29,6 +31,7 @@ function args()
     case "${arg_list[${arg_index}]}" in
           "--debug") set -x; debug_str="--debug";;
      "--skip-hooks") skip_hooks=true;;
+    "--allow-stale") export ALLOW_STALE=true;;
                "-h") usage; exit;;
            "--help") usage; exit;;
                "-?") usage; exit;;
@@ -185,6 +188,10 @@ path \"${VAULT_KV_MOUNT}/data/${VAULT_SECRETS_PREFIX}${target_path}\" {
 }"
     done <<< "${target_paths}"
     vault policy write "${VAULT_POLICY_PREFIX}app-${appName}" - >/dev/null <<< "${policy}"
+    # What it grants, one line per path, <capabilities> <path>, so the operator can see the policy took effect
+    echo "Vault policy ${VAULT_POLICY_PREFIX}app-${appName} grants:"
+    awk '/^path /{p=$2; gsub(/"/,"",p)} /capabilities/{c=$0; sub(/.*\[/,"",c); sub(/\].*/,"",c); gsub(/[" ]/,"",c); print "  " c " " p}' \
+      <<< "${policy}"
     policies="$(yq '[.spec.defaultValues.apps[] | select(.namespace == strenv(nameSpace)) | strenv(VAULT_POLICY_PREFIX) + "app-" + .name] | join(",")' \
       "${apps_file}" </dev/null)"
     echo "Create Vault role: ${nameSpace}, service accounts: ${service_accounts}, policies: ${VAULT_POLICY_PREFIX}namespace-common,${policies}"
@@ -273,6 +280,8 @@ SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
 source $SCRIPT_DIR/envs.sh
 source $SCRIPT_DIR/lib.sh
 check_mgmt_branch
+# The Vault policies and roles are written from apps.yaml and these scripts, fail rather than write stale ones
+check_checkouts_current
 
 # setup.sh exports these, resolve them when this script is run on its own
 export CLUSTER_TYPE="${CLUSTER_TYPE:-$(kubectl get configmap cluster-config -n flux-system -o jsonpath='{.data.clusterType}')}"

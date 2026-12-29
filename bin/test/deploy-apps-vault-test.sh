@@ -58,6 +58,7 @@ export EXTERNAL_VAULT=true VAULT_POLICY="" CLUSTER_TYPE=kind CLUSTER_NAME=test
 EOT
 cat > "${test_dir}/bin/lib.sh" <<'EOT'
 function check_mgmt_branch() { :; }
+function check_checkouts_current() { :; }
 function default_cluster_name() { echo test; }
 function configure_vault_environment() {
   export VAULT_KV_MOUNT=secret VAULT_SECRETS_PREFIX="" VAULT_AUTH_MOUNT=kubernetes VAULT_POLICY_PREFIX=""
