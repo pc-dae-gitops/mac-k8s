@@ -40,6 +40,7 @@ EOT
 
 # The lib.sh functions deploy-apps.sh calls, each logs its call
 cat > "${test_dir}/bin/lib.sh" <<'EOT'
+function print_scripts_commit() { :; }
 function check_mgmt_branch() { :; }
 # Fails, as for a stale checkout, when STUB_STALE is true, unless ALLOW_STALE is
 function check_checkouts_current() {

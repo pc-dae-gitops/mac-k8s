@@ -62,6 +62,8 @@ args "$@"
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
 source $SCRIPT_DIR/envs.sh
 source $SCRIPT_DIR/lib.sh
+# Sibling scripts are run from SCRIPT_DIR, not PATH, so an older mac-k8s bin on PATH is never used, issue #212
+print_scripts_commit setup.sh
 
 # The Vault settings are checked before the cluster is changed. The external Vault cluster ID defaults from
 # CLUSTER_NAME, so it is needed now, otherwise the default is set below once crc clusters have been detected, as the
@@ -399,8 +401,8 @@ fi
 
 if [[ "${EXTERNAL_VAULT}" == "true" ]]; then
   # The external Vault's Kubernetes auth mount and policies for this cluster, then the secrets
-  external-vault-config.sh $debug_str
-  secrets.sh $debug_str
+  "${SCRIPT_DIR}/external-vault-config.sh" $debug_str
+  "${SCRIPT_DIR}/secrets.sh" $debug_str
 else
   # Wait for vault to start
   while ( true ); do
@@ -422,16 +424,16 @@ else
 
   sleep 5
   # Initialize vault
-  vault-init.sh $debug_str --tls-skip
-  vault-unseal.sh $debug_str --tls-skip
+  "${SCRIPT_DIR}/vault-init.sh" $debug_str --tls-skip
+  "${SCRIPT_DIR}/vault-unseal.sh" $debug_str --tls-skip
 
   export VAULT_TOKEN="$(jq -r '.root_token' ${VAULT_INIT_FILE})"
   # External Secrets uses Kubernetes auth, the root token is no longer stored in the cluster
   kubectl delete secret vault-token -n vault --ignore-not-found
 
-  vault-secrets-config.sh $debug_str --tls-skip
+  "${SCRIPT_DIR}/vault-secrets-config.sh" $debug_str --tls-skip
 
-  secrets.sh $debug_str --tls-skip
+  "${SCRIPT_DIR}/secrets.sh" $debug_str --tls-skip
 fi
 
 if [[ "${CLUSTER_TYPE}" == "crc" ]]; then
@@ -443,7 +445,7 @@ if [[ "${CLUSTER_TYPE}" == "crc" ]]; then
   kubectl wait --timeout=10m --for=jsonpath='{.status.phase}'=Succeeded clusterserviceversion/$csv -n openshift-logging
 fi
 
-deploy-apps.sh $debug_str
+"${SCRIPT_DIR}/deploy-apps.sh" $debug_str
 
 if [ -n "$target" ]; then
   # Loads the target's credentials into Vault, then waits for the target cluster and writes target-cluster/.envrc
