@@ -5,8 +5,9 @@
 # applied, local-cluster/apps/claude-orchestrator/chart with config.actions.enabled.
 # - the server's own code, claude_orchestrator.actions, makes each action as the orchestrator's ServiceAccount, and the
 #   API server lets each through: restart, delete, reconcile, force, suspend, resume and uninstall-without-hooks, on a
-#   HelmRelease being deleted whose uninstall failed, issue #161, and delete-custom-resources, its own custom resources,
-#   issue #163
+#   HelmRelease being deleted whose uninstall failed, issue #161, also one without spec.uninstall, to which the API
+#   server adds the HelmRelease CRD's deletionPropagation default, issue #198, and delete-custom-resources, its own
+#   custom resources, issue #163
 # - the same ServiceAccount, with kubectl, is refused everything else: a patch of a setting, a label or another
 #   annotation, a scale, a create, a delete of something nothing recreates, of a Secret, a PVC, a Kustomization or a
 #   Namespace, of a custom resource that isn't a Helm release's, and anything in a denied namespace, so the policy holds
@@ -16,7 +17,7 @@
 #   kind's delete through, and refuse what it turned off, delete-custom-resources' deletes too
 # Installs envtest with bin/ci-tools.sh. Needs helm, yq, openssl and python3 with the server's code.
 # Usage: bin/test/claude-orchestrator-admission-test.sh
-# Version: 1.3
+# Version: 1.4
 
 set -euo pipefail
 
@@ -99,8 +100,12 @@ if [[ "${ready}" != true ]]; then
 fi
 
 echo "--- the Flux CRDs, the chart's RBAC and admission policy"
+# A kind's schema, by default any object. The HelmRelease's has Flux's default for spec.uninstall.deletionPropagation,
+# which the API server adds when an update creates spec.uninstall, before admission, issue #198
 function crd() {
     local group="$1" version="$2" kind="$3" plural="$4"
+    local schema="{type: object, x-kubernetes-preserve-unknown-fields: true}"
+    [[ $# -lt 5 ]] || schema="$5"
     cat <<CRD
 ---
 apiVersion: apiextensions.k8s.io/v1
@@ -116,12 +121,15 @@ spec:
       served: true
       storage: true
       schema:
-        openAPIV3Schema: {type: object, x-kubernetes-preserve-unknown-fields: true}
+        openAPIV3Schema: ${schema}
 CRD
 }
 {
     crd kustomize.toolkit.fluxcd.io v1 Kustomization kustomizations
-    crd helm.toolkit.fluxcd.io v2 HelmRelease helmreleases
+    open="type: object, x-kubernetes-preserve-unknown-fields: true"
+    uninstall="{${open}, properties: {deletionPropagation: {type: string, default: background}}}"
+    crd helm.toolkit.fluxcd.io v2 HelmRelease helmreleases \
+        "{${open}, properties: {spec: {${open}, properties: {uninstall: ${uninstall}}}}}"
     crd source.toolkit.fluxcd.io v1 GitRepository gitrepositories
     crd cert-manager.io v1 Certificate certificates
     crd operator.victoriametrics.com v1beta1 VMSingle vmsingles
@@ -231,6 +239,14 @@ status:
 ---
 apiVersion: helm.toolkit.fluxcd.io/v2
 kind: HelmRelease
+metadata: {name: bare, namespace: voters, finalizers: [finalizers.fluxcd.io]}
+spec: {interval: 5m, values: {replicas: 1}}
+status:
+  conditions: [{type: Ready, status: "False", reason: UninstallFailed, message: "Hook pre-delete failed",
+                lastTransitionTime: "2026-12-27T09:42:00Z"}]
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
 metadata: {name: leaving, namespace: voters, finalizers: [finalizers.fluxcd.io]}
 spec: {interval: 5m}
 ---
@@ -302,7 +318,7 @@ spec:
     spec: {restartPolicy: Never, containers: [{name: r, image: "busybox:1.37"}]}
 OBJECTS
 # Being deleted, held by Flux's finalizer, as a HelmRelease whose uninstall fails is
-k delete helmrelease stuck leaving operator -n voters --wait=false > /dev/null
+k delete helmrelease stuck bare leaving operator -n voters --wait=false > /dev/null
 
 # The policy takes a moment to take effect: wait until it refuses a change it must refuse
 effective=false
@@ -368,6 +384,7 @@ for action, kind, namespace, name, want in [
     ("uninstall-without-hooks", "HelmRelease", "voters", "otel", 409),
     ("uninstall-without-hooks", "HelmRelease", "voters", "stuck", 200),
     ("uninstall-without-hooks", "HelmRelease", "voters", "stuck", 409),
+    ("uninstall-without-hooks", "HelmRelease", "voters", "bare", 200),
     ("delete-custom-resources", "HelmRelease", "voters", "otel", 409),
     ("delete-custom-resources", "HelmRelease", "voters", "operator", 200),
 ]:
@@ -396,6 +413,8 @@ k get pod web-1-abc -n voters > /dev/null 2>&1 && fail "the owned pod wasn't del
     fail "uninstall-without-hooks didn't set only disableHooks: $(k get helmrelease stuck -n voters -o jsonpath='{.spec} {.metadata.finalizers}')"
 [[ -n "$(k get helmrelease stuck -n voters -o jsonpath='{.metadata.annotations.reconcile\.fluxcd\.io/requestedAt}')" ]] ||
     fail "uninstall-without-hooks didn't request a reconcile"
+[[ "$(k get helmrelease bare -n voters -o jsonpath='{.spec.uninstall.disableHooks} {.spec.uninstall.deletionPropagation} {.spec.values.replicas}')" == "true background 1" ]] ||
+    fail "uninstall-without-hooks on a HelmRelease without spec.uninstall didn't set only disableHooks and the CRD's default: $(k get helmrelease bare -n voters -o jsonpath='{.spec}')"
 k get pod lone -n voters > /dev/null 2>&1 || fail "the pod nothing recreates was deleted"
 k get vmsingle vm -n voters > /dev/null 2>&1 && fail "delete-custom-resources didn't delete the release's VMSingle"
 [[ -n "$(k get vmsingle held -n voters -o jsonpath='{.metadata.deletionTimestamp}')" ]] ||
@@ -446,6 +465,12 @@ refused "a deleting HelmRelease's disableHooks false" patch helmrelease leaving 
     -p '{"spec":{"uninstall":{"disableHooks":false}}}'
 refused "a deleting HelmRelease's uninstall timeout" patch helmrelease leaving -n voters --type merge \
     -p '{"spec":{"uninstall":{"disableHooks":true,"timeout":"1s"}}}'
+refused "a deleting HelmRelease's new uninstall deletionPropagation" patch helmrelease leaving -n voters --type merge \
+    -p '{"spec":{"uninstall":{"disableHooks":true,"deletionPropagation":"foreground"}}}'
+refused "a deleting HelmRelease's new uninstall keepHistory" patch helmrelease leaving -n voters --type merge \
+    -p '{"spec":{"uninstall":{"disableHooks":true,"keepHistory":true}}}'
+refused "a deleting HelmRelease's defaulted deletionPropagation" patch helmrelease stuck -n voters --type merge \
+    -p '{"spec":{"uninstall":{"deletionPropagation":"orphan"}}}'
 refused "a deleting HelmRelease's uninstall keepHistory" patch helmrelease stuck -n voters --type merge \
     -p '{"spec":{"uninstall":{"keepHistory":true}}}'
 refused "removing a deleting HelmRelease's uninstall timeout" patch helmrelease stuck -n voters --type json \
