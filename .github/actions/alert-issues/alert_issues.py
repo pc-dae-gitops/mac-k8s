@@ -48,6 +48,8 @@ there diagnoses the alert, and raises issues on other repositories, e.g. an appl
 Usage:
   alert_issues.py handle      raises, updates and closes the issues on TARGET_REPO
   alert_issues.py recover     closes the open Flux issues on TARGET_REPO whose objects have recovered
+  alert_issues.py flux-open   prints count=<the number of open Flux issues>, for $GITHUB_OUTPUT, so the workflow
+                              runs recover, on a runner that can read the clusters, only when there are some
   alert_issues.py state-key   prints key=<the Actions cache key of the event's grace period record>, for
                               $GITHUB_OUTPUT, key= when the event is not from Flux or FLUX_GRACE_MINUTES is 0
 
@@ -80,7 +82,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.4"
+VERSION = "2.5"
 
 MARKER = "<!-- alert-fingerprint: {} -->"
 MARKER_RE = re.compile(r"<!-- alert-fingerprint: ([A-Za-z0-9_.:-]{1,128}) -->")
@@ -698,6 +700,17 @@ def recover(gh, alert_label, agent_label, close_on_resolve, minutes, readable, n
     return actions
 
 
+def flux_open(gh, alert_label):
+    """How many open alert issues are Flux's, the issues recover reads, so the workflow can skip recover's runner when
+    there are none."""
+    count = 0
+    for issue in gh.issues("open", alert_label):
+        marker = MARKER_RE.search(issue.get("body") or "")
+        if marker and marker.group(1).startswith("flux-"):
+            count += 1
+    return count
+
+
 def load_state(path):
     if not path or not os.path.exists(path):
         return {}
@@ -728,9 +741,17 @@ def target_repo():
 
 
 def main(argv):
-    if len(argv) != 2 or argv[1] not in ("handle", "state-key", "recover"):
+    if len(argv) != 2 or argv[1] not in ("handle", "state-key", "recover", "flux-open"):
         print(__doc__, file=sys.stderr)
         return 2
+    if argv[1] == "flux-open":
+        try:
+            count = flux_open(target_repo(), os.environ.get("ALERT_LABEL") or "alert")
+        except (ValueError, RuntimeError) as e:
+            print(f"::error::{e}", file=sys.stderr)
+            return 1
+        print(f"count={count}")
+        return 0
     if argv[1] == "recover":
         try:
             minutes = int(os.environ.get("FLUX_RECOVERED_MINUTES") or "15")

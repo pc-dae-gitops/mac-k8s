@@ -27,6 +27,15 @@
 # Only people who can write to the repository, the agents of the other repositories, their reports on the issues they
 # raised issues from, and the Claude reviewer can start it, the authorise job checks, it can read the cluster its runner
 # is in.
+#
+# Alert issues, those the alerts workflow opens with the alert label, run alert-concurrency at a time, by default one,
+# issue #173: each agent run's runner requests well over a gigabyte, and a burst of alerts filled the kind cluster's
+# node, so CI and CD waited Pending. The alert-slot job, on the general runners, gives the issue a slot or queues it
+# before the agent job takes a Claude runner, and the alert-release job frees the slot when the agent job has finished
+# and starts the oldest queued alert issue, with the alert-start label, see .github/actions/alert-issues/alert_queue.py.
+# The alerts workflow's schedule starts queued issues too, so the queue can't stall. A comment on an alert issue still
+# starts the agent at once. Not a workflow concurrency group: GitHub keeps only one pending run per group and cancels
+# the others, so a burst would lose all but the last alert.
 name: Claude agent
 
 on:
@@ -37,7 +46,7 @@ on:
         type: string
         default: ""
       merge-runner:
-        description: The merge job's runner scale set, the runner input when empty, or the repository's general runners, [<RUNNER_PREFIX>-]<owner>-<repository>-runners, when that isn't set either. Not a Claude runner, the merge job runs no Claude and waits for up to two hours for runs that need the cluster's memory, e.g. ubuntu-latest
+        description: The merge job's and the alert queue's jobs' runner scale set, the runner input when empty, or the repository's general runners, [<RUNNER_PREFIX>-]<owner>-<repository>-runners, when that isn't set either. Not a Claude runner, the merge job runs no Claude and waits for up to two hours for runs that need the cluster's memory, e.g. ubuntu-latest
         type: string
         default: ""
       app-slug:
@@ -109,6 +118,18 @@ on:
       timeout-minutes:
         type: number
         default: 120
+      alert-label:
+        description: The label the alerts workflow opens alert issues with, see alert-concurrency
+        type: string
+        default: alert
+      alert-concurrency:
+        description: How many alert issues' agent runs may go at once, the rest wait in a queue, issue #173. 0 for no limit. The alerts workflow's alert-concurrency must match it
+        type: number
+        default: 1
+      alert-start-label:
+        description: The label that starts the agent on a queued alert issue, added by the agent's App, see alert_queue.py. The alerts workflow's alert-start-label must match it
+        type: string
+        default: alert-start
     secrets:
       CLAUDE_AGENT_APP_ID:
         required: true
@@ -142,7 +163,10 @@ jobs:
               github.event.sender.login == format('{0}[bot]', inputs.app-slug) ||
               (inputs.orchestrator-app-slug != '' && github.event.sender.login == format('{0}[bot]', inputs.orchestrator-app-slug)) ||
               contains(format('{0} {1}', github.event.issue.title, github.event.issue.body), inputs.trigger-phrase))) ||
-          (github.event.action == 'labeled' && github.event.label.name == inputs.label-trigger)
+          (github.event.action == 'labeled' && github.event.label.name == inputs.label-trigger) ||
+          (github.event.action == 'labeled' && inputs.alert-concurrency > 0 &&
+            github.event.label.name == inputs.alert-start-label &&
+            contains(github.event.issue.labels.*.name, inputs.alert-label))
         )
       ) || (
         (github.event_name == 'issue_comment' || github.event_name == 'pull_request_review_comment') &&
@@ -182,12 +206,17 @@ jobs:
           ACTION: ${{ github.event.action }}
           REVIEW_BODY: ${{ github.event.review.body }}
           COMMENT_BODY: ${{ github.event.comment.body }}
+          LABEL_NAME: ${{ github.event.label.name }}
+          START_LABEL: ${{ inputs.alert-concurrency > 0 && inputs.alert-start-label || '' }}
         run: |
           # Issues the agents raise, e.g. the other repositories' agents and the merge job, the reviews
           # claude-reviewer.yaml posts, marked in their body, and the agents' reports, starting with their marker, the
-          # bot has no repository permission to check
+          # bot has no repository permission to check. And the alert queue's start label, which the App adds to the
+          # queued alert issue whose turn it is, see alert_queue.py, not its other labels
           if [[ "${ACTOR}" == "${AGENT_BOT}" ]]; then
             if [[ "${EVENT}" == "issues" && "${ACTION}" == "opened" ]] ||
+               [[ "${EVENT}" == "issues" && "${ACTION}" == "labeled" && -n "${START_LABEL:-}" &&
+                  "${LABEL_NAME:-}" == "${START_LABEL}" ]] ||
                [[ "${EVENT}" == "pull_request_review" && "${REVIEW_BODY}" == *"<!-- claude-reviewer -->"* ]] ||
                [[ "${EVENT}" == "issue_comment" && "${COMMENT_BODY}" == "<!-- claude-agent-report"* ]]; then
               allowed=true
@@ -215,11 +244,46 @@ jobs:
           echo "${ACTOR}: ${permission:-an agent bot}, allowed: ${allowed}"
           echo "allowed=${allowed}" >> "${GITHUB_OUTPUT}"
 
-  agent:
+  # An alert issue's run waits for a slot, issue #173: gives the issue one when one is free and it is the oldest alert
+  # issue waiting, else queues it and the agent job doesn't run. On the general runners, like the merge job, it only
+  # calls the GitHub API, so a queued alert never takes a Claude runner's memory. Only for the alert issue being
+  # opened, or started from the queue: comments on alert issues start the agent at once
+  alert-slot:
     needs: authorise
-    # Not for an approval without the trigger phrase, that is the merge job's
     if: >-
       needs.authorise.outputs.allowed == 'true' &&
+      inputs.alert-concurrency > 0 &&
+      github.event_name == 'issues' &&
+      contains(github.event.issue.labels.*.name, inputs.alert-label) &&
+      (github.event.action == 'opened' ||
+        (github.event.action == 'labeled' && github.event.label.name == inputs.alert-start-label))
+    runs-on: ${{ inputs.merge-runner != '' && inputs.merge-runner || inputs.runner != '' && inputs.runner || format('{0}{1}-{2}-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}
+    timeout-minutes: 10
+    outputs:
+      run: ${{ steps.take.outputs.run }}
+    steps:
+      - name: Give the alert issue a slot, or queue it
+        id: take
+        uses: pc-dae-gitops/mac-k8s/.github/actions/alert-issues@main
+        with:
+          command: queue-take
+          issue: ${{ github.event.issue.number }}
+          app-id: ${{ secrets.CLAUDE_AGENT_APP_ID }}
+          app-private-key: ${{ secrets.CLAUDE_AGENT_APP_PRIVATE_KEY }}
+          alert-label: ${{ inputs.alert-label }}
+          agent-label: ${{ inputs.label-trigger }}
+          alert-concurrency: ${{ inputs.alert-concurrency }}
+          start-label: ${{ inputs.alert-start-label }}
+          agent-bot: ${{ format('{0}[bot]', inputs.app-slug) }}
+
+  agent:
+    needs: [authorise, alert-slot]
+    # Not for an approval without the trigger phrase, that is the merge job's. Not for an alert issue that was queued,
+    # alert-slot said run=false. When alert-slot didn't run, or failed, it runs, an alert is never dropped
+    if: >-
+      !cancelled() &&
+      needs.authorise.outputs.allowed == 'true' &&
+      (needs.alert-slot.result != 'success' || needs.alert-slot.outputs.run == 'true') &&
       !(github.event_name == 'pull_request_review' && !contains(github.event.review.body, inputs.trigger-phrase) &&
         !(github.event.pull_request.user.login == format('{0}[bot]', inputs.app-slug) &&
           github.event.review.state != 'approved'))
@@ -246,6 +310,28 @@ jobs:
           extra-allowed-tools: ${{ inputs.extra-allowed-tools }}
           resume-sessions: ${{ inputs.resume-sessions }}
           orchestrator-app-slug: ${{ inputs.orchestrator-app-slug }}
+          alert-start-label: ${{ inputs.alert-concurrency > 0 && inputs.alert-start-label || '' }}
+
+  # Frees the alert issue's slot once the agent job has finished, however it finished, and starts the oldest queued
+  # alert issue, issue #173. The App's token adds the start label, so it starts this workflow for that issue
+  alert-release:
+    needs: [alert-slot, agent]
+    if: always() && needs.alert-slot.outputs.run == 'true'
+    runs-on: ${{ inputs.merge-runner != '' && inputs.merge-runner || inputs.runner != '' && inputs.runner || format('{0}{1}-{2}-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}
+    timeout-minutes: 10
+    steps:
+      - name: Free the alert issue's slot and start the next queued one
+        uses: pc-dae-gitops/mac-k8s/.github/actions/alert-issues@main
+        with:
+          command: queue-release
+          issue: ${{ github.event.issue.number }}
+          app-id: ${{ secrets.CLAUDE_AGENT_APP_ID }}
+          app-private-key: ${{ secrets.CLAUDE_AGENT_APP_PRIVATE_KEY }}
+          alert-label: ${{ inputs.alert-label }}
+          agent-label: ${{ inputs.label-trigger }}
+          alert-concurrency: ${{ inputs.alert-concurrency }}
+          start-label: ${{ inputs.alert-start-label }}
+          agent-bot: ${{ format('{0}[bot]', inputs.app-slug) }}
 
   # Not Claude, merges the agent's pull request once a human with write access approves it and every workflow run on the
   # approved commit has passed, see wait-pr-checks, the ruleset's required approval and checks still apply. Then watches

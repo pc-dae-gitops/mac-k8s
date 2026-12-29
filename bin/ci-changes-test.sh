@@ -90,10 +90,11 @@ base="${head}"
 head="$(commit .github/actions/claude-agent/watch-merge-runs)"
 expect "${base}" "${head}" "$(outputs false false false true true false false false)"
 
-# The agent's reusable workflow, its authorise step is tested with the Claude actions
+# The agent's reusable workflow, its authorise step is tested with the Claude actions, and its alert queue settings with
+# the alert issues
 base="${head}"
 head="$(commit .github/workflows/claude-agent.yaml)"
-expect "${base}" "${head}" "$(outputs false false false true true false false false)"
+expect "${base}" "${head}" "$(outputs false false false true true false true false)"
 
 base="${head}"
 head="$(commit .github/actionlint.yaml)"

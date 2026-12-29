@@ -29,8 +29,11 @@
 #   claudeMonAppInstallId, empty when they aren't set, for the configuration repositories' grafana app
 # Needs Python 3, kubectl and yq, installs kubeconform, actionlint, shellcheck and flux-operator with bin/ci-tools.sh and envsubst-a8m with
 # bin/test/install-ci-tools.sh.
+# - tests the alert queue, alert_queue.py, which runs the agent on alert issues a few at a time, issue #173, and checks
+#   the alerts workflow's alert-queue job starts queued issues and counts the open Flux issues on the general runners,
+#   flux-recovery only runs when there are some, and the queue's settings match the agent workflow's
 # Usage: bin/ci-alert-issues.sh
-# Version: 1.11
+# Version: 1.12
 
 set -euo pipefail
 
@@ -283,8 +286,14 @@ echo "--- Check the flux-recovery job closes recovered Flux objects' issues"
 # artifact, or PatchOperationFailed, so a scheduled job reads the objects with kubectl, see alerts/README.md
 reusable="${ROOT_DIR}/.github/workflows/alert-issues.yaml"
 config_workflow="${ROOT_DIR}/alerts/config-repo-workflow.yaml"
-[[ "$(yq '.jobs.flux-recovery.if' "${reusable}")" == "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'" ]] ||
-    fail ".github/workflows/alert-issues.yaml's flux-recovery job doesn't run on schedule and workflow_dispatch only"
+[[ "$(yq '.jobs.alert-queue.if' "${reusable}")" == "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'" ]] ||
+    fail ".github/workflows/alert-issues.yaml's alert-queue job doesn't run on schedule and workflow_dispatch only"
+recovery_if="$(yq '.jobs.flux-recovery.if' "${reusable}")"
+[[ "$(yq '.jobs.flux-recovery.needs' "${reusable}")" == alert-queue &&
+    "${recovery_if}" == *"(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')"* &&
+    "${recovery_if}" == *"!cancelled()"* &&
+    "${recovery_if}" == *"(needs.alert-queue.result != 'success' || needs.alert-queue.outputs.flux-issues != '0')"* ]] ||
+    fail ".github/workflows/alert-issues.yaml's flux-recovery job doesn't run on schedule and workflow_dispatch only, when there are open Flux issues or they couldn't be counted"
 [[ "$(yq '.jobs.alert-issues.if' "${reusable}")" == *"github.event_name == 'repository_dispatch' &&"* ]] ||
     fail ".github/workflows/alert-issues.yaml's alert-issues job runs on events other than repository_dispatch"
 step='.jobs.flux-recovery.steps[0]'
@@ -305,8 +314,32 @@ action="${ROOT_DIR}/.github/actions/alert-issues/action.yml"
 [[ "$(yq '.runs.steps[] | select(.if == "inputs.command == '"'"'recover'"'"'") | .run' "${action}")" == *"alert_issues.py\" recover"* ]] ||
     fail "${action#"${ROOT_DIR}/"} doesn't run alert_issues.py recover for the recover command"
 [[ "$(yq '[.runs.steps[] | select(.id == "state" or .id == "handle") | .if] | join(",")' "${action}")" == \
-    "inputs.command != 'recover',inputs.command != 'recover'" ]] ||
-    fail "${action#"${ROOT_DIR}/"} runs handle's steps for the recover command"
+    "inputs.command == 'handle',inputs.command == 'handle'" ]] ||
+    fail "${action#"${ROOT_DIR}/"} runs handle's steps for another command"
+
+echo "--- Check the alert queue, issue #173"
+# alert-queue, on the general runners, starts queued alert issues and counts the open Flux issues, so flux-recovery
+# only takes a Claude runner when there are some
+expected="\${{ inputs.runner != '' && inputs.runner || format('{0}{1}-{2}-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}"
+[[ "$(yq '.jobs.alert-queue.runs-on' "${reusable}")" == "${expected}" ]] ||
+    fail ".github/workflows/alert-issues.yaml's alert-queue job doesn't run on the general runners"
+[[ "$(yq '[.jobs.alert-queue.steps[].with.command] | join(",")' "${reusable}")" == "queue-next,flux-open" ]] ||
+    fail ".github/workflows/alert-issues.yaml's alert-queue job doesn't run queue-next and flux-open"
+# shellcheck disable=SC2016
+[[ "$(yq '.jobs.alert-queue.outputs.flux-issues' "${reusable}")" == '${{ steps.flux-open.outputs.flux-issues }}' &&
+    "$(yq '.outputs.flux-issues.value' "${action}")" == '${{ steps.flux-open.outputs.count }}' &&
+    "$(yq '.outputs.run.value' "${action}")" == '${{ steps.queue.outputs.run }}' ]] ||
+    fail "the alert-issues action's flux-issues and run outputs, or alert-queue's flux-issues, aren't wired to their steps"
+# The agent workflow and the alerts workflow must agree on the queue's settings
+agent_workflow="${ROOT_DIR}/.github/workflows/claude-agent.yaml"
+for input in alert-concurrency alert-start-label alert-label; do
+    [[ "$(yq ".on.workflow_call.inputs.${input}.default" "${agent_workflow}")" == \
+        "$(yq ".on.workflow_call.inputs.${input}.default" "${reusable}")" ]] ||
+        fail "claude-agent.yaml's and alert-issues.yaml's ${input} defaults differ"
+done
+[[ "$(yq '.inputs.start-label.default' "${action}")" == "$(yq '.on.workflow_call.inputs.alert-start-label.default' "${agent_workflow}")" ]] ||
+    fail "the alert-issues action's start-label default isn't claude-agent.yaml's alert-start-label"
+python3 -I "${ROOT_DIR}/.github/actions/alert-issues/test_alert_queue.py" || fail "alert_queue.py tests"
 [[ "$(yq '.on.schedule[0].cron' "${config_workflow}")" != null && "$(yq '.on | has("workflow_dispatch")' "${config_workflow}")" == true ]] ||
     fail "alerts/config-repo-workflow.yaml isn't scheduled, or has no workflow_dispatch, so recovered Flux objects' issues never close"
 [[ "$(yq '.jobs.alert-issues.if' "${config_workflow}")" == "github.event_name != 'repository_dispatch' || "* ]] ||

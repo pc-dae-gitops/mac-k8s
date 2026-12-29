@@ -262,6 +262,15 @@ class AlertIssuesTest(unittest.TestCase):
         self.assertEqual(len(self.stub.issues), 1)
         self.assertTrue(self.stub.comments[100][0].startswith("Still firing."))
 
+    def test_flux_open_counts_only_open_flux_issues(self):
+        self.assertEqual(ai.flux_open(self.gh, "alert"), 0)
+        self.handle(grafana(galert("aaaa000000000001")))
+        self.handle(flux("error", "BuildFailed", name="apps"))
+        self.handle(flux("error", "BuildFailed", name="infra"))
+        self.assertEqual(ai.flux_open(self.gh, "alert"), 2)
+        self.handle(flux("info", "ReconciliationSucceeded", name="infra"))
+        self.assertEqual(ai.flux_open(self.gh, "alert"), 1)
+
     def test_issue_asks_the_agent_to_heal_before_handing_over(self):
         # Issue #143: humans only approve pull requests, so the issue asks the agent to recover the cluster itself and
         # to hand over only a step it can't do, raising an issue to automate it
@@ -778,6 +787,11 @@ class CliTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(out.stdout.strip(), "opened ffff000000000001 #100")
         self.assertTrue(all(c[1].startswith(f"/repos/{REPO}/") for c in self.stub.calls), self.stub.calls)
+
+    def test_flux_open_prints_the_count(self):
+        out = self.run_cli("flux-open")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout, "count=0\n")
 
     def test_invalid_repository_fails(self):
         self.env["GITHUB_REPOSITORY"] = "not a repo"

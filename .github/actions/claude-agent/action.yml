@@ -65,6 +65,13 @@ inputs:
       reports of merges, and the issues it raises, start the agent, see authorise in claude-agent.yaml. Empty for none
     required: false
     default: ""
+  alert-start-label:
+    description: >-
+      The label the agent's App adds to a queued alert issue when its turn comes, issue #173, see alert_queue.py in
+      .github/actions/alert-issues. Its labeled event gets the new issue prompt, as the issue being opened would have.
+      Empty when alert issues aren't queued
+    required: false
+    default: ""
 
 outputs:
   conclusion:
@@ -321,6 +328,8 @@ runs:
         SESSION_ID: ${{ steps.session.outputs.session-id }}
         SESSION_FROM: ${{ steps.session.outputs.from }}
         ORCHESTRATOR_BOT: ${{ inputs.orchestrator-app-slug != '' && format('{0}[bot]', inputs.orchestrator-app-slug) || '' }}
+        LABEL_NAME: ${{ github.event.label.name }}
+        START_LABEL: ${{ inputs.alert-start-label }}
       run: |
         # A new issue that doesn't mention the trigger phrase or have the label, the action's tag mode handles the rest,
         # comments, reviews, labels and assignments, and starts with a tracking comment. An issue the agent's own App
@@ -333,7 +342,15 @@ runs:
         if [[ "${SENDER}" == "${AGENT_BOT}" || ( -n "${ORCHESTRATOR_BOT}" && "${SENDER}" == "${ORCHESTRATOR_BOT}" ) ]]; then
           agent_sender=true
         fi
-        if [[ "${GITHUB_EVENT_NAME}" == "issues" && "$(jq -r .action "${GITHUB_EVENT_PATH}")" == "opened" &&
+        # A queued alert issue whose turn has come, the agent's App added the alert queue's start label, issue #173,
+        # gets the prompt the issue being opened would have
+        event_action="$(jq -r .action "${GITHUB_EVENT_PATH}" 2> /dev/null || true)"
+        dequeued=false
+        if [[ "${event_action}" == "labeled" && "${SENDER}" == "${AGENT_BOT}" && -n "${START_LABEL:-}" &&
+              "${LABEL_NAME:-}" == "${START_LABEL}" ]]; then
+          dequeued=true
+        fi
+        if [[ "${GITHUB_EVENT_NAME}" == "issues" && ( "${event_action}" == "opened" || "${dequeued}" == "true" ) &&
               ( "${AUTO_RESPOND}" == "true" || "${agent_sender}" == "true" ) &&
               "${ISSUE_TITLE}${ISSUE_BODY}" != *"${TRIGGER}"* &&
               ( ",${ISSUE_LABELS}," != *",${LABEL},"* || "${agent_sender}" == "true" ) ]]; then
