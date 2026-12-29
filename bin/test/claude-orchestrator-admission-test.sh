@@ -504,7 +504,10 @@ refused "deleting every release custom resource" delete vmsingles --all -n voter
 refused "deleting a CRD" delete crd vmsingles.operator.victoriametrics.com --wait=false
 refused "reading a custom resource" get vmsingle unlabelled -n voters
 refused "deleting a Namespace" delete namespace voters --wait=false
-refused "deleting every pod" delete pods --all -n voters --wait=false
+# The scheduler's read-only RBAC lists pods, issue #204, so kubectl can list them and delete each in turn: the policy
+# still refuses those nothing would recreate. A server dry run, so the owned pod it allows is still there for the
+# checks below
+refused "deleting every pod" delete pods --all -n voters --wait=false --dry-run=server
 refused "creating a pod" run evil -n voters --image evil:1
 refused "reading a Secret" get secret creds -n voters
 refused "updating a Deployment" replace -f <(k get deployment web -n voters -o yaml | sed 's/replicas: 2/replicas: 4/')

@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+
+# Sends the event that started this workflow run to the orchestration server's events API, issue #204, from the notify
+# job of claude-agent.yaml, once authorise has allowed it. The server queues it and starts the agent itself, with a
+# workflow_dispatch, when the cluster has room. It sends the event's name, action, sender, the comment, review or
+# issue's ID and URL, its time and the run's ID, never a comment's body: the dispatched run reads the event from the
+# GitHub API and authorises it again.
+#
+# The token is the runner's ServiceAccount token projected for the events audience, see the arc-runners chart's
+# orchestratorEvents: CLAUDE_ORCHESTRATOR_EVENTS_URL and CLAUDE_ORCHESTRATOR_EVENTS_TOKEN_FILE. It goes in a header
+# file, not curl's arguments, which other processes can read.
+#
+# Outcomes, written to GITHUB_OUTPUT as outcome=<outcome>, it always exits 0, so the agent job decides:
+#   queued     2xx, the server stored the event, or had it already, a rerun of the job: the agent job doesn't run
+#   fallback   any other answer, or none, after CLAUDE_NOTIFY_TRIES tries, 5 by default, CLAUDE_NOTIFY_RETRY_SECONDS
+#              apart, 15 by default, so about a minute, e.g. the server is restarting, refuses the repository as
+#              another cluster's, or isn't starting runs, or the runner has no URL or token: a warning, and the agent
+#              job runs directly, as it did before the server managed the agent
+# Environment: GITHUB_EVENT_NAME, GITHUB_EVENT_PATH, GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT,
+# GITHUB_OUTPUT, CLAUDE_NOTIFY_TRIES and CLAUDE_NOTIFY_RETRY_SECONDS. Needs curl and jq.
+# Usage: send-event
+
+set -euo pipefail
+
+url="${CLAUDE_ORCHESTRATOR_EVENTS_URL:-}"
+token_file="${CLAUDE_ORCHESTRATOR_EVENTS_TOKEN_FILE:-}"
+tries="${CLAUDE_NOTIFY_TRIES:-5}"
+retry_seconds="${CLAUDE_NOTIFY_RETRY_SECONDS:-15}"
+[[ "${tries}" =~ ^[1-9][0-9]?$ ]] || tries=5
+[[ "${retry_seconds}" =~ ^[0-9]{1,3}$ ]] || retry_seconds=15
+output="${GITHUB_OUTPUT:-/dev/null}"
+
+function outcome() {
+  echo "outcome=$1" >> "${output}"
+}
+
+function fallback() {
+  echo "::warning::The orchestration server didn't take the event: $1. The agent job runs directly"
+  outcome fallback
+  exit 0
+}
+
+if [[ -z "${url}" || -z "${token_file}" ]]; then
+  fallback "this runner has no events API URL or token, CLAUDE_ORCHESTRATOR_EVENTS_URL and CLAUDE_ORCHESTRATOR_EVENTS_TOKEN_FILE, turn on the arc-runners chart's orchestratorEvents for the repository's general runners, or the notify-runner input"
+fi
+if [[ ! -s "${token_file}" ]]; then
+  fallback "the events token file, ${token_file}, is missing or empty"
+fi
+
+work="$(mktemp -d)"
+trap 'rm -rf "${work}"' EXIT
+
+# The event, from the payload GitHub gives the run. Comments and reviews are created once, so their ID is the event's
+# ID. An issue or pull request's events, e.g. labeled again, have no ID of their own, so the run's, which a rerun of
+# the job keeps, is theirs
+if ! jq -c --arg event "${GITHUB_EVENT_NAME}" --arg run "${GITHUB_RUN_ID}" --arg attempt "${GITHUB_RUN_ATTEMPT:-1}" \
+    '
+  (.issue.number // .pull_request.number) as $number
+  | (if ($event == "issue_comment" or $event == "pull_request_review_comment") then .comment
+     elif $event == "pull_request_review" then .review
+     elif $event == "issues" then .issue
+     else null end) as $object
+  | if $number == null or $object == null then error("not an issue or pull request event") else . end
+  | {
+      number: $number,
+      body: {
+        id: (if ($event == "issues" or $event == "pull_request")
+             then "\($event):\(.action // "none"):run-\($run)" else "\($event):\($object.id)" end),
+        event: $event,
+        action: (.action // ""),
+        sender: .sender.login,
+        objectId: ($object.id // 0),
+        url: ($object.html_url // ""),
+        time: ((if ($event == "issues" or $event == "pull_request") then $object.updated_at
+                else ($object.submitted_at // $object.created_at) end) // ""),
+        runId: ($run | tonumber),
+        runAttempt: ($attempt | tonumber)
+      }
+    }' "${GITHUB_EVENT_PATH}" > "${work}/event.json" 2> "${work}/jq.err"; then
+  fallback "couldn't read the ${GITHUB_EVENT_NAME} event, $(head -c 200 "${work}/jq.err")"
+fi
+number="$(jq -r .number "${work}/event.json")"
+jq -c .body "${work}/event.json" > "${work}/body.json"
+{ printf 'Authorization: Bearer '; tr -d '\r\n' < "${token_file}"; printf '\n'; } > "${work}/auth"
+
+endpoint="${url%/}/v1/events/${GITHUB_REPOSITORY}/${number}"
+last=""
+for ((try = 1; try <= tries; try++)); do
+  code="$(curl -sS --max-time 15 -X POST -H "@${work}/auth" -H "Content-Type: application/json" \
+    --data-binary "@${work}/body.json" -o "${work}/answer.json" -w '%{http_code}' "${endpoint}" \
+    2> "${work}/curl.err" || true)"
+  message="$(jq -r '.message // empty' "${work}/answer.json" 2> /dev/null | head -c 300 || true)"
+  case "${code}" in
+    2??)
+      echo "Sent the ${GITHUB_EVENT_NAME} event to the orchestration server: ${message:-stored}, activity $(jq -r '.activity // ""' "${work}/answer.json" 2> /dev/null || true)"
+      outcome queued
+      exit 0
+      ;;
+    000) last="it didn't answer, $(head -c 200 "${work}/curl.err")" ;;
+    *) last="it answered ${code}, ${message:-no message}" ;;
+  esac
+  echo "Try ${try} of ${tries}: ${last}"
+  if ((try < tries)); then
+    sleep "${retry_seconds}"
+  fi
+done
+fallback "${last}"

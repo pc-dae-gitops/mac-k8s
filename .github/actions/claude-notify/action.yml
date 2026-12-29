@@ -1,0 +1,26 @@
+# Sends the event that started the run to the Claude orchestration server's events API, issue #204, see send-event.
+# Used by claude-agent.yaml's notify job, with notify-orchestrator, after authorise has allowed the event. Checks
+# nothing out, so the job stays a few seconds long, or about a minute when the server doesn't answer.
+name: Claude notify
+description: Send the run's event to the Claude orchestration server, which starts the agent when there is room
+inputs:
+  tries:
+    description: How many times to send it before the agent job runs directly
+    default: "5"
+  retry-seconds:
+    description: How long to wait between tries
+    default: "15"
+outputs:
+  outcome:
+    description: queued, the server took it, or fallback, the agent job runs directly, see send-event
+    value: ${{ steps.send.outputs.outcome }}
+runs:
+  using: composite
+  steps:
+    - name: Send the event to the orchestration server
+      id: send
+      shell: bash
+      env:
+        CLAUDE_NOTIFY_TRIES: ${{ inputs.tries }}
+        CLAUDE_NOTIFY_RETRY_SECONDS: ${{ inputs.retry-seconds }}
+      run: '"${GITHUB_ACTION_PATH}/send-event"'

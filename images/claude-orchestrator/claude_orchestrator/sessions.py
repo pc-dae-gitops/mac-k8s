@@ -9,6 +9,11 @@ runner's namespace and ServiceAccount map, in configuration, to the one reposito
 what the agent read, so their contents are never logged.
 
   POST /v1/actions/<owner>/<repo>/<number>   a recovery action, authorised the same way, see actions.py
+  POST /v1/events/<owner>/<repo>/<number>    an event from claude-agent.yaml's notify job, authorised by a token for
+                                             the events audience from the repository's general runners, see
+                                             activities.py, issue #204
+  GET  /v1/activities[?format=text]          the activities the scheduler knows: running, queued, paused and
+  GET  /v1/activities/<owner>/<repo>/<number>  recently done, for humans and agents, no token, see activities.py
 """
 
 import hashlib
@@ -203,7 +208,10 @@ def _remove(path: str) -> None:
 MAX_ACTION_BYTES = 16 * 1024
 
 
-def make_handler(config: Config, store: SessionStore, reviewer: TokenReviewer, actions=None):
+MAX_EVENT_BYTES = 4 * 1024
+
+
+def make_handler(config: Config, store: SessionStore, reviewer: TokenReviewer, actions=None, events=None):
     max_bytes = config.max_session_mb * 1024 * 1024
 
     class Handler(BaseHTTPRequestHandler):
@@ -248,8 +256,16 @@ def make_handler(config: Config, store: SessionStore, reviewer: TokenReviewer, a
             if not auth.startswith("Bearer ") or len(auth) < 8:
                 self._reply(401, "a bearer token is required")
                 return None
-            identity = reviewer.review(auth[7:].strip())
-            target = config.repository_for(*identity) if identity else None
+            if api == "events":
+                # The notify job's token, for the events audience, from the repository's general runners
+                if events is None:
+                    self._reply(404, "the events API isn't on on this server")
+                    return None
+                identity = events.reviewer.review(auth[7:].strip())
+                target = config.events_repository_for(*identity) if identity else None
+            else:
+                identity = reviewer.review(auth[7:].strip())
+                target = config.repository_for(*identity) if identity else None
             if not target or target.repo.lower() != f"{owner}/{repo}".lower():
                 log.warning("refused %s %s/%s#%s for %s", self.command, owner, repo, number,
                             ":".join(identity) if identity else "an invalid token")
@@ -260,6 +276,9 @@ def make_handler(config: Config, store: SessionStore, reviewer: TokenReviewer, a
         def do_GET(self):  # noqa: N802
             if self.path == "/healthz":
                 self._reply(200, "ok")
+                return
+            if self.path.split("?", 1)[0].rstrip("/") == "/v1/activities" or self.path.startswith("/v1/activities/"):
+                self._activities()
                 return
             route = self._route()
             if not route:
@@ -284,6 +303,9 @@ def make_handler(config: Config, store: SessionStore, reviewer: TokenReviewer, a
                 _remove(path)
 
         def do_POST(self):  # noqa: N802
+            if self.path.startswith("/v1/events/"):
+                self._event()
+                return
             route = self._route("actions")
             if not route:
                 return
@@ -303,6 +325,59 @@ def make_handler(config: Config, store: SessionStore, reviewer: TokenReviewer, a
             body = self.rfile.read(length)
             repository = config.repository(f"{route[0]}/{route[1]}")
             status, answer = actions.handle(repository, route[2], body)
+            data = (json.dumps(answer) + "\n").encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _activities(self):
+            """The status API, issue #204: no token, the NetworkPolicy decides who reaches it, and it shows no
+            comment bodies."""
+            if events is None:
+                self._reply(404, "the scheduler isn't on on this server")
+                return
+            path, _, query = self.path.partition("?")
+            parts = path.rstrip("/").split("/")
+            if len(parts) == 3:
+                status, answer = events.status()
+            elif len(parts) == 6 and valid_repo_part(parts[3]) and valid_repo_part(parts[4]) and NUMBER.match(parts[5]):
+                status, answer = events.status(f"{parts[3]}/{parts[4]}", int(parts[5]))
+            else:
+                self._reply(400, "the path must be /v1/activities or /v1/activities/<owner>/<repo>/<number>")
+                return
+            if "format=text" in query.split("&") and status == 200:
+                from .activities import status_text
+                view = answer if len(parts) == 3 else dict(answer and {"activities": [answer]}, generated="")
+                data = status_text(view).encode()
+                content_type = "text/plain; charset=utf-8"
+            else:
+                data = (json.dumps(answer, indent=1) + "\n").encode()
+                content_type = "application/json"
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _event(self):
+            route = self._route("events")
+            if not route:
+                return
+            try:
+                length = int(self.headers.get("Content-Length", ""))
+            except ValueError:
+                self.close_connection = True
+                self._reply(411, "Content-Length is required")
+                return
+            if length <= 0 or length > MAX_EVENT_BYTES:
+                self.close_connection = True
+                self._reply(400 if length <= 0 else 413, "the body must be a JSON object of at most 4KB")
+                return
+            body = self.rfile.read(length)
+            repository = config.repository(f"{route[0]}/{route[1]}")
+            status, answer = events.handle(config, repository.repo, route[2], body)
             data = (json.dumps(answer) + "\n").encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -363,8 +438,9 @@ def make_handler(config: Config, store: SessionStore, reviewer: TokenReviewer, a
     return Handler
 
 
-def serve(config: Config, store: SessionStore, reviewer: TokenReviewer, port: Optional[int] = None, actions=None):
+def serve(config: Config, store: SessionStore, reviewer: TokenReviewer, port: Optional[int] = None, actions=None,
+          events=None):
     server = ThreadingHTTPServer(("", config.listen_port if port is None else port),
-                                 make_handler(config, store, reviewer, actions))
+                                 make_handler(config, store, reviewer, actions, events))
     server.daemon_threads = True
     return server

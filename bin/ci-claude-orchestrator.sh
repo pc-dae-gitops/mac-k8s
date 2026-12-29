@@ -82,7 +82,7 @@ if helm template x "${CHART}" --set 'config.repositories[0].repo=not-a-repositor
 fi
 
 # The config.json the server reads, loaded by the server's own code
-yq 'select(.kind == "ConfigMap") | .data["config.json"]' "${work}/repos-out.yaml" > "${work}/config.json"
+yq 'select(.kind == "ConfigMap" and .metadata.name == "claude-orchestrator") | .data["config.json"]' "${work}/repos-out.yaml" > "${work}/config.json"
 (cd "${IMAGE_DIR}" && "${work}/venv/bin/python" -I -c '
 import sys
 sys.path.insert(0, ".")
@@ -112,7 +112,7 @@ assert [(r.repo, r.namespace, r.merge) for r in c.repositories] == [
 # The EKS cluster's server
 helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator -f "${work}/repos.yaml" \
     --set config.runnerPrefix=aws > "${work}/aws.yaml" || fail "helm template with runnerPrefix aws"
-yq 'select(.kind == "ConfigMap") | .data["config.json"]' "${work}/aws.yaml" > "${work}/aws-config.json"
+yq 'select(.kind == "ConfigMap" and .metadata.name == "claude-orchestrator") | .data["config.json"]' "${work}/aws.yaml" > "${work}/aws-config.json"
 [[ "$(jq -r '.runnerPrefix' "${work}/aws-config.json")" == aws ]] ||
     fail "config.runnerPrefix=aws doesn't put \"runnerPrefix\": \"aws\" in config.json"
 (cd "${IMAGE_DIR}" && "${work}/venv/bin/python" -I -c '
@@ -141,9 +141,69 @@ version="$(tr -d '[:space:]' < "${IMAGE_DIR}/VERSION")"
     yq 'select(.kind == "StatefulSet") | .spec.template.spec.containers[0].image')" == \
     "paulcarltondae/claude-orchestrator:0.6.0" ]] || fail "the configuration repositories' imageTag doesn't pin the image"
 [[ "$(yq '.appVersion' "${CHART}/Chart.yaml")" == "${version}" ]] || fail "the chart's appVersion isn't ${version}"
-[[ "$(yq 'select(.kind == "ClusterRole") | .rules | to_json(0)' "${work}/default.yaml")" == \
+[[ "$(yq 'select(.kind == "ClusterRole" and (.metadata.name | test("-token-review$"))) | .rules | to_json(0)' "${work}/default.yaml")" == \
     '[{"apiGroups":["authentication.k8s.io"],"resources":["tokenreviews"],"verbs":["create"]}]' ]] ||
     fail "the ClusterRole grants more than creating TokenReviews"
+
+echo "--- the scheduler in the chart, issue #204"
+# Its ClusterRole only reads nodes and lists pods, and only with readCluster
+[[ "$(yq 'select(.kind == "ClusterRole" and (.metadata.name | test("-scheduler$"))) | .rules | to_json(0)' "${work}/default.yaml")" == \
+    '[{"apiGroups":[""],"resources":["nodes"],"verbs":["get","list"]},{"apiGroups":[""],"resources":["pods"],"verbs":["list"]}]' ]] ||
+    fail "the scheduler's ClusterRole grants more than reading nodes and listing pods"
+[[ "$(yq ea '[select(.kind == "ClusterRole")] | length' "${work}/default.yaml")" == 2 ]] ||
+    fail "the chart renders a ClusterRole other than the TokenReview and scheduler ones by default"
+[[ "$(helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator --set scheduler.readCluster=false |
+    yq ea '[select(.kind == "ClusterRole" or .kind == "ClusterRoleBinding")] | length')" == 2 ]] ||
+    fail "scheduler.readCluster=false still renders the scheduler's ClusterRole"
+# Its rules, a ConfigMap of their own mounted as a directory, so a change reaches the server without a restart, and
+# the server loads them
+yq 'select(.kind == "ConfigMap" and .metadata.name == "claude-orchestrator-scheduler") | .data["scheduler.json"]' \
+    "${work}/default.yaml" > "${work}/scheduler.json"
+(cd "${IMAGE_DIR}" && "${PYTHON:-python3}" -c '
+import json, sys
+sys.path.insert(0, ".")
+from claude_orchestrator.scheduler import parse_rules
+rules = parse_rules(json.load(open(sys.argv[1])))
+assert [c["name"] for c in rules["classes"]] == ["alert", "pull-request", "issue"], rules["classes"]
+assert rules["enabled"] and rules["maxRuns"] == 2 and rules["pause"]["enabled"]
+' "${work}/scheduler.json") || fail "the chart's scheduler rules aren't ones the server loads, or not the defaults"
+[[ "$(yq 'select(.kind == "StatefulSet") | .spec.template.spec.containers[0].volumeMounts[] | select(.name == "scheduler") | .mountPath + "," + (.subPath // "")' "${work}/default.yaml")" == \
+    "/etc/claude-orchestrator-scheduler," ]] ||
+    fail "the scheduler's rules aren't mounted as a directory at /etc/claude-orchestrator-scheduler"
+[[ "$(yq 'select(.kind == "StatefulSet") | .spec.template.metadata.annotations | keys | join(",")' "${work}/default.yaml")" == \
+    *scheduler* ]] && fail "a change to the scheduler's rules restarts the server"
+if helm template x "${CHART}" --set scheduler.maxRuns=-1 > "${work}/bad-scheduler.yaml" 2> /dev/null; then
+    yq 'select(.kind == "ConfigMap" and .metadata.name == "claude-orchestrator-scheduler") | .data["scheduler.json"]' \
+        "${work}/bad-scheduler.yaml" > "${work}/bad-scheduler.json"
+    (cd "${IMAGE_DIR}" && "${PYTHON:-python3}" -c '
+import json, sys
+sys.path.insert(0, ".")
+from claude_orchestrator.scheduler import parse_rules
+try:
+    parse_rules(json.load(open(sys.argv[1])))
+except ValueError:
+    sys.exit(0)
+sys.exit(1)
+' "${work}/bad-scheduler.json") || fail "the server takes scheduler rules with maxRuns -1"
+fi
+# The events API: each repository's eventsNamespace, the general runners', reaches the server
+helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator \
+    --set 'config.repositories[0].repo=a/b' --set 'config.repositories[0].namespace=claude-a-b' \
+    --set 'config.repositories[0].eventsNamespace=arc-a-b-runners' --set 'networkPolicy.statusFrom[0]=ops' \
+    > "${work}/events.yaml" || fail "helm template with an eventsNamespace"
+[[ "$(yq 'select(.kind == "NetworkPolicy") | .spec.ingress[0].from[0].namespaceSelector.matchExpressions[0].values | join(",")' \
+    "${work}/events.yaml")" == "claude-a-b,arc-a-b-runners,ops" ]] ||
+    fail "the NetworkPolicy doesn't let the repository's eventsNamespace and statusFrom in"
+yq 'select(.kind == "ConfigMap" and .metadata.name == "claude-orchestrator") | .data["config.json"]' "${work}/events.yaml" \
+    > "${work}/events-config.json"
+(cd "${IMAGE_DIR}" && "${PYTHON:-python3}" -c '
+import sys
+sys.path.insert(0, ".")
+from claude_orchestrator import config
+c = config.load(sys.argv[1])
+assert c.events_repository_for("arc-a-b-runners", "arc-runner-sa").repo == "a/b"
+assert c.events_repository_for("claude-a-b", "claude-runner-sa") is None
+' "${work}/events-config.json") || fail "the server doesn't map the eventsNamespace's runners to their repository"
 [[ "$(yq 'select(.kind == "Service") | .spec.type' "${work}/default.yaml")" == ClusterIP ]] ||
     fail "the session store isn't cluster-internal"
 
@@ -156,7 +216,7 @@ helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator -f 
 helm lint "${CHART}" -f "${work}/repos.yaml" --set config.actions.enabled=true || fail "helm lint with actions"
 kubeconform -strict -summary -kubernetes-version "${KUBERNETES_VERSION}" "${work}/actions.yaml" \
     "${work}/actions-no-policy.yaml" || fail "kubeconform with actions"
-yq 'select(.kind == "ConfigMap") | .data["config.json"]' "${work}/actions.yaml" > "${work}/actions-config.json"
+yq 'select(.kind == "ConfigMap" and .metadata.name == "claude-orchestrator") | .data["config.json"]' "${work}/actions.yaml" > "${work}/actions-config.json"
 (cd "${IMAGE_DIR}" && "${work}/venv/bin/python" -I -c '
 import sys
 sys.path.insert(0, ".")
@@ -236,7 +296,7 @@ assert a.allowed == config.DEFAULT_ALLOWED and a.kinds == config.DEFAULT_KINDS
 ' "${work}/actions-config.json") || fail "the server doesn't apply the default kinds and allowed the chart leaves out"
 # Turning a verb off renders allowed, without it
 helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator --set config.actions.allowed.restart=null |
-    yq 'select(.kind == "ConfigMap") | .data["config.json"]' > "${work}/no-restart.json" ||
+    yq 'select(.kind == "ConfigMap" and .metadata.name == "claude-orchestrator") | .data["config.json"]' > "${work}/no-restart.json" ||
     fail "helm template with config.actions.allowed.restart=null"
 [[ "$(jq -c '.actions | (has("kinds"), (.allowed | has("restart")), (.allowed | has("delete")))' "${work}/no-restart.json" |
     tr '\n' ' ')" == "false false true " ]] ||
@@ -276,7 +336,7 @@ policy_vars="$(yq 'select(.kind == "ValidatingAdmissionPolicy") | .spec.variable
     fail "the admission policy's deletes don't follow allowed.delete"
 [[ "$(yq '.releaseCustomResource' <<< "${policy_vars}")" == false ]] ||
     fail "the admission policy allows delete-custom-resources' deletes that are off"
-yq 'select(.kind == "ConfigMap") | .data["config.json"]' "${work}/custom.yaml" > "${work}/custom-config.json"
+yq 'select(.kind == "ConfigMap" and .metadata.name == "claude-orchestrator") | .data["config.json"]' "${work}/custom.yaml" > "${work}/custom-config.json"
 (cd "${IMAGE_DIR}" && "${work}/venv/bin/python" -I -c '
 import sys
 sys.path.insert(0, ".")
@@ -314,7 +374,9 @@ echo "--- the agent's session client against the session store"
 cat > "${work}/serve.py" <<'PY'
 import json, sys, time
 from claude_orchestrator.actions import Actions
+from claude_orchestrator.activities import Activities, Events, Managed
 from claude_orchestrator.config import parse
+from claude_orchestrator.scheduler import Scheduler
 from claude_orchestrator.kube import Kube
 from claude_orchestrator.sessions import SessionStore, TokenReviewer, serve
 from tests.fake import FakeGitHub
@@ -342,8 +404,15 @@ config = parse({"repositories": [{"repo": "example/repository", "namespace": "cl
                                  {"repo": "example/other", "namespace": "claude-other"}],
                 "dryRun": False, "actions": {"enabled": True, "dryRun": False}})
 actions = Actions(config, Kube(kube), lambda repo: github.client(), "claude-orchestrator")
+# The status API, issue #204, with one activity queued for issue 12
+activities = Activities(None)
+activities.add("example/repository", 12, {"id": "e1", "event": "issues", "action": "labeled", "number": 12,
+                                          "sender": "a-human", "objectId": 0, "url": "", "time": time.time(),
+                                          "runId": 1, "runAttempt": 1})
+scheduler = Scheduler(config, activities, None)
+events = Events(TokenReviewer("claude-orchestrator-events", api), activities, Managed(config, None), scheduler)
 server = serve(config, SessionStore(sys.argv[-2]), TokenReviewer("claude-session-store", api), port=0,
-               actions=actions)
+               actions=actions, events=events)
 with open(sys.argv[-1], "w") as f:
     f.write(str(server.server_address[1]))
 server.serve_forever()
@@ -386,6 +455,27 @@ else
         fail "another namespace's runner restored this repository's session"
     [[ "$(client home1 "${work}/other-token" save "${work}/exec.json")" == "saved=false" ]] ||
         fail "another namespace's runner saved this repository's session"
+
+    echo "--- the agent's agent-activities against the status API, issue #204"
+    ACTIVITIES="${ROOT_DIR}/.github/actions/claude-agent/agent-activities"
+    function activities() {
+        env -i PATH="${PATH}" GITHUB_REPOSITORY=example/repository \
+            CLAUDE_AGENT_SESSION_STORE_URL="http://127.0.0.1:${port}" "${ACTIVITIES}" "$@"
+    }
+    out="$(activities 2>&1)" || fail "agent-activities failed: ${out}"
+    [[ "${out}" == *"example/repository#12"* ]] || fail "agent-activities didn't list the queued activity: ${out}"
+    out="$(activities --json 12 2>&1)" || fail "agent-activities --json 12 failed: ${out}"
+    [[ "$(jq -r '.key + " " + .state + " " + .events[0].sender' <<< "${out}" 2> /dev/null)" == \
+        "example/repository#12 queued a-human" ]] || fail "agent-activities --json 12 printed: ${out}"
+    rc=0
+    activities example/repository#13 > /dev/null 2>&1 || rc=$?
+    [[ "${rc}" == 1 ]] || fail "agent-activities for an issue without an activity exited ${rc}, not 1"
+    rc=0
+    activities 'not a number' > /dev/null 2>&1 || rc=$?
+    [[ "${rc}" == 2 ]] || fail "agent-activities with a bad argument exited ${rc}, not 2"
+    rc=0
+    env -i PATH="${PATH}" "${ACTIVITIES}" > /dev/null 2>&1 || rc=$?
+    [[ "${rc}" == 1 ]] || fail "agent-activities without a server exited ${rc}, not 1"
 
     echo "--- the agent's cluster-action against the actions API"
     ACTION="${ROOT_DIR}/.github/actions/claude-agent/cluster-action"

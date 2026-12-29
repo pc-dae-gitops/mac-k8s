@@ -67,7 +67,7 @@ function render() {
     shift
     helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator "$@" > "${work}/${name}.yaml" ||
         { echo "helm template, ${name}, failed" >&2; exit 1; }
-    yq 'select(.kind == "ConfigMap") | .data["config.json"]' "${work}/${name}.yaml" > "${work}/${name}.json"
+    yq 'select(.kind == "ConfigMap" and .metadata.name == "claude-orchestrator") | .data["config.json"]' "${work}/${name}.yaml" > "${work}/${name}.json"
     configs+=("${work}/${name}.json")
 }
 render defaults

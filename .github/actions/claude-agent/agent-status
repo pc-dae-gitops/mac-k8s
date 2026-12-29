@@ -9,7 +9,8 @@
 #             agent last ran new-comments, or the run's start when it didn't or the run failed
 #   covered   exits 0 when an earlier run of the agent handled what triggered this one, its status comment's
 #             handled-through time is after the trigger, so this run can stop without starting Claude, 1 otherwise
-# Needs GH_TOKEN, GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_EVENT_NAME, GITHUB_EVENT_PATH, CLAUDE_AGENT_NUMBER, the issue
+# Needs GH_TOKEN, GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_EVENT_NAME, GITHUB_EVENT_PATH, or CLAUDE_AGENT_EVENT_NAME and
+# CLAUDE_AGENT_EVENT_PATH for a run the orchestration server dispatched, issue #204, CLAUDE_AGENT_NUMBER, the issue
 # or pull request number, CLAUDE_AGENT_BOT, the agent's login, and CLAUDE_AGENT_STATE_DIR. CLAUDE_AGENT_MODEL,
 # CLAUDE_AGENT_MODEL_SOURCE and CLAUDE_AGENT_MODEL_NOTE, from select-model, add the run's model to the comment.
 
@@ -19,7 +20,7 @@ usage="usage: agent-status start|finish <conclusion> [execution file]|covered"
 repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is not set}"
 number="${CLAUDE_AGENT_NUMBER:?CLAUDE_AGENT_NUMBER is not set}"
 state="${CLAUDE_AGENT_STATE_DIR:?CLAUDE_AGENT_STATE_DIR is not set}"
-event="${GITHUB_EVENT_PATH:?GITHUB_EVENT_PATH is not set}"
+event="${CLAUDE_AGENT_EVENT_PATH:-${GITHUB_EVENT_PATH:?GITHUB_EVENT_PATH is not set}}"
 bot="${CLAUDE_AGENT_BOT:?CLAUDE_AGENT_BOT is not set}"
 run_url="${GITHUB_SERVER_URL:-https://github.com}/${repo}/actions/runs/${GITHUB_RUN_ID:?GITHUB_RUN_ID is not set}"
 marker="<!-- claude-agent-status"
@@ -36,7 +37,7 @@ function now() {
 
 # What started the run, as Markdown, from the event
 function trigger() {
-  jq -r --arg event "${GITHUB_EVENT_NAME:-}" '
+  jq -r --arg event "${CLAUDE_AGENT_EVENT_NAME:-${GITHUB_EVENT_NAME:-}}" '
     if $event == "issue_comment" or $event == "pull_request_review_comment" then
       "[a comment by @\(.comment.user.login)](\(.comment.html_url))"
     elif $event == "pull_request_review" then
@@ -45,6 +46,8 @@ function trigger() {
       "the `\(.label.name)` label, added by @\(.sender.login)"
     elif $event == "issues" and .action == "opened" then
       "the issue, opened by @\(.sender.login)"
+    elif $event == "resume" then
+      "the orchestration server, resuming the work it asked the last run to pause"
     else
       "a `\($event)` event from @\(.sender.login // "unknown")"
     end' "${event}"
@@ -52,10 +55,11 @@ function trigger() {
 
 # When what started the run happened, in UTC, as GitHub's API gives times
 function trigger_time() {
-  jq -r --arg event "${GITHUB_EVENT_NAME:-}" '
+  jq -r --arg event "${CLAUDE_AGENT_EVENT_NAME:-${GITHUB_EVENT_NAME:-}}" '
     if $event == "issue_comment" or $event == "pull_request_review_comment" then .comment.created_at
     elif $event == "pull_request_review" then .review.submitted_at
     elif $event == "issues" and .action == "opened" then .issue.created_at
+    elif $event == "resume" then .resume.created_at
     else (.issue // .pull_request).updated_at
     end // empty' "${event}"
 }

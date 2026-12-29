@@ -107,6 +107,61 @@ runs:
         private-key: ${{ inputs.app-private-key }}
         repositories: ${{ github.event.repository.name }}
 
+    # The event the run is for: the one that started it, or, for a run the orchestration server started with a
+    # workflow_dispatch, issue #204, the event its inputs name, read from the API, see dispatched-event. The later steps
+    # read it from here, and the scripts from CLAUDE_AGENT_EVENT_NAME and CLAUDE_AGENT_EVENT_PATH
+    - name: Read the event the run is for
+      id: event
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
+      run: |
+        mkdir -p "${RUNNER_TEMP}/claude-agent"
+        if [[ "${event_name}" == "workflow_dispatch" ]]; then
+          file="${RUNNER_TEMP}/claude-agent/event.json"
+          bash "${GITHUB_ACTION_PATH}/dispatched-event" "${file}" > "${RUNNER_TEMP}/claude-agent/event.out"
+          name="$(sed -n 's/^event=//p' "${RUNNER_TEMP}/claude-agent/event.out")"
+          dispatched=true
+        else
+          file="${GITHUB_EVENT_PATH}"
+          name="${GITHUB_EVENT_NAME}"
+          dispatched=false
+        fi
+        {
+          echo "CLAUDE_AGENT_EVENT_NAME=${name}"
+          echo "CLAUDE_AGENT_EVENT_PATH=${file}"
+        } >> "${GITHUB_ENV}"
+        # Each field, a multi-line one with a delimiter its value can't contain
+        function field() {
+          local value delimiter
+          value="$(jq -r "$2 // \"\" | tostring" "${file}")"
+          delimiter="CLAUDE_AGENT_$(openssl rand -hex 16)"
+          printf '%s<<%s\n%s\n%s\n' "$1" "${delimiter}" "${value}" "${delimiter}" >> "${GITHUB_OUTPUT}"
+        }
+        echo "name=${name}" >> "${GITHUB_OUTPUT}"
+        echo "dispatched=${dispatched}" >> "${GITHUB_OUTPUT}"
+        field number '.issue.number // .pull_request.number'
+        field is-pr '(.pull_request != null) or (.issue.pull_request != null)'
+        field issue-number '.issue.number'
+        field issue-title '.issue.title'
+        field issue-body '.issue.body'
+        field issue-labels '[.issue.labels[]?.name] | join(",")'
+        field issue-is-pr '.issue.pull_request != null'
+        field issue-author '.issue.user.login'
+        field comment-body '.comment.body'
+        field comment-url '.comment.html_url'
+        field sender '.sender.login'
+        field pr-number '.pull_request.number'
+        field pr-author '.pull_request.user.login'
+        field pr-head '.pull_request.head.ref'
+        field review-id '.review.id'
+        field review-state '.review.state'
+        field review-body '.review.body'
+        field review-url '.review.html_url'
+        field label-name '.label.name'
+        field action '.action'
+        field activity '.claude_orchestrator.activity'
+
     - name: Get the agent's identity
       id: bot
       shell: bash
@@ -122,7 +177,7 @@ runs:
     - name: Set up the run's state
       shell: bash
       env:
-        NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+        NUMBER: ${{ steps.event.outputs.number }}
         AGENT_BOT: ${{ steps.bot.outputs.login }}
       run: |
         state="${RUNNER_TEMP}/claude-agent/state"
@@ -197,7 +252,7 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ steps.app-token.outputs.token }}
-        CLAUDE_AGENT_IS_PR: ${{ github.event.pull_request != null || github.event.issue.pull_request != null }}
+        CLAUDE_AGENT_IS_PR: ${{ steps.event.outputs.is-pr }}
       run: bash "${GITHUB_ACTION_PATH}/agent-session" restore >> "${GITHUB_OUTPUT}"
 
     # The agent's MCP servers: Grafana's, read only, when the runner scale set's CLAUDE_AGENT_GRAFANA_URL is set, see
@@ -226,6 +281,7 @@ runs:
         install -m 755 "${GITHUB_ACTION_PATH}/wait-checks" "${HOME}/.local/bin/wait-checks"
         install -m 755 "${GITHUB_ACTION_PATH}/activity-log" "${HOME}/.local/bin/activity-log"
         install -m 755 "${GITHUB_ACTION_PATH}/cluster-action" "${HOME}/.local/bin/cluster-action"
+        install -m 755 "${GITHUB_ACTION_PATH}/agent-activities" "${HOME}/.local/bin/agent-activities"
         mcp_config="$(bash "${GITHUB_ACTION_PATH}/mcp-config" "${RUNNER_TEMP}/claude-agent/mcp.json")"
         echo "mcp-config=${mcp_config}" >> "${GITHUB_OUTPUT}"
         if [[ -n "${mcp_config}" ]]; then
@@ -309,26 +365,32 @@ runs:
         MAX_TURNS: ${{ inputs.max-turns }}
         EXTRA_TOOLS: ${{ inputs.extra-allowed-tools }}
         MCP_CONFIG: ${{ steps.policy.outputs.mcp-config }}
-        ISSUE_NUMBER: ${{ github.event.issue.number }}
-        ISSUE_TITLE: ${{ github.event.issue.title }}
-        ISSUE_BODY: ${{ github.event.issue.body }}
-        ISSUE_LABELS: ${{ join(github.event.issue.labels.*.name, ',') }}
-        COMMENT_BODY: ${{ github.event.comment.body }}
-        SENDER: ${{ github.event.sender.login }}
+        # From the event the run is for, the dispatched one's too, issue #204
+        ISSUE_NUMBER: ${{ steps.event.outputs.issue-number }}
+        ISSUE_TITLE: ${{ steps.event.outputs.issue-title }}
+        ISSUE_BODY: ${{ steps.event.outputs.issue-body }}
+        ISSUE_LABELS: ${{ steps.event.outputs.issue-labels }}
+        COMMENT_BODY: ${{ steps.event.outputs.comment-body }}
+        COMMENT_URL: ${{ steps.event.outputs.comment-url }}
+        SENDER: ${{ steps.event.outputs.sender }}
         AGENT_BOT: ${{ steps.bot.outputs.login }}
         # A comment on a pull request, or a review, and who opened the pull request
-        ISSUE_IS_PR: ${{ github.event.issue.pull_request != null }}
-        ISSUE_AUTHOR: ${{ github.event.issue.user.login }}
-        PR_NUMBER: ${{ github.event.pull_request.number }}
-        PR_AUTHOR: ${{ github.event.pull_request.user.login }}
-        PR_HEAD: ${{ github.event.pull_request.head.ref }}
-        REVIEW_ID: ${{ github.event.review.id }}
-        REVIEW_STATE: ${{ github.event.review.state }}
-        REVIEW_BODY: ${{ github.event.review.body }}
+        ISSUE_IS_PR: ${{ steps.event.outputs.issue-is-pr }}
+        ISSUE_AUTHOR: ${{ steps.event.outputs.issue-author }}
+        PR_NUMBER: ${{ steps.event.outputs.pr-number }}
+        PR_AUTHOR: ${{ steps.event.outputs.pr-author }}
+        PR_HEAD: ${{ steps.event.outputs.pr-head }}
+        REVIEW_ID: ${{ steps.event.outputs.review-id }}
+        REVIEW_STATE: ${{ steps.event.outputs.review-state }}
+        REVIEW_BODY: ${{ steps.event.outputs.review-body }}
+        REVIEW_URL: ${{ steps.event.outputs.review-url }}
+        DISPATCHED: ${{ steps.event.outputs.dispatched }}
+        ACTIVITY: ${{ steps.event.outputs.activity }}
+        NUMBER: ${{ steps.event.outputs.number }}
         SESSION_ID: ${{ steps.session.outputs.session-id }}
         SESSION_FROM: ${{ steps.session.outputs.from }}
         ORCHESTRATOR_BOT: ${{ inputs.orchestrator-app-slug != '' && format('{0}[bot]', inputs.orchestrator-app-slug) || '' }}
-        LABEL_NAME: ${{ github.event.label.name }}
+        LABEL_NAME: ${{ steps.event.outputs.label-name }}
         START_LABEL: ${{ inputs.alert-start-label }}
       run: |
         # A new issue that doesn't mention the trigger phrase or have the label, the action's tag mode handles the rest,
@@ -344,13 +406,14 @@ runs:
         fi
         # A queued alert issue whose turn has come, the agent's App added the alert queue's start label, issue #173,
         # gets the prompt the issue being opened would have
-        event_action="$(jq -r .action "${GITHUB_EVENT_PATH}" 2> /dev/null || true)"
+        event_name="${CLAUDE_AGENT_EVENT_NAME:-${GITHUB_EVENT_NAME}}"
+        event_action="$(jq -r .action "${CLAUDE_AGENT_EVENT_PATH:-${GITHUB_EVENT_PATH}}" 2> /dev/null || true)"
         dequeued=false
         if [[ "${event_action}" == "labeled" && "${SENDER}" == "${AGENT_BOT}" && -n "${START_LABEL:-}" &&
               "${LABEL_NAME:-}" == "${START_LABEL}" ]]; then
           dequeued=true
         fi
-        if [[ "${GITHUB_EVENT_NAME}" == "issues" && ( "${event_action}" == "opened" || "${dequeued}" == "true" ) &&
+        if [[ "${event_name}" == "issues" && ( "${event_action}" == "opened" || "${dequeued}" == "true" ) &&
               ( "${AUTO_RESPOND}" == "true" || "${agent_sender}" == "true" ) &&
               "${ISSUE_TITLE}${ISSUE_BODY}" != *"${TRIGGER}"* &&
               ( ",${ISSUE_LABELS}," != *",${LABEL},"* || "${agent_sender}" == "true" ) ]]; then
@@ -370,7 +433,7 @@ runs:
         outcome there with report-origin ${ISSUE_NUMBER} <body file>: the pull request's link and that a human must review and
         approve it, your questions, or the steps and commands a human must take, copied in full, or why it can't be done."
           fi
-        elif [[ "${GITHUB_EVENT_NAME}" == "issue_comment" && -n "${ORCHESTRATOR_BOT}" && "${SENDER}" == "${ORCHESTRATOR_BOT}" ]]; then
+        elif [[ "${event_name}" == "issue_comment" && -n "${ORCHESTRATOR_BOT}" && "${SENDER}" == "${ORCHESTRATOR_BOT}" ]]; then
           # A nudge from the orchestration server, issue #118. authorise only lets its comments through when they mention
           # the trigger phrase, its other notices don't
           prompt="The orchestration server, which watches for what the agent hasn't done, has posted a comment on #${ISSUE_NUMBER} in ${GITHUB_REPOSITORY}:
@@ -380,7 +443,7 @@ runs:
         for a pull request. Follow the policy in your user instructions. Answer the comments from humans since your last reply,
         carry on with what an earlier run didn't finish, fix the cause of failed runs on the pull request's branch, or carry on
         with the work that waited on a merge, and say what you did in a comment, or a pull request if it needs a change."
-        elif [[ "${GITHUB_EVENT_NAME}" == "issue_comment" && "${SENDER}" == "${AGENT_BOT}" &&
+        elif [[ "${event_name}" == "issue_comment" && "${SENDER}" == "${AGENT_BOT}" &&
                 "${COMMENT_BODY}" == "<!-- claude-agent-report"* ]]; then
           # A report posted by the agents' App, on an issue another agent's issue was raised from, see report-origin,
           # or on the agent's pull request by the merge job, see wait-pr-checks. authorise only lets the App's
@@ -393,7 +456,7 @@ runs:
         logs, fix the cause on the pull request's branch, or rerun a transient failure, and say what you did. If this issue was
         itself raised by another agent and its outcome has changed, report that with report-origin ${ISSUE_NUMBER} <body file>.
         Reply with a comment, or a pull request if it needs a change."
-        elif [[ "${GITHUB_EVENT_NAME}" == "pull_request_review" && "${PR_AUTHOR}" == "${AGENT_BOT}" &&
+        elif [[ "${event_name}" == "pull_request_review" && "${PR_AUTHOR}" == "${AGENT_BOT}" &&
                 "${REVIEW_BODY}" != *"${TRIGGER}"* ]]; then
           # A review of the agent's own pull request, it's for the agent, no trigger phrase needed. Approvals don't get
           # here, the merge job handles them
@@ -406,19 +469,59 @@ runs:
         ${PR_HEAD}: check it out, commit and push to it. Then reply with gh pr comment ${PR_NUMBER} --body-file, saying what you changed
         for each inline comment, by its file and line, and answering any questions. If you disagree with a comment, or it is
         unclear, say so in the reply rather than changing the code."
-        elif [[ "${GITHUB_EVENT_NAME}" == "issue_comment" && "${COMMENT_BODY}" != *"${TRIGGER}"* &&
+        elif [[ "${event_name}" == "issue_comment" && "${COMMENT_BODY}" != *"${TRIGGER}"* &&
                 "${ISSUE_IS_PR}" == "true" && "${ISSUE_AUTHOR}" == "${AGENT_BOT}" ]]; then
           # A comment on the agent's own pull request, it's for the agent, no trigger phrase needed
           prompt="A new comment has been added to your pull request #${ISSUE_NUMBER} in ${GITHUB_REPOSITORY}. Read the conversation with
         gh pr view ${ISSUE_NUMBER} --comments, and its reviews with pr-review-comments ${ISSUE_NUMBER}, and act on the comments from humans since your last reply.
         Follow the policy in your user instructions. If it asks for a change, make it on the pull request's branch, commit and
         push to it, then reply with gh pr comment ${ISSUE_NUMBER} --body-file."
-        elif [[ "${GITHUB_EVENT_NAME}" == "issue_comment" && "${COMMENT_BODY}" != *"${TRIGGER}"* &&
+        elif [[ "${event_name}" == "issue_comment" && "${COMMENT_BODY}" != *"${TRIGGER}"* &&
                 ",${ISSUE_LABELS}," == *",${LABEL},"* ]]; then
           # A comment on an issue with the label, no trigger phrase needed while the label is on it
           prompt="A new comment has been added to issue #${ISSUE_NUMBER} in ${GITHUB_REPOSITORY}, which has the ${LABEL} label. Read the
         issue and its comments with gh issue view ${ISSUE_NUMBER} --comments, and act on the comments from humans since your last reply.
         Follow the policy in your user instructions, and reply with a comment on the issue, or a pull request if it asks for a change."
+        fi
+        # A run the orchestration server started from its queue, issue #204, has no event for the action's tag mode to
+        # read, so every event gets a prompt. One the cases above don't cover: a comment or review that mentions the
+        # trigger phrase, an issue labelled for the agent or opened mentioning it, or a run the server paused, resumed
+        if [[ "${DISPATCHED:-false}" == "true" ]]; then
+          if [[ -z "${prompt}" ]]; then
+            case "${event_name}" in
+              resume)
+                prompt="The orchestration server asked your last run on #${NUMBER} in ${GITHUB_REPOSITORY} to pause, as more urgent work was
+        waiting for room in the cluster, and that run has finished. It has now started you again on it. Read the conversation
+        with gh issue view ${NUMBER} --comments, or gh pr view ${NUMBER} --comments and pr-review-comments ${NUMBER} for a pull
+        request, check what your last run said was done and what was left, and carry on from there. Follow the policy in
+        your user instructions."
+                ;;
+              issues)
+                prompt="Issue #${ISSUE_NUMBER} in ${GITHUB_REPOSITORY}, \"${ISSUE_TITLE}\", was $([[ "${event_action}" == labeled ]] && echo "labelled ${LABEL_NAME:-} for you by @${SENDER}" || echo "opened by @${SENDER}, mentioning ${TRIGGER}").
+        Read it, and its comments, with gh issue view ${ISSUE_NUMBER} --comments. Follow the policy in your user instructions.
+        If it is a question, or needs no change, answer it with gh issue comment ${ISSUE_NUMBER}.
+        If it asks for a change to this repository, make it on a new branch whose name starts with ${BRANCH_PREFIX}issue-${ISSUE_NUMBER}-,
+        push it, open a pull request with gh pr create that says Closes #${ISSUE_NUMBER}, then comment on the issue with its link.
+        If it needs a change to another repository, raise an issue there with raise-issue and comment with its link.
+        If it is unclear, comment with the questions you need answered, a human replies mentioning ${TRIGGER}."
+                ;;
+              pull_request_review)
+                prompt="@${SENDER} has reviewed pull request #${PR_NUMBER} in ${GITHUB_REPOSITORY}, review ${REVIEW_ID}, ${REVIEW_STATE}, mentioning ${TRIGGER}:
+        ${REVIEW_URL}. Read the review and its inline comments with pr-review-comments ${PR_NUMBER}, and the conversation with
+        gh pr view ${PR_NUMBER} --comments. Follow the policy in your user instructions, do what it asks, and reply with
+        gh pr comment ${PR_NUMBER} --body-file."
+                ;;
+              *)
+                prompt="@${SENDER} mentioned ${TRIGGER} in a comment on #${NUMBER} in ${GITHUB_REPOSITORY}: ${COMMENT_URL}.
+        Read it, and the conversation, with gh issue view ${NUMBER} --comments, or gh pr view ${NUMBER} --comments and
+        pr-review-comments ${NUMBER} for a pull request. Follow the policy in your user instructions, do what the comment
+        asks, and reply with a comment, or a pull request if it asks for a change."
+                ;;
+            esac
+          fi
+          prompt="${prompt}
+        The orchestration server started this run from its queue, activity ${ACTIVITY:-#${NUMBER}}, rather than the event
+        itself. agent-activities lists what the other agents are working on and what is queued."
         fi
         # A resumed session remembers the last run, but not that the runner was replaced since
         if [[ -n "${prompt}" && -n "${SESSION_ID:-}" ]]; then

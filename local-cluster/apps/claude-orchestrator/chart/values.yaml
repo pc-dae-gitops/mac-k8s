@@ -36,9 +36,13 @@ extraEnv: []
 service:
   port: 8080
 
-# Only the repositories' Claude agent runner namespaces can reach the session store
+# Only the repositories' Claude agent runner namespaces can reach the session store, their eventsNamespace the events
+# API, and both the status API, issue #204
 networkPolicy:
   enabled: true
+  # More namespaces that may read the status API, GET /v1/activities, which needs no token. A human reads it with
+  # kubectl port-forward, which the NetworkPolicy doesn't apply to
+  statusFrom: []
 
 # The server's configuration, see images/claude-orchestrator/claude_orchestrator/config.py
 config:
@@ -92,6 +96,7 @@ config:
   # job and the server never both merge, see the README's switch-over. For example:
   #   - repo: pc-dae-gitops/mac-k8s
   #     namespace: claude-pc-dae-gitops-mac-k8s
+  #     eventsNamespace: arc-pc-dae-gitops-mac-k8s-runners
   #     merge: false
   # selfPaths lists the repository's path prefixes that make up this server's own release, e.g. the configuration
   # repository's apps.yaml that pins its imageTag. After merging a pull request that touches one, and watching its runs
@@ -106,6 +111,12 @@ config:
   # merging, a pull request that changes a file, or a component's files, its base branch has also changed since its
   # merge base isn't merged, as its checks ran without that change, and the agent is asked to rebase it, issue #189.
   # Without the file only the files both changed count, "" turns that check off
+  # eventsNamespace is the namespace of the repository's general runners, arc-<owner>-<repository>-runners, whose
+  # eventsServiceAccount, arc-runner-sa by default, may send the repository's events to the events API, issue #204.
+  # claude-agent.yaml's notify job sends them with notify-orchestrator, from runners whose arc-runners release has
+  # orchestratorEvents on, and the scheduler starts the agent. The NetworkPolicy lets the namespace in. Without it the
+  # repository's events are refused, and its agent runs directly. Releases before 0.17.0 reject it, set it only once
+  # the pinned imageTag is 0.17.0 or later
   repositories: []
   # The recovery actions API, issue #136: the agent's cluster-action asks the server to restart a Deployment,
   # StatefulSet or DaemonSet, delete something Flux or a controller recreates, reconcile a Flux object, force a
@@ -172,6 +183,70 @@ config:
       resume: [Kustomization, HelmRelease]
       uninstall-without-hooks: [HelmRelease]
       delete-custom-resources: [HelmRelease]
+
+# The scheduler, issue #204, which starts the agent's runs for the events the notify job sends, in priority order, when
+# the cluster has room, after CI/CD. Rendered into its own ConfigMap, claude-orchestrator-scheduler, which the server
+# reads again whenever it changes, within about a minute, without a restart. The server checks it, and keeps the
+# previous rules when it is invalid, logging why. Leave a key out for its default, the server's DEFAULT_RULES in
+# scheduler.py, as shown here. It starts nothing while config.dryRun is true: the events API then answers 503 and the
+# agent runs directly. See images/claude-orchestrator/README.md, "The scheduler"
+scheduler:
+  # false: start nothing, the events API answers 503, and every agent run starts directly, as before the scheduler
+  enabled: true
+  # Agent runs at once across every repository it manages, 0 for no limit but the cluster's memory
+  maxRuns: 2
+  # What an agent run's pod requests, the Claude runner scale sets' runner and BuildKit sidecar together, and the
+  # memory kept free for CI/CD runner pods, e.g. a CD pod's 512Mi runner and 2Gi BuildKit sidecar. A run starts only
+  # when the cluster's free memory, its nodes' allocatable less every pod's requests, is at least both together
+  agentMemory: 1536Mi
+  reserveMemory: 2560Mi
+  # Each class is tried in order, the first whose match fits an activity is its class, so the last must match
+  # everything, match: {}. match takes labels, any of them, pullRequest, true or false, authors, the issue or pull
+  # request's author, and titleRegex. A higher priority runs first, and work already being addressed, an activity the
+  # agent has run on before or with a pull request, gets addressedBoost on top, so it goes before new work of any
+  # class. maxRuns caps a class's runs at once, 0 for only the cluster's room and the overall maxRuns
+  addressedBoost: 1000
+  classes:
+    - name: alert
+      priority: 300
+      match: {labels: [alert]}
+      maxRuns: 0
+    - name: pull-request
+      priority: 200
+      match: {pullRequest: true}
+      maxRuns: 0
+    - name: issue
+      priority: 100
+      match: {}
+      maxRuns: 0
+  # CI/CD goes first: no new run starts while a CI/CD job on the cluster's runners has waited ciQueuedSeconds for one,
+  # a pod in ciNamespaces or agentNamespaces is Pending, or for postMergeHoldMinutes after a merge the orchestrator
+  # made, until its runs on the default branch have started. ciExcludeWorkflows and ciExcludeRunners don't hold it:
+  # the agent's own workflows, and GitHub's hosted runners
+  ciQueuedSeconds: 60
+  postMergeHoldMinutes: 10
+  ciNamespaces: ["arc-*", "cd-*", "*-arc-*", "*-cd-*"]
+  agentNamespaces: ["claude-*", "*-claude-*"]
+  ciExcludeWorkflows: [claude.yaml, claude-review.yaml]
+  ciExcludeRunners: ["ubuntu-*", "windows-*", "macos-*", "claude-*", "*-claude-*"]
+  # A notice on an activity that has waited this long says where it is in the queue and why
+  notice:
+    enabled: true
+    afterMinutes: 2
+  # The last resort: when the first activity in the queue has waited afterMinutes for room, it asks the run of a lower
+  # priority activity that has run for minRunMinutes to pause, with a comment the agent reads, at most maxPerHour times
+  # an hour. The agent stops at a suitable point and the scheduler starts it again later, resuming its session. It never
+  # cancels a run
+  pause:
+    enabled: true
+    afterMinutes: 30
+    minRunMinutes: 20
+    maxPerHour: 2
+  # The rest, their defaults: tickSeconds 15, how often it looks, dispatchTimeoutMinutes 10, how long a started run
+  # may take to appear before it is queued again, maxAttempts 2, how many failed runs an event gets
+  # Read nodes and pods, cluster wide, for the cluster's room: a ClusterRole with get and list on nodes and list on
+  # pods, nothing else. false: only maxRuns limits the runs
+  readCluster: true
 
 # With config.actions.enabled, a ValidatingAdmissionPolicy that holds the server's ServiceAccount to the actions' rule in
 # the API server, whatever its code does: no creates, no subresources, nothing cluster-scoped or in a denied namespace,

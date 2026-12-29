@@ -1,5 +1,5 @@
 **Classification:** Internal
-**Document Status:** Draft v0.7
+**Document Status:** Draft v0.9
 **Review Status:** Unreviewed AI output
 
 # Claude orchestration server
@@ -16,6 +16,8 @@ A small Python server, issue #118, that runs in the kind cluster next to the Cla
 - **It takes recovery actions for the agent, issue #136**, when they are turned on: restarts, deletes that Flux or a
   controller undo by recreating, Flux reconciles, and suspends and resumes. It never changes an object's settings,
   which change by pull request. See "The recovery actions API".
+- **It starts the agent, issue #204.** Events on issues and pull requests come to it, it keeps them on activities,
+  and it starts the agent's runs in order of priority, as the cluster has room, CI/CD first. See "Starting the agent".
 
 It runs no Claude itself. It uses its own GitHub App, `pc-dae-claude-orchestrator`, so its comments appear as
 `pc-dae-claude-orchestrator[bot]`, not as the agent.
@@ -25,6 +27,8 @@ It runs no Claude itself. It uses its own GitHub App, `pc-dae-claude-orchestrato
 | `claude_orchestrator/orchestrator.py` | The poll: nudges, reruns and merges |
 | `claude_orchestrator/sessions.py` | The session store's API, its TokenReview check and its storage, and the actions API's route |
 | `claude_orchestrator/actions.py` | The recovery actions: their checks, rate limits, notices and suspend reminders. Which verbs are on, and for which kinds, is in `config.py`, from `config.actions.allowed` and `kinds` |
+| `claude_orchestrator/activities.py` | The events API's checks and the activities it keeps on its volume, and the status API's answer |
+| `claude_orchestrator/scheduler.py` | The scheduler: its rules, the cluster's room, the CI/CD holds, dispatching and following runs, notices and pauses |
 | `claude_orchestrator/kube.py` | A small Kubernetes API client for the actions, with the server's own ServiceAccount token |
 | `claude_orchestrator/github.py` | A small GitHub REST client: the App's installation tokens, ETag conditional requests and pagination |
 | `claude_orchestrator/config.py` | Its configuration, the `config.json` the chart renders from its values |
@@ -215,6 +219,94 @@ limit.
 
 `bin/ci-claude-orchestrator.sh` runs the agent's own client, `agent-session`, against this server, so the two agree.
 
+## Starting the agent: the events API and the scheduler, issue #204
+
+The server, not each event's own workflow run, starts the Claude agent's runs, so it can run them in order of
+priority and only as many as the cluster has room for. It doesn't replace `claude-agent.yaml`'s `authorise` job, which
+still decides whether an event should start the agent at all.
+
+1. **An event arrives.** A repository's `claude.yaml` calls `claude-agent.yaml` with `notify-orchestrator: true`. Once
+   `authorise` has passed the event, the `notify` job, on the repository's general runners, sends a reference to it,
+   never its text, to `POST /v1/events/<owner>/<repo>/<number>`, with `.github/actions/claude-notify`. On `2xx` the
+   event is queued and the run ends, without starting an agent. On anything else it tries 5 times, 15 seconds apart,
+   about a minute, then the run starts the agent itself, as before.
+2. **It is stored on an activity.** The server keeps its activities in `/data/activities.json` on its volume. An
+   activity is an issue together with the pull requests that close it: an event on a pull request that closes an issue, GitHub's
+   closing issue references, e.g. `Closes #<issue>`, joins the issue's activity, so the agent's work on both is ordered and counted as one.
+3. **The scheduler picks what runs.** Every 15 seconds, and as soon as an event arrives, it orders the queued
+   activities by priority and starts as many as there is room for, with a `workflow_dispatch` of the repository's
+   `claude.yaml`. The dispatch's inputs say which event the run is for: `event`, `action`, `number`, `object-id`,
+   `sender` and `activity`. The run's `authorise` job reads that event back from GitHub, with `dispatched-event`, and
+   checks it again, so a dispatch can't make the agent act on an event that never happened.
+4. **It watches the run.** It finds the run it started, follows it until it finishes, and drops the events the run
+   handled. Events that arrived while it ran start another run. A run that fails is retried once, `maxAttempts`, then
+   it posts a notice on the issue.
+
+### Priorities
+
+The ConfigMap `claude-orchestrator-scheduler`, from the chart's `scheduler` values, holds its rules, so they can be
+set in the configuration repository's `apps.yaml`. The server rereads it when it changes, without a restart, and keeps
+its last good rules when the new ones are invalid.
+
+- **Classes.** Each activity takes the first class whose `match` fits it: by default `alert` (priority 300, issues
+  labelled `alert`), then `pull-request` (200), then `issue` (100), which matches everything else. `match` takes
+  `labels`, any of them, `pullRequest`, `authors` and `titleRegex`. A class's `maxRuns` caps its runs at once.
+- **Work already under way goes first.** An activity the agent has run on before, or that has a pull request, gets
+  `addressedBoost`, 1000, on top. So the next event on an alert or issue already being worked on goes before a new
+  alert, and a new alert before a new question.
+- **Alerts take whatever room there is.** There is no limit on alerts but the overall `maxRuns`, 2 by default, and the
+  cluster's room.
+
+### Room in the cluster, and CI/CD first
+
+- **Memory.** A run starts only when the cluster's free memory, its nodes' allocatable memory less every running or
+  pending pod's requests, is at least `agentMemory` plus `reserveMemory`, the memory kept for CI/CD runner pods. With
+  `readCluster: false` it doesn't read the cluster, and only `maxRuns` limits the runs.
+- **CI/CD holds.** No new run starts while:
+  - a CI/CD job on the cluster's runners, in a repository it manages, has waited `ciQueuedSeconds` for a runner. The
+    agent's own workflows and GitHub's hosted runners don't count
+  - a pod in a CI/CD or agent runner namespace is `Pending`
+  - for `postMergeHoldMinutes` after a merge the server made, until the merge's runs on the default branch have started
+- **Notices.** When an activity has waited `notice.afterMinutes`, it posts one comment on the issue saying where it is
+  in the queue and why, and edits it as that changes.
+
+### Pausing a run, the last resort
+
+The scheduler never cancels an agent run. When the first activity in the queue has waited `pause.afterMinutes` for
+room, and a run on a lower priority activity has run for `pause.minRunMinutes`, it comments on that activity's issue
+asking the agent to pause, at most `pause.maxPerHour` times an hour, and only one at a time. It never pauses a run to
+make room for CI/CD. The agent reads the comment with `new-comments`, saves its work, says on the issue where it got
+to, and stops. Once the run has finished, the scheduler queues a `resume` event, and the next run resumes the session.
+
+### The status API
+
+| Request | Response |
+| --- | --- |
+| `POST /v1/events/<owner>/<repo>/<number>` | The event's reference as JSON. `202` once stored, `503` while the scheduler isn't dispatching, e.g. it is off or `dryRun`, or it can't read the repository's `RUNNER_PREFIX`, and `403` when the repository is managed by another cluster |
+| `GET /v1/activities` | Every activity running, waiting or paused, with its class, priority, place in the queue, why it waits and its run, and the holds and the cluster's room |
+| `GET /v1/activities/<owner>/<repo>/<number>` | The activity that issue or pull request belongs to, `404` when there is none |
+
+- The events API is authorised like the session store, with a TokenReview, for the audience
+  `claude-orchestrator-events`: the token of the repository's `eventsNamespace`'s `eventsServiceAccount`, its general
+  runners' `arc-runner-sa`, projected by the arc-runners chart's `orchestratorEvents`. Each maps to one repository.
+- The status API needs no token, as it shows only what the issues already show. Add `?format=text` for a table.
+  The NetworkPolicy lets in the Claude runner namespaces, the `eventsNamespace`s and `networkPolicy.statusFrom`.
+- The agent reads it with `agent-activities`, see `.github/actions/claude-agent`, to see what other agents are working
+  on and comment on their issues.
+- While the scheduler has a run going or queued on an issue, the poll doesn't nudge it.
+
+### Turning it on for a repository
+
+1. Deploy this release, with `scheduler.enabled: true`, the default, and `dryRun: false`.
+2. Set `eventsNamespace: arc-<owner>-<repository>-runners` on the repository in `config.repositories`.
+3. Turn on `orchestratorEvents` in the arc-runners release of the repository's general runners, with
+   `url: http://claude-orchestrator.claude-orchestrator.svc:8080`.
+4. In the repository's `claude.yaml`, add the `workflow_dispatch` inputs and `notify-orchestrator: true`, as this
+   repository's does.
+
+Until all four are done, the notify job falls back and the agent starts directly. **To roll back,** remove
+`notify-orchestrator: true`, or set `scheduler.enabled: false`, which makes the events API answer `503`.
+
 ## The recovery actions API
 
 Issue #136. Without it, the agent can only write commands "For a human to run" when something in the cluster needs
@@ -369,6 +461,8 @@ The chart's `config` values become `/etc/claude-orchestrator/config.json`. The m
 | `dryRun` | `true` | Logs what it would do, without commenting, rerunning or merging. The session store works either way |
 | `runnerPrefix` | `local` | The `RUNNER_PREFIX` value that means this cluster, `local` for the kind cluster, `aws` for the EKS cluster's server. `""` is `local` too |
 | `repositories` | `[]` | `{repo, namespace, serviceAccount: claude-runner-sa, watch: true, merge: false, selfPaths: [], versionFiles: [VERSION, "*/VERSION"], componentsFile: .github/merge-components.json}` for each repository. `namespace` is its Claude agent runner scale set's. `selfPaths`, path prefixes of the server's own release, raise a rollout check after a merge touching one. `versionFiles`, default `["VERSION", "*/VERSION"]`, glob patterns where `*` also matches `/`, of its image version files: a pull request changing one its base has also changed since its merge base isn't merged, issue #182, `[]` turns that off. `componentsFile`, a JSON file in the repository grouping its files into components: a pull request changing a file, or a component's files, its base has also changed since its merge base isn't merged, issue #189. Without the file only the same files count, `""` turns that off |
+| `repositories[].eventsNamespace`, `eventsServiceAccount` | none, `arc-runner-sa` | The namespace and ServiceAccount of the repository's general runners, which may send its events, see "Starting the agent". Only rendered when set, as releases before 0.17.0 reject it |
+| `schedulerFile`, `eventsAudience` | `/etc/claude-orchestrator-scheduler/scheduler.json`, `claude-orchestrator-events` | Where the scheduler's rules are, from the chart's `scheduler` values, and the events API's token audience |
 | `pollSeconds`, `mergePollSeconds` | `300`, `60` | How often it polls, and how often it moves merges in progress on |
 | `nudgeAfterMinutes`, `lookbackHours` | `15`, `72` | How long a comment can go unanswered, and how far back it looks |
 | `maxReruns`, `mergeWaitMinutes`, `mergeWatchMinutes` | `2`, `60`, `60` | As the merge job's inputs. `maxReruns` also caps the reruns of a queued run |
@@ -461,7 +555,7 @@ The merge job and the server must never both merge, so switch one repository at 
 
 ```bash
 make test                      # pytest in a virtual environment
-../../bin/ci-claude-orchestrator.sh   # everything CI runs: pytest, hadolint, the chart, the session and actions clients
+../../bin/ci-claude-orchestrator.sh   # everything CI runs: pytest, hadolint, the chart, the session, actions and status clients
 ../../bin/test/claude-orchestrator-admission-test.sh  # the actions' RBAC and admission policy, against envtest's API server
 ../../bin/ci-claude-orchestrator-compat.sh   # every earlier release from 0.8.0 loads the config the chart renders
 ```
@@ -475,12 +569,12 @@ make test                      # pytest in a virtual environment
 | AI Platform | Claude Code, through claude-code-action in GitHub Actions |
 | Human Accountable | Paul Carlton |
 | Date of Generation | 22 December 2026, updated 23, 26, 27, 28 and 29 December 2026 |
-| Document Status | Draft v0.8 |
+| Document Status | Draft v0.9 |
 | Review Status | Unreviewed AI output |
 | Classification | Internal |
 | Intended Audience and Distribution Scope | The maintainers of pc-dae-gitops/mac-k8s and its configuration repositories |
 | Personal Data | No |
-| Known Limitations | Tested with recorded GitHub API responses, a local session store, and a read-only dry run against pc-dae-gitops/mac-k8s. Not yet run in the cluster or with the orchestrator GitHub App, which doesn't exist yet. The RUNNER_PREFIX checks are tested with recorded API responses, not with servers running in both clusters. The recovery actions are tested with a fake Kubernetes API, and their RBAC and admission policy against envtest's kube-apiserver with stand-in Flux CRDs, not yet in the kind or EKS cluster |
+| Known Limitations | Tested with recorded GitHub API responses, a local session store, and a read-only dry run against pc-dae-gitops/mac-k8s. Not yet run in the cluster or with the orchestrator GitHub App, which doesn't exist yet. The RUNNER_PREFIX checks are tested with recorded API responses, not with servers running in both clusters. The recovery actions are tested with a fake Kubernetes API, and their RBAC and admission policy against envtest's kube-apiserver with stand-in Flux CRDs, not yet in the kind or EKS cluster. The scheduler, issue #204, is tested with recorded GitHub API responses and a fake Kubernetes API, and `claude-agent.yaml`'s dispatched runs with a stubbed `gh`, not yet with a real `workflow_dispatch` |
 
 ## Input Document Register
 
@@ -501,4 +595,6 @@ make test                      # pytest in a virtual environment
 | IDR-014 | Issue #199, "Orchestrator: a review's commit_id follows a force-pushed head, so don't take it as approval of the new head, and tell the approver to approve again", raised from pc-dae-gitops/aws-eks-voters#367 | Conversation | pc-dae-gitops/mac-k8s, the Claude agent | 28 December 2026 | Internal | The stale approval problem, its evidence on aws-eks-voters#358 and #352, the head arrival check and the approve again comment |
 | IDR-015 | The default branch rulesets of pc-dae-gitops/mac-k8s and pc-dae-gitops/aws-eks-voters, `GET /repos/{repo}/rules/branches/main` | Configuration | GitHub, read with the agent's token | 28 December 2026 | Internal | That both already dismiss stale approvals on push, so GitHub kept these approvals as their diffs didn't change |
 | IDR-016 | Issue #202, "Orchestrator and agent: dismiss an approval a rebase carried over and re-request the reviewer's review", raised from pc-dae-gitops/aws-eks-voters#377 | Conversation | pc-dae-gitops/mac-k8s, the Claude agent | 29 December 2026 | Internal | Dismissing carried-over approvals and requesting the approvers' reviews again with the approve-again comment, and its tests |
-| IDR-005 | AI Training Data / General Knowledge | AI Training Data / General Knowledge | Anthropic | June 2026 | Public | GitHub's REST API, Kubernetes TokenReviews, RBAC, ValidatingAdmissionPolicy and CEL, Flux's reconcile annotations and Python's standard library |
+| IDR-017 | Issue #204, "Design for orchestrator driven agent management" | Conversation | pc-dae-gitops/mac-k8s, Paul Carlton | 29 December 2026 | Internal | The events API, the activities, the scheduler's priorities, capacity and CI/CD holds, pausing, the status API and the fallback |
+| IDR-018 | Closed pull requests #177 and #193, the earlier designs for queueing the agent's runs and an intake events API | Source code | pc-dae-gitops/mac-k8s, the Claude agent | 29 December 2026 | Internal | The events API's TokenReview mapping, the arc-runners chart's projected token and the notify client, reused here |
+| IDR-005 | AI Training Data / General Knowledge | AI Training Data / General Knowledge | Anthropic | June 2026 | Public | GitHub's REST API, including `workflow_dispatch`, Kubernetes TokenReviews, RBAC, ValidatingAdmissionPolicy and CEL, Flux's reconcile annotations and Python's standard library |
