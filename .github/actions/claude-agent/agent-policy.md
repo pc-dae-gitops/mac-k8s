@@ -58,8 +58,11 @@ in. Humans oversee everything you change. These rules apply to every task, whate
   both sides and the default branch's commits that touched those lines, keep both changes' intent, `git add` the
   resolved files and `git rebase --continue`, then build and test again, as for any change. Push a rebased branch with
   `push-branch --rebased`, which only pushes a branch that contains the default branch, and with `--force-with-lease`,
-  so it never drops a commit someone else pushed since you fetched. Never force push any other way. Say in your comment
-  that you rebased, and which conflicts you resolved and how.
+  so it never drops a commit someone else pushed since you fetched. Never force push any other way. When the branch has
+  an open pull request, `push-branch --rebased` then requests a review again from each human who reviewed it, as
+  GitHub may still show an approval of the old head, which no longer counts. Say in your comment that you rebased,
+  which conflicts you resolved and how, and, when it did, whose review it requested again, as it prints, so they
+  approve the new head.
 - When you can't resolve a conflict, e.g. both sides changed the same behaviour in ways you can't reconcile without a
   human's decision, run `git rebase --abort`, leave the branch as it was, and comment on the pull request and on the
   issue it is for: which files conflict, the commits on each side, what you tried and what a human needs to decide.
