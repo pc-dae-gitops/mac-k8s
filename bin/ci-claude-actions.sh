@@ -27,7 +27,7 @@
 # Checks claude-agent.yaml's alert queue jobs, issue #173: intake lets the agents' App's alert-start label through,
 # not its other labels, the dequeued issue gets the new-issue prompt, and the agent job waits for alert-slot.
 # Usage: bin/ci-claude-actions.sh
-# Version: 2.12
+# Version: 2.13
 
 set -euo pipefail
 
