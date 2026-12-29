@@ -4,28 +4,31 @@
 # The ResourceSet (local-cluster/resourcesets/apps.yaml) creates the namespaces and Flux Kustomizations,
 # this script writes each app's secrets to Vault and the Vault policies and roles used by External Secrets, and
 # creates the image pull secret, proxy-config and custom-ca ConfigMaps used by the apps in a corporate environment
-# Version: 2.2
+# Version: 2.3
 # Author: Paul Carlton (mailto:paul.carlton@dae.mn)
 
 set -euo pipefail
 
 function usage()
 {
-    echo "usage ${0} [--debug]" >&2
+    echo "usage ${0} [--debug] [--skip-hooks]" >&2
     echo "This script will write app secrets to Vault, configure Vault Kubernetes auth and add the corporate environment settings for each app" >&2
     echo "Apps and their secrets are read from <target_path>/apps/inputs/apps.yaml, target_path defaults to local-cluster" >&2
     echo "  --debug: emmit debugging information" >&2
+    echo "  --skip-hooks: don't run the apps' deploy.preScript and deploy.postScript scripts" >&2
 }
 
 function args()
 {
   debug_str=""
+  skip_hooks=false
   arg_list=( "$@" )
   arg_count=${#arg_list[@]}
   arg_index=0
   while (( arg_index < arg_count )); do
     case "${arg_list[${arg_index}]}" in
           "--debug") set -x; debug_str="--debug";;
+     "--skip-hooks") skip_hooks=true;;
                "-h") usage; exit;;
            "--help") usage; exit;;
                "-?") usage; exit;;
@@ -192,6 +195,78 @@ path \"${VAULT_KV_MOUNT}/data/${VAULT_SECRETS_PREFIX}${target_path}\" {
       ttl=1h >/dev/null </dev/null
 }
 
+function check_hooks()
+{
+    # check_hooks, checks every app's deploy.preScript and deploy.postScript before any app is configured, so a bad
+    # one doesn't leave the apps half configured. A hook runs with Vault's root token, so it must be a file tracked by
+    # git in the cluster repository, given relative to its top level folder, and executable, see run_hook
+    local bad_keys app kind script resolved
+    # deploy must be a map, and each setting a preScript or postScript string. Two queries, yq's select doesn't filter
+    # inside an array, [select(...)], or a , list
+    bad_keys="$(yq '.spec.defaultValues.apps[] | select(.deploy != null and (.deploy | kind) != "map") | .name + " deploy"' \
+      "${apps_file}")
+$(yq '.spec.defaultValues.apps[] | select((.deploy | kind) == "map") | .name + " " + (.deploy | to_entries |
+      map(select((.key != "preScript" and .key != "postScript") or (.value | tag) != "!!str") | "deploy." + .key) | join(","))' \
+      "${apps_file}" | grep -v ' $' || true)"
+    bad_keys="$(grep -v '^$' <<< "${bad_keys}" || true)"
+    if [ -n "${bad_keys}" ]; then
+      echo "ERROR: invalid deploy settings, deploy may only have preScript and postScript, each a path: ${bad_keys//$'\n'/, }" >&2
+      exit 1
+    fi
+    hooks="$(yq '.spec.defaultValues.apps[] | select(.deploy != null) | .name as $n | .deploy | to_entries[] |
+      $n + " " + .key + " " + (.value | tostring)' "${apps_file}")"
+    [ -z "${hooks}" ] && return
+    repo_root="$(git rev-parse --show-toplevel)"
+    while read -r app kind script; do
+      [ -z "${app}" ] && continue
+      if [[ -z "${script}" || "${script}" == /* || "/${script}/" == */../* || "${script}" =~ [[:space:]] ]]; then
+        echo "ERROR: ${app} deploy.${kind} ${script} must be a path relative to the cluster repository's top level folder, without .. segments" >&2
+        exit 1
+      fi
+      # realpath resolves symbolic links, so a link can't point outside the repository either
+      resolved="$(realpath -m -- "${repo_root}/${script}")"
+      if [[ "${resolved}" != "${repo_root}/"* ]]; then
+        echo "ERROR: ${app} deploy.${kind} ${script} is outside the cluster repository" >&2
+        exit 1
+      fi
+      if [[ ! -f "${resolved}" ]]; then
+        echo "ERROR: ${app} deploy.${kind} ${script} not found" >&2
+        exit 1
+      fi
+      if ! git -C "${repo_root}" ls-files --error-unmatch -- "${resolved#"${repo_root}/"}" >/dev/null 2>&1; then
+        echo "ERROR: ${app} deploy.${kind} ${script} isn't tracked by git, commit it first" >&2
+        exit 1
+      fi
+      if [[ ! -x "${resolved}" ]]; then
+        echo "ERROR: ${app} deploy.${kind} ${script} isn't executable" >&2
+        exit 1
+      fi
+    done <<< "${hooks}"
+}
+
+function run_hook()
+{
+    # run_hook <preScript|postScript>, runs the app's pre-deploy or post-deploy script, checked by check_hooks, with
+    # bash, from the cluster repository's top level folder, with this script's environment, i.e. its Vault session and
+    # kubeconfig, and appName, nameSpace, CLUSTER_TYPE, CLUSTER_NAME and the VAULT_* settings exported. Its path and git
+    # blob hash are printed before it runs, so the operator sees what runs, never the environment
+    # stdin is redirected so the script does not consume the app list being read by the while loop
+    local kind="${1}" label script hash
+    label="${kind%Script}-deploy"
+    script="$(yq '.spec.defaultValues.apps[] | select(.name == strenv(appName)) | .deploy.'"${kind}"' // ""' "${apps_file}" </dev/null)"
+    [ -z "${script}" ] && return
+    if [[ "${skip_hooks}" == "true" ]]; then
+      echo "Skip ${label} script for ${appName}: ${script}, --skip-hooks"
+      return
+    fi
+    hash="$(git -C "${repo_root}" hash-object -- "${script}")"
+    echo "Run ${label} script for ${appName}: ${script}, git blob ${hash}"
+    if ! (cd "${repo_root}" && bash "./${script}") </dev/null; then
+      echo "ERROR: ${appName} ${label} script ${script} failed" >&2
+      exit 1
+    fi
+}
+
 args "$@"
 
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
@@ -240,6 +315,13 @@ if [[ "${app_count}" == "0" ]]; then
   exit 0
 fi
 
+# The apps' pre-deploy and post-deploy scripts, checked before any app is configured
+hooks="" repo_root=""
+if [[ "${skip_hooks}" != "true" ]]; then
+  check_hooks
+fi
+export VAULT_KV_MOUNT VAULT_SECRETS_PREFIX VAULT_AUTH_MOUNT VAULT_POLICY_PREFIX
+
 yq '.spec.defaultValues.apps[] | .name + " " + .namespace' "${apps_file}" | \
 while read -r APP_NAME NAMESPACE_NAME
 do
@@ -254,9 +336,11 @@ do
   fi
   export nameSpace="${NAMESPACE_NAME}"
   export appName="${APP_NAME}"
+  run_hook preScript
   add_corp_config
   add_secrets
   add_vault_auth
+  run_hook postScript
 done
 
 # The loop runs in a pipeline, set -e and pipefail stop the script if configuring an app fails, so all were configured

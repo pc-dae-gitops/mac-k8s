@@ -8,7 +8,11 @@
 # kubeconfig in its app's Vault policy, and a key that isn't a plain path is rejected.
 # A { pushed: true } secret is not written and its app's policy may create, update and read only its data and metadata,
 # and a pushed or external secret name that isn't a plain path, or a secret that is both, is rejected.
-# usage: bin/test/deploy-apps-test.sh, needs yq
+# An app's deploy.preScript and deploy.postScript run before and after its corporate settings, secrets, policy and
+# role, with the app's settings exported, a failing one stops the run, one that isn't a tracked, executable file in the
+# cluster repository, or is given as an absolute or .. path, is rejected before any app is configured, and
+# --skip-hooks skips them.
+# usage: bin/test/deploy-apps-test.sh, needs yq and git
 
 set -euo pipefail
 
@@ -56,13 +60,17 @@ fi
 EOT
 chmod +x "${test_dir}/stubs/vault"
 
-# run_case <apps.yaml content>, the output is in ${test_dir}/output, the stubs' calls in ${test_dir}/calls.log
+# The cluster repository, deploy-apps.sh runs from its top level folder, as envs.sh makes it
+git -C "${test_dir}/cluster" init -q
+
+# run_case <apps.yaml content> [deploy-apps.sh argument...], the output is in ${test_dir}/output, the stubs' calls in ${test_dir}/calls.log
 function run_case() {
   local status=0
   printf '%s\n' "${1}" > "${test_dir}/cluster/apps/inputs/apps.yaml"
+  shift
   : > "${test_dir}/calls.log"
-  PATH="${test_dir}/stubs:${PATH}" STUB_LOG="${test_dir}/calls.log" STUB_TARGET_PATH="${test_dir}/cluster" \
-    "${test_dir}/bin/deploy-apps.sh" > "${test_dir}/output" 2>&1 || status=$?
+  (cd "${test_dir}/cluster" && PATH="${test_dir}/stubs:${PATH}" STUB_LOG="${test_dir}/calls.log" \
+    STUB_TARGET_PATH="${test_dir}/cluster" "${test_dir}/bin/deploy-apps.sh" "$@") > "${test_dir}/output" 2>&1 || status=$?
   return ${status}
 }
 
@@ -247,6 +255,139 @@ else
   grep -q "is not a valid Kubernetes name" "${test_dir}/output" || fail "invalid name: expected the error"
   ! grep -q "^Configured " "${test_dir}/output" || fail "invalid name: it shouldn't report the apps configured"
 fi
+
+# hook <path> [exit status], writes a tracked, executable hook that logs its call and the variables it gets
+function hook() {
+  mkdir -p "$(dirname "${test_dir}/cluster/${1}")"
+  cat > "${test_dir}/cluster/${1}" <<EOT
+#!/usr/bin/env bash
+echo "hook ${1} pwd=\${PWD} app=\${appName} ns=\${nameSpace} type=\${CLUSTER_TYPE} cluster=\${CLUSTER_NAME} kv=\${VAULT_KV_MOUNT} prefix=\${VAULT_SECRETS_PREFIX} auth=\${VAULT_AUTH_MOUNT} policy=\${VAULT_POLICY_PREFIX}" >> "\${STUB_LOG}"
+exit ${2:-0}
+EOT
+  chmod +x "${test_dir}/cluster/${1}"
+  git -C "${test_dir}/cluster" add "${1}"
+}
+hook bin/apps/app1-pre.sh
+hook bin/apps/app1-post.sh
+hook bin/apps/fail.sh 3
+hook bin/apps/not-executable.sh
+chmod -x "${test_dir}/cluster/bin/apps/not-executable.sh"
+printf '#!/usr/bin/env bash\n' > "${test_dir}/cluster/bin/apps/untracked.sh"
+chmod +x "${test_dir}/cluster/bin/apps/untracked.sh"
+ln -s /bin/true "${test_dir}/cluster/bin/apps/outside.sh"
+git -C "${test_dir}/cluster" add bin/apps/outside.sh
+cluster_dir="$(cd "${test_dir}/cluster" && pwd -P)"
+
+# hooks_apps <preScript> <postScript>, an apps.yaml whose first app has the hooks and whose second app has none
+function hooks_apps() {
+  printf '%s\n' "spec:
+  defaultValues:
+    apps:
+      - name: app1
+        namespace: ns1
+        deploy:
+          preScript: ${1}
+          postScript: ${2}
+        secrets:
+          creds:
+            user: \${STUB_USER}
+      - name: app2
+        namespace: ns2"
+}
+
+echo "Test: an app's pre-deploy and post-deploy scripts run before and after it is configured"
+if run_case "$(hooks_apps bin/apps/app1-pre.sh ./bin/apps/app1-post.sh)"; then
+  grep -E '^(hook|ensure_namespace|vault kv put|vault policy write|vault write)' "${test_dir}/calls.log" |
+    sed 's/ pwd=.*//; s/ -$//; s/^\(vault write auth\/kubernetes\/role\/ns[12]\) .*/\1/' > "${test_dir}/order"
+  cat > "${test_dir}/order-want" <<'EOT'
+hook bin/apps/app1-pre.sh
+ensure_namespace ns1
+vault kv put -mount=secret apps/app1/creds
+vault policy write app-app1
+vault write auth/kubernetes/role/ns1
+hook bin/apps/app1-post.sh
+ensure_namespace ns2
+vault policy write app-app2
+vault write auth/kubernetes/role/ns2
+EOT
+  diff -u "${test_dir}/order-want" "${test_dir}/order" >&2 || fail "hooks: the order isn't as expected"
+  for name in app1-pre app1-post; do
+    grep -q "^hook bin/apps/${name}.sh pwd=${cluster_dir} app=app1 ns=ns1 type=kind cluster=test kv=secret prefix= auth=kubernetes policy=$" \
+      "${test_dir}/calls.log" || { fail "hooks: ${name} didn't get the app's variables"; cat "${test_dir}/calls.log" >&2; }
+  done
+  grep -Eq "^Run pre-deploy script for app1: bin/apps/app1-pre.sh, git blob [0-9a-f]{40}$" "${test_dir}/output" ||
+    { fail "hooks: expected the pre-deploy message"; cat "${test_dir}/output" >&2; }
+  grep -Eq "^Run post-deploy script for app1: ./bin/apps/app1-post.sh, git blob [0-9a-f]{40}$" "${test_dir}/output" ||
+    fail "hooks: expected the post-deploy message"
+  ! grep -q "test-user" "${test_dir}/output" || fail "hooks: the environment was printed"
+else
+  fail "hooks: deploy-apps.sh failed"; cat "${test_dir}/output" >&2
+fi
+
+echo "Test: --skip-hooks skips the pre-deploy and post-deploy scripts"
+if run_case "$(hooks_apps bin/apps/fail.sh /etc/passwd)" --skip-hooks; then
+  ! grep -q "^hook " "${test_dir}/calls.log" || fail "--skip-hooks: a hook ran"
+  grep -q "^Skip pre-deploy script for app1: bin/apps/fail.sh, --skip-hooks$" "${test_dir}/output" ||
+    fail "--skip-hooks: expected the skip message"
+  grep -q "^Configured 2 app(s) from " "${test_dir}/output" || fail "--skip-hooks: the apps weren't configured"
+else
+  fail "--skip-hooks: deploy-apps.sh failed"; cat "${test_dir}/output" >&2
+fi
+
+echo "Test: a failing pre-deploy script stops the run"
+if run_case "$(hooks_apps bin/apps/fail.sh bin/apps/app1-post.sh)"; then
+  fail "failing hook: deploy-apps.sh should fail"
+else
+  grep -q "^ERROR: app1 pre-deploy script bin/apps/fail.sh failed$" "${test_dir}/output" ||
+    { fail "failing hook: expected the error"; cat "${test_dir}/output" >&2; }
+  ! grep -q "^ensure_namespace " "${test_dir}/calls.log" || fail "failing hook: the app was configured"
+  ! grep -q "^hook bin/apps/app1-post.sh" "${test_dir}/calls.log" || fail "failing hook: the post-deploy script ran"
+  ! grep -q "^Configured " "${test_dir}/output" || fail "failing hook: it reported the apps configured"
+fi
+
+echo "Test: a failing post-deploy script stops the run"
+if run_case "$(hooks_apps bin/apps/app1-pre.sh bin/apps/fail.sh)"; then
+  fail "failing post hook: deploy-apps.sh should fail"
+else
+  grep -q "^ERROR: app1 post-deploy script bin/apps/fail.sh failed$" "${test_dir}/output" ||
+    { fail "failing post hook: expected the error"; cat "${test_dir}/output" >&2; }
+  ! grep -q "^ensure_namespace ns2$" "${test_dir}/calls.log" || fail "failing post hook: the next app was configured"
+fi
+
+while IFS='|' read -r bad want; do
+  echo "Test: the deploy script ${bad} is rejected"
+  if run_case "$(hooks_apps bin/apps/app1-pre.sh "${bad}")"; then
+    fail "hook ${bad}: deploy-apps.sh should fail"
+  else
+    grep -qF "ERROR: app1 deploy.postScript ${bad} ${want}" "${test_dir}/output" ||
+      { fail "hook ${bad}: expected the error ${want}"; cat "${test_dir}/output" >&2; }
+    ! grep -Eq "^(hook|ensure_namespace|vault) " "${test_dir}/calls.log" || fail "hook ${bad}: something ran"
+  fi
+done <<'EOT'
+/etc/passwd|must be a path relative
+bin/../bin/apps/app1-post.sh|must be a path relative
+../outside.sh|must be a path relative
+bin/apps/outside.sh|is outside the cluster repository
+bin/apps/missing.sh|not found
+bin/apps/untracked.sh|isn't tracked by git
+bin/apps/not-executable.sh|isn't executable
+EOT
+
+for deploy in "deploy: bin/apps/app1-pre.sh" "deploy: { prescript: bin/apps/app1-pre.sh }" "deploy: { preScript: [bin/apps/app1-pre.sh] }"; do
+  echo "Test: ${deploy} is rejected"
+  if run_case "spec:
+  defaultValues:
+    apps:
+      - name: app1
+        namespace: ns1
+        ${deploy}"; then
+    fail "${deploy}: deploy-apps.sh should fail"
+  else
+    grep -q "^ERROR: invalid deploy settings, .*: app1 deploy" "${test_dir}/output" ||
+      { fail "${deploy}: expected the error"; cat "${test_dir}/output" >&2; }
+    ! grep -Eq "^(hook|ensure_namespace|vault) " "${test_dir}/calls.log" || fail "${deploy}: something ran"
+  fi
+done
 
 if [ "${failures}" -gt 0 ]; then
   echo "${failures} check(s) failed" >&2
