@@ -210,6 +210,8 @@ On Kind and Docker Desktop clusters, `local-cluster/core/charts/k8s/node-exporte
 
 kube-state-metrics, `local-cluster/core/charts/k8s/kube-state-metrics`, also exports Flux's `gotk_resource_info` for every Flux object, from a custom resource state config, as in [Flux's monitoring example](https://fluxcd.io/flux/monitoring/metrics/). Each series has the labels `name`, `exported_namespace`, `customresource_kind`, `ready`, the status of the object's Ready condition, and `suspended`, when the object sets `spec.suspend`. The Grafana alert rules `FluxReconciliationFailure` and `FluxReconciliationStuck` in pc-dae/observability fire on `ready="False"` and `ready="Unknown"`. The kinds are listed in the chart's `values.yaml`, `fluxResources`, with the API version each CRD serves. Check it with `kubectl -n kube-system port-forward svc/kube-state-metrics 8080` and `curl -s localhost:8080/metrics | grep gotk_resource_info`.
 
+It exports External Secrets' `externalsecrets_resource_info` the same way, for every ExternalSecret and PushSecret, with the labels `name`, `exported_namespace`, `customresource_kind`, `ready`, the status of the Ready condition, and `reason`, its reason, e.g. `Errored`. External Secrets' own metrics have no PushSecret status and no reason. The Grafana alert rule `ExternalSecretNotReady` in pc-dae/observability fires on `ready="False"`. The kinds are in `values.yaml`, `externalSecretsResources`. Check it with `curl -s localhost:8080/metrics | grep externalsecrets_resource_info`.
+
 ## Kind extras
 
 `bin/kind-cluster.sh` creates the kind cluster from `resources/kind.yaml` and the extras in `KIND_EXTRAS`, default

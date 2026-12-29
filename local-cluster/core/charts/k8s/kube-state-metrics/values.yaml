@@ -25,3 +25,11 @@ fluxResources:
   - {group: image.toolkit.fluxcd.io, version: v1, kind: ImageRepository, plural: imagerepositories}
   - {group: image.toolkit.fluxcd.io, version: v1, kind: ImagePolicy, plural: imagepolicies}
   - {group: image.toolkit.fluxcd.io, version: v1, kind: ImageUpdateAutomation, plural: imageupdateautomations}
+
+# The External Secrets kinds kube-state-metrics exports externalsecrets_resource_info for, issue #218, with the labels
+# name, exported_namespace, ready, the status of the Ready condition, and reason, its reason, e.g. Errored. The Grafana
+# alert rule ExternalSecretNotReady in pc-dae/observability fires on ready="False". External Secrets' own metrics have no
+# PushSecret status, nor a reason. Each kind's version must be one its CRD serves, External Secrets 0.12.1's here.
+externalSecretsResources:
+  - {group: external-secrets.io, version: v1beta1, kind: ExternalSecret, plural: externalsecrets}
+  - {group: external-secrets.io, version: v1alpha1, kind: PushSecret, plural: pushsecrets}
