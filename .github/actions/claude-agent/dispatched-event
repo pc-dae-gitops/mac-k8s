@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+
+# Builds the event for a run the orchestration server started with workflow_dispatch, issue #204, so the run handles it
+# as it would the event itself. The dispatch's inputs are only a reference: the event's name and action, the issue or
+# pull request number, the comment's or review's ID, and the sender. This reads the issue or pull request, and the
+# comment or review, from the GitHub API, and checks the reference: the comment or review exists, is on that issue or
+# pull request, and is the sender's, the issue was opened by the sender, or the sender added a label to it. authorise
+# then checks the sender as it checks the sender of the event itself. A resume event, after a run paused at the
+# scheduler's request, has no comment, only the issue or pull request, and authorise only takes it from the
+# orchestration server's App.
+#
+# Writes a payload shaped like GitHub's for the event, with the dispatch's repository, and prints event=, action=,
+# number=, sender= and activity= lines, for GITHUB_OUTPUT. Exits 1, saying why on stderr, when the reference doesn't
+# check out, 2 for a usage error.
+# usage: dispatched-event <payload file>
+# Needs GH_TOKEN, GITHUB_REPOSITORY and GITHUB_EVENT_PATH, the workflow_dispatch event, whose inputs are event, action,
+# number, object-id, sender and activity. Needs gh and jq.
+
+set -euo pipefail
+
+if [[ $# -ne 1 ]]; then
+  echo "usage: dispatched-event <payload file>" >&2
+  exit 2
+fi
+out="$1"
+repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is not set}"
+dispatch="${GITHUB_EVENT_PATH:?GITHUB_EVENT_PATH is not set}"
+
+function input() {
+  jq -r --arg k "$1" '.inputs[$k] // "" | tostring' "${dispatch}"
+}
+
+function refuse() {
+  echo "dispatched-event: $*" >&2
+  exit 1
+}
+
+event="$(input event)"
+action="$(input action)"
+number="$(input number)"
+object="$(input object-id)"
+sender="$(input sender)"
+activity="$(input activity)"
+
+case "${event}" in
+  issues|issue_comment|pull_request_review|pull_request_review_comment|resume) ;;
+  *) refuse "the event input, '${event}', isn't one the agent handles" ;;
+esac
+[[ "${action}" =~ ^[a-z_]{0,40}$ ]] || refuse "the action input isn't an event's action"
+[[ "${number}" =~ ^[1-9][0-9]{0,9}$ ]] || refuse "the number input isn't an issue or pull request number"
+[[ "${object:-0}" =~ ^[0-9]{1,20}$ ]] || refuse "the object-id input isn't a comment's or review's ID"
+[[ "${sender}" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?$ ]] || refuse "the sender input isn't a GitHub login"
+[[ -z "${activity}" || "${activity}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+$ ]] ||
+  refuse "the activity input isn't owner/repo#number"
+
+work="$(mktemp -d)"
+trap 'rm -rf "${work}"' EXIT
+type=User
+[[ "${sender}" == *"[bot]" ]] && type=Bot
+
+gh api "repos/${repo}/issues/${number}" > "${work}/issue.json" 2> "${work}/err" ||
+  refuse "couldn't read #${number}: $(head -c 300 "${work}/err")"
+is_pr="$(jq -r '.pull_request != null' "${work}/issue.json")"
+jq '.repository' "${dispatch}" > "${work}/repository.json"
+
+# What the payload carries besides the issue: the comment, review, pull request or label
+echo '{}' > "${work}/extra.json"
+case "${event}" in
+  issue_comment)
+    gh api "repos/${repo}/issues/comments/${object}" > "${work}/object.json" 2> "${work}/err" ||
+      refuse "couldn't read comment ${object}: $(head -c 300 "${work}/err")"
+    [[ "$(jq -r '.issue_url' "${work}/object.json")" == */issues/"${number}" ]] ||
+      refuse "comment ${object} isn't on #${number}"
+    jq '{comment: .}' "${work}/object.json" > "${work}/extra.json"
+    ;;
+  pull_request_review|pull_request_review_comment)
+    [[ "${is_pr}" == true ]] || refuse "#${number} isn't a pull request"
+    if [[ "${event}" == pull_request_review ]]; then
+      gh api "repos/${repo}/pulls/${number}/reviews/${object}" > "${work}/object.json" 2> "${work}/err" ||
+        refuse "couldn't read review ${object} on #${number}: $(head -c 300 "${work}/err")"
+      key=review
+    else
+      gh api "repos/${repo}/pulls/comments/${object}" > "${work}/object.json" 2> "${work}/err" ||
+        refuse "couldn't read review comment ${object}: $(head -c 300 "${work}/err")"
+      [[ "$(jq -r '.pull_request_url' "${work}/object.json")" == */pulls/"${number}" ]] ||
+        refuse "review comment ${object} isn't on #${number}"
+      key=comment
+    fi
+    gh api "repos/${repo}/pulls/${number}" > "${work}/pull.json" 2> "${work}/err" ||
+      refuse "couldn't read pull request #${number}: $(head -c 300 "${work}/err")"
+    jq --arg key "${key}" --slurpfile pull "${work}/pull.json" '{($key): ., pull_request: $pull[0]}' \
+      "${work}/object.json" > "${work}/extra.json"
+    ;;
+  issues)
+    case "${action}" in
+      opened)
+        [[ "$(jq -r '.user.login' "${work}/issue.json")" == "${sender}" ]] || refuse "#${number} wasn't opened by ${sender}"
+        ;;
+      labeled)
+        # The latest label the sender added, from the issue's events
+        label="$(gh api --paginate "repos/${repo}/issues/${number}/events?per_page=100" |
+          jq -rs --arg s "${sender}" '[.[][] | select(.event == "labeled" and .actor.login == $s)] | last | .label.name // empty')"
+        [[ -n "${label}" ]] || refuse "${sender} hasn't added a label to #${number}"
+        jq -n --arg l "${label}" '{label: {name: $l}}' > "${work}/extra.json"
+        ;;
+      *) refuse "an issues event's action must be opened or labeled, not '${action}'" ;;
+    esac
+    ;;
+  resume)
+    jq -n --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{resume: {created_at: $t}}' > "${work}/extra.json"
+    ;;
+esac
+if [[ "${event}" != issues && "${event}" != resume ]]; then
+  author="$(jq -r '.user.login' "${work}/object.json")"
+  [[ "${author}" == "${sender}" ]] || refuse "${event} ${object} is ${author}'s, not ${sender}'s"
+fi
+
+# A comment on a pull request arrives as an issue_comment with the issue, as GitHub sends it. A review's or review
+# comment's event has only the pull request
+jq -n --arg action "${action}" --arg sender "${sender}" --arg type "${type}" --arg event "${event}" \
+  --arg activity "${activity}" --slurpfile issue "${work}/issue.json" --slurpfile repository "${work}/repository.json" \
+  --slurpfile extra "${work}/extra.json" '
+  {action: $action, sender: {login: $sender, type: $type}, repository: $repository[0],
+   claude_orchestrator: {event: $event, activity: $activity}}
+  + (if ($event == "pull_request_review" or $event == "pull_request_review_comment") then {} else {issue: $issue[0]} end)
+  + $extra[0]' > "${out}"
+
+printf 'event=%s\naction=%s\nnumber=%s\nsender=%s\nactivity=%s\nis-pr=%s\n' \
+  "${event}" "${action}" "${number}" "${sender}" "${activity}" "${is_pr}"

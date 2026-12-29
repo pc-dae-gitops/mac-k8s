@@ -1,4 +1,5 @@
-# One replica: it polls GitHub and keeps the merges in progress and the sessions on its volume, /data
+# One replica: it polls GitHub and keeps the merges in progress, the sessions and the scheduler's activities on its
+# volume, /data
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -84,6 +85,10 @@ spec:
             - name: config
               mountPath: /etc/claude-orchestrator
               readOnly: true
+            # Not subPath, so a change reaches the running server, issue #204
+            - name: scheduler
+              mountPath: /etc/claude-orchestrator-scheduler
+              readOnly: true
             - name: data
               mountPath: /data
             - name: tmp
@@ -92,6 +97,9 @@ spec:
         - name: config
           configMap:
             name: {{ include "claude-orchestrator.name" . }}
+        - name: scheduler
+          configMap:
+            name: {{ include "claude-orchestrator.name" . }}-scheduler
         - name: tmp
           emptyDir: {}
   volumeClaimTemplates:

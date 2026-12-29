@@ -43,6 +43,11 @@ class Repository:
     # its checks ran without the base's change, and the agent is asked to rebase it, issue #189. A repository without
     # the file has only the files both changed checked, "" turns both checks off
     components_file: str = DEFAULT_COMPONENTS_FILE
+    # The namespace and ServiceAccount of the repository's general runners, arc-<owner>-<repository>-runners, where the
+    # notify job of claude-agent.yaml runs and sends its events from, issue #204. Empty, the default, refuses the
+    # repository's events, so its claude.yaml runs the agent directly
+    events_namespace: str = ""
+    events_service_account: str = "arc-runner-sa"
 
     @property
     def owner(self) -> str:
@@ -237,6 +242,11 @@ class Config:
     # variable, the repository's, else the organisation's, is this. Unset, "" and local all mean the kind cluster, as
     # bin/runner-prefix.sh and the workflows' runs-on treat them
     runner_prefix: str = "local"
+    # The events API, issue #204: the audience of the notify job's projected ServiceAccount token
+    events_audience: str = "claude-orchestrator-events"
+    # The scheduler's rules, a JSON file from its own ConfigMap, read again whenever it changes, see scheduler.py. Not in
+    # config.json, so a change to the rules doesn't restart the server, and older releases never see its keys
+    scheduler_file: str = "/etc/claude-orchestrator-scheduler/scheduler.json"
 
     def repository(self, repo: str) -> Optional[Repository]:
         for r in self.repositories:
@@ -248,6 +258,13 @@ class Config:
         """The repository a runner's namespace and ServiceAccount serve, from configuration, not the name."""
         for r in self.repositories:
             if r.namespace == namespace and r.service_account == service_account:
+                return r
+        return None
+
+    def events_repository_for(self, namespace: str, service_account: str) -> Optional[Repository]:
+        """The repository whose notify job runs in a general runner's namespace with its ServiceAccount, issue #204."""
+        for r in self.repositories:
+            if r.events_namespace and r.events_namespace == namespace and r.events_service_account == service_account:
                 return r
         return None
 
@@ -282,6 +299,8 @@ _KEYS = {
     "githubApi": "github_api",
     "githubServer": "github_server",
     "runnerPrefix": "runner_prefix",
+    "eventsAudience": "events_audience",
+    "schedulerFile": "scheduler_file",
 }
 
 
@@ -321,6 +340,13 @@ def parse(data: dict) -> Config:
             components_file = DEFAULT_COMPONENTS_FILE
         if not isinstance(components_file, str) or ".." in components_file.split("/"):
             raise ValueError(f"repository {repo}'s componentsFile must be a path in the repository, or \"\"")
+        events_namespace = item.get("eventsNamespace") or ""
+        if events_namespace and not NAMESPACE.match(events_namespace):
+            raise ValueError(f"repository {repo}'s eventsNamespace {events_namespace!r} isn't a namespace name")
+        events_service_account = item.get("eventsServiceAccount") or "arc-runner-sa"
+        if not NAMESPACE.match(events_service_account):
+            raise ValueError(f"repository {repo}'s eventsServiceAccount {events_service_account!r} isn't a "
+                             "ServiceAccount name")
         repos.append(
             Repository(
                 repo=repo,
@@ -331,6 +357,8 @@ def parse(data: dict) -> Config:
                 self_paths=[x.strip().lstrip("/") for x in self_paths],
                 version_files=[x.strip().lstrip("/") for x in version_files],
                 components_file=components_file.strip().lstrip("/"),
+                events_namespace=events_namespace,
+                events_service_account=events_service_account,
             )
         )
     kwargs = {"actions": parse_actions(data.get("actions") or {})}
@@ -351,6 +379,18 @@ def parse(data: dict) -> Config:
     if config.merge_give_up_minutes < config.merge_wait_minutes:
         raise ValueError(f"mergeGiveUpMinutes, {config.merge_give_up_minutes}, is less than mergeWaitMinutes, "
                          f"{config.merge_wait_minutes}")
+    if not isinstance(config.events_audience, str) or not config.events_audience.strip():
+        raise ValueError("eventsAudience is empty")
+    if config.events_audience == config.session_audience:
+        raise ValueError("eventsAudience must differ from sessionAudience, so a session store token can't send events")
+    seen_events = {(r.namespace, r.service_account) for r in repos}
+    for r in repos:
+        if r.events_namespace:
+            identity = (r.events_namespace, r.events_service_account)
+            if identity in seen_events:
+                raise ValueError(f"repository {r.repo}'s eventsNamespace and eventsServiceAccount are a Claude "
+                                 "runner's or another repository's, each repository's events need their own")
+            seen_events.add(identity)
     config.runner_prefix = runner_prefix(str(config.runner_prefix))
     if not RUNNER_PREFIX.match(config.runner_prefix):
         raise ValueError(f"runnerPrefix {config.runner_prefix!r} isn't a runner prefix, e.g. local or aws")

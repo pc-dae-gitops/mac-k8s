@@ -126,8 +126,11 @@ class State:
 
 class Orchestrator:
     def __init__(self, config: Config, client: Callable[[str], GitHub], state: State,
-                 clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep):
+                 clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
+                 activities=None):
         self.config = config
+        # The scheduler's activities, issue #204: a comment it holds in its queue isn't nudged about
+        self.activities = activities
         self.client = client
         self.state = state
         self.clock = clock
@@ -353,6 +356,10 @@ class Orchestrator:
         # A run the agent's status comment says is going needs no notice, the status comment says so
         if any(self.going(gh, repo, s, runs) for s in statuses):
             return
+        # The scheduler has it queued, or has started a run for it, issue #204: its queue notice says so
+        if self.activities is not None and self.activities.busy(repo, number):
+            log.debug("%s#%s: the scheduler has it, not nudging", repo, number)
+            return
         active = self.active_runs(gh, repo, item, runs, first["at"])
         if active:
             stuck = self.queued_too_long(gh, repo, item, active, runs)
@@ -413,6 +420,8 @@ class Orchestrator:
             return
         if any(self.going(gh, repo, s, runs) for s in statuses) or self.active_runs(gh, repo, item, runs, ""):
             return
+        if self.activities is not None and self.activities.busy(repo, number):
+            return  # the scheduler has it queued or running, issue #204
         pull = self.referring_pull(open_pulls, repo, number)
         if pull:
             log.debug("%s#%s: still firing, but pull request #%s refers to it, waiting for it", repo, number,
@@ -1115,7 +1124,8 @@ class Orchestrator:
         self.comment(gh, repo, number, "merge",
                      f"Merged after @{m['approver']}'s approval, once every workflow run on {sha} had passed.")
         m["merge_sha"] = (result or {}).get("sha", "")
-        m.update(phase="watch", deadline=self.clock() + self.config.merge_watch_minutes * 60, settled=False, empty=0)
+        m.update(phase="watch", deadline=self.clock() + self.config.merge_watch_minutes * 60, settled=False, empty=0,
+                 merged_at=self.clock())
         if self.config.dry_run:
             m["phase"] = "done"
 

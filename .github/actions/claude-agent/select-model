@@ -22,8 +22,8 @@ if [[ $# -ne 0 ]]; then
   echo "usage: select-model" >&2
   exit 2
 fi
-event="${GITHUB_EVENT_PATH:?GITHUB_EVENT_PATH is not set}"
-event_name="${GITHUB_EVENT_NAME:?GITHUB_EVENT_NAME is not set}"
+event="${CLAUDE_AGENT_EVENT_PATH:-${GITHUB_EVENT_PATH:?GITHUB_EVENT_PATH is not set}}"
+event_name="${CLAUDE_AGENT_EVENT_NAME:-${GITHUB_EVENT_NAME:?GITHUB_EVENT_NAME is not set}}"
 default="${DEFAULT_MODEL:-}"
 
 declare -A ids=()

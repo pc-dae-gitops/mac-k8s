@@ -34,9 +34,9 @@ prefix="${CLAUDE_AGENT_BRANCH_PREFIX:-}"
 
 # The pull request the event names, a comment on a pull request arrives as an issue
 number="$(jq -r 'if .pull_request then .pull_request.number elif .issue.pull_request then .issue.number else empty end' \
-  "${GITHUB_EVENT_PATH:?GITHUB_EVENT_PATH is not set}" 2> /dev/null || true)"
+  "${CLAUDE_AGENT_EVENT_PATH:-${GITHUB_EVENT_PATH:?GITHUB_EVENT_PATH is not set}}" 2> /dev/null || true)"
 if [[ -z "${number}" ]]; then
-  echo "pr-trust: ${GITHUB_EVENT_NAME:-the event} doesn't name a pull request, the restriction doesn't apply" >&2
+  echo "pr-trust: ${CLAUDE_AGENT_EVENT_NAME:-${GITHUB_EVENT_NAME:-the event}} doesn't name a pull request, the restriction doesn't apply" >&2
   echo true
   exit 0
 fi

@@ -559,6 +559,14 @@ It is also the agent's session store, see `agent-session`. Its other comments, n
 `orchestrator-app-slug` in `claude-agent.yaml`. Its README has the API, the App's permissions, how to deploy it, and
 how to switch a repository's merges from the `merge` job to the server with `merge-on-approval: false`, and back.
 
+From 0.17.0 it also starts the agent, issue #204. A repository whose `claude.yaml` passes `notify-orchestrator: true`
+sends each event `authorise` passes to the server, from the `notify` job, instead of starting the agent itself. The
+server keeps the events on activities, an issue with the pull requests that close it, and starts the agent's runs with
+`workflow_dispatch`, alerts first and work already under way before new work, as many as the cluster's memory has room
+for, and none while CI/CD jobs wait for a runner. When the server doesn't answer `2xx` within about a minute, the run
+starts the agent itself, as before. The agent reads the queue with `agent-activities`. Its README, "Starting the
+agent", has the priorities, how to set them in `apps.yaml`, and how to turn it on for a repository.
+
 ### Claude reviewer
 
 A second Claude, using a different model, reviews the pull requests, so the agent's work is checked by something that
@@ -711,7 +719,8 @@ The merge job runs on the repository's general runners, `[<RUNNER_PREFIX>-]<owne
 runner, unless the `merge-runner` or `runner` input names another, e.g. `merge-runner: ubuntu-latest`. It runs no
 Claude, but waits for up to two hours for the approved commit's runs and the merge's, which need the cluster's memory
 for their runners. On a Claude runner, 3Gi with its BuildKit sidecar, it could hold the memory they were waiting for.
-The alert queue's `alert-slot` and `alert-release` jobs run on the same runners, as they only call the GitHub API.
+The alert queue's `alert-slot` and `alert-release` jobs, and the `notify` job that sends events to the orchestration
+server, run on the same runners, as they only call APIs.
 
 ### Metrics, logs and alerts
 

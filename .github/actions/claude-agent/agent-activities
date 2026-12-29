@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+
+# Prints what the orchestration server's scheduler knows, issue #204: the activities it has running, waiting for a run
+# and paused, their priority, place in the queue and why they are waiting, what holds new runs back, e.g. CI/CD jobs
+# waiting for a runner, and the cluster's room. So the agent can see what other agents are working on, and comment on
+# their issues when it finds something they should know. Read only, it needs no token.
+# usage: agent-activities [--json] [<number> | <owner/repo>#<number>]
+#   with a number, the activity that issue or pull request belongs to, in this repository unless one is named
+# Needs CLAUDE_AGENT_SESSION_STORE_URL, the server's URL, which the runner scale set's sessionStore sets, and
+# GITHUB_REPOSITORY for a bare number. Exits 1 when the server can't be reached or answers an error, 2 for a usage
+# error.
+
+set -euo pipefail
+
+usage="usage: agent-activities [--json] [<number> | <owner/repo>#<number>]"
+format="?format=text"
+if [[ "${1:-}" == "--json" ]]; then
+  format=""
+  shift
+fi
+[[ $# -le 1 ]] || { echo "${usage}" >&2; exit 2; }
+url="${CLAUDE_AGENT_SESSION_STORE_URL:-}"
+if [[ ! "${url}" =~ ^https?://[^[:space:]]+$ ]]; then
+  echo "agent-activities: CLAUDE_AGENT_SESSION_STORE_URL isn't set for this runner scale set, so the orchestration server can't be reached" >&2
+  exit 1
+fi
+
+path="/v1/activities"
+if [[ $# -eq 1 ]]; then
+  if [[ "$1" =~ ^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]{0,9})$ ]]; then
+    path="${path}/${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
+  elif [[ "$1" =~ ^#?([1-9][0-9]{0,9})$ ]]; then
+    path="${path}/${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is not set}/${BASH_REMATCH[1]}"
+  else
+    echo "${usage}" >&2
+    exit 2
+  fi
+fi
+
+work="$(mktemp -d)"
+trap 'rm -rf "${work}"' EXIT
+code="$(curl -sS --max-time 15 -o "${work}/answer" -w '%{http_code}' "${url%/}${path}${format}" 2> "${work}/err" || true)"
+if [[ "${code}" != 200 ]]; then
+  message="$(jq -r '.message // empty' "${work}/answer" 2> /dev/null || true)"
+  echo "agent-activities: the orchestration server answered ${code}${message:+, ${message}}$(head -c 200 "${work}/err")" >&2
+  exit 1
+fi
+cat "${work}/answer"

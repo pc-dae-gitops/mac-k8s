@@ -1,4 +1,5 @@
-"""Runs the session store's HTTP server, with the recovery actions when they are turned on, and the poll loop.
+"""Runs the session store's HTTP server, with the recovery actions when they are turned on, the events and status
+APIs and the scheduler that starts the agent's runs, issue #204, and the poll loop.
 
 usage: python -m claude_orchestrator [--config <file>] [--once]
 Environment: GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY, the orchestrator GitHub App's, from its Secret. Without them only
@@ -16,9 +17,11 @@ import time
 
 from . import config as config_module
 from .actions import Actions
+from .activities import Activities, Events, Managed
 from .github import AppAuth, GitHub
 from .kube import Kube, own_namespace
 from .orchestrator import Orchestrator, State
+from .scheduler import Scheduler
 from .sessions import SessionStore, TokenReviewer, serve
 
 log = logging.getLogger("claude_orchestrator")
@@ -48,6 +51,23 @@ def main(argv=None) -> int:
 
     server = None
     actions = None
+    # The activities and the scheduler that starts the agent's runs, issue #204, with their own GitHub clients, as they
+    # run in their own thread. The merges in progress come from the poll's state, once it exists
+    activities = Activities(os.path.join(config.data_dir, "activities.json"))
+    scheduler_clients = {}
+
+    def scheduler_client(repo: str) -> GitHub:
+        if repo.lower() not in scheduler_clients:
+            scheduler_clients[repo.lower()] = GitHub(config.github_api, lambda: auth.token(repo))
+        return scheduler_clients[repo.lower()]
+
+    holder = {}
+    managed = Managed(config, scheduler_client if auth else None)
+    kube = Kube() if os.environ.get("KUBERNETES_SERVICE_HOST") else None
+    scheduler = Scheduler(config, activities, scheduler_client if auth else None, kube=kube,
+                          merges=lambda: list(holder["state"].merges.values()) if "state" in holder else [],
+                          managed=managed)
+    events = Events(TokenReviewer(config.events_audience), activities, managed, scheduler)
     if not args.once:
         if config.actions.enabled and auth:
             # Its own GitHub clients, the HTTP server's threads don't share the poll's
@@ -64,7 +84,7 @@ def main(argv=None) -> int:
         elif config.actions.enabled:
             log.error("recovery actions are turned on, but there's no GitHub App to check the issues with, so they "
                       "are off")
-        server = serve(config, store, TokenReviewer(config.session_audience), actions=actions)
+        server = serve(config, store, TokenReviewer(config.session_audience), actions=actions, events=events)
         threading.Thread(target=server.serve_forever, name="session-store", daemon=True).start()
         log.info("session store listening on :%s", config.listen_port)
     if (not app_id or not key) and token and args.once and config.dry_run:
@@ -88,8 +108,16 @@ def main(argv=None) -> int:
             clients[repo.lower()] = GitHub(config.github_api, lambda: auth.token(repo))
         return clients[repo.lower()]
 
-    orchestrator = Orchestrator(config, client, State(os.path.join(config.data_dir, "state.json")))
+    orchestrator = Orchestrator(config, client, State(os.path.join(config.data_dir, "state.json")),
+                                activities=activities)
     state = orchestrator.state
+    holder["state"] = state
+    if not args.once:
+        log.info("scheduler %s, events API on for %s", "starting the agent's runs" if scheduler.dispatching() else
+                 "off, the agent runs directly: dryRun, rules.enabled false or no GitHub App",
+                 ", ".join(r.repo for r in config.repositories if r.events_namespace) or
+                 "no repository, none has an eventsNamespace")
+        threading.Thread(target=scheduler.run, args=(stop,), name="scheduler", daemon=True).start()
     next_poll = next_clean = next_remind = 0.0
     while not stop.is_set():
         now = time.time()

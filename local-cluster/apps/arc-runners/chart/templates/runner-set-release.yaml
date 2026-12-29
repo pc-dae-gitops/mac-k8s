@@ -230,6 +230,15 @@ spec:
                 value: {{ printf "%s/token" (trimSuffix "/" .mountPath) | quote }}
 {{- end }}
 {{- end }}
+{{- with .Values.orchestratorEvents }}
+{{- if .enabled }}
+              # The orchestration server's events API, see orchestratorEvents in values.yaml
+              - name: CLAUDE_ORCHESTRATOR_EVENTS_URL
+                value: {{ required "orchestratorEvents.url is required when orchestratorEvents is enabled" .url | quote }}
+              - name: CLAUDE_ORCHESTRATOR_EVENTS_TOKEN_FILE
+                value: {{ printf "%s/token" (trimSuffix "/" .mountPath) | quote }}
+{{- end }}
+{{- end }}
 {{- with .Values.runner.extraEnv }}
 {{ toYaml . | indent 14 }}
 {{- end }}
@@ -289,6 +298,11 @@ spec:
                 mountPath: {{ .Values.sessionStore.mountPath | quote }}
                 readOnly: true
 {{- end }}
+{{- if .Values.orchestratorEvents.enabled }}
+              - name: claude-orchestrator-events
+                mountPath: {{ .Values.orchestratorEvents.mountPath | quote }}
+                readOnly: true
+{{- end }}
 {{- if .Values.customCA.enabled }}
               # In kubernetes mode, the hook job-pod template would also need this mount; none mode only runs this runner pod.
               - name: custom-ca
@@ -319,6 +333,17 @@ spec:
 {{- with .Values.sessionStore }}
 {{- if .enabled }}
           - name: claude-session-store
+            projected:
+              sources:
+                - serviceAccountToken:
+                    audience: {{ .audience | quote }}
+                    expirationSeconds: {{ .expirationSeconds }}
+                    path: token
+{{- end }}
+{{- end }}
+{{- with .Values.orchestratorEvents }}
+{{- if .enabled }}
+          - name: claude-orchestrator-events
             projected:
               sources:
                 - serviceAccountToken:

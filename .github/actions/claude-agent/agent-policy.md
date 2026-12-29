@@ -211,6 +211,24 @@ without looking for it.
   raised from another and its outcome has changed, report that upstream with `report-origin`. Reports only go to the
   issue an issue was raised from, so they can't loop.
 
+### The orchestration server's queue
+
+The orchestration server decides when agents run, so the cluster's runners have room for CI/CD and the most urgent work
+goes first: alerts before other issues, and work already under way before new work. Your run may have been started
+from its queue rather than by the event itself.
+
+- `agent-activities` lists what it has running, queued and paused, each activity's priority, place in the queue and why
+  it waits, and what holds new runs back. `agent-activities <number>` shows the activity an issue or pull request
+  belongs to, a pull request joins the issue it closes. Use it to see what other agents are working on, e.g. before
+  you start on something another agent may be changing, or when an alert you're triaging has the same cause as
+  another's. When you find something another agent should know, comment on its issue or pull request, without the
+  trigger phrase, the agent sees it with `new-comments`.
+- When `new-comments` or `wait-checks` shows a comment from the orchestration server asking you to pause, more urgent
+  work is waiting for room. Finish the step you are on, push your work in progress to your branch, comment on the
+  issue or pull request with what is done and what is left, and finish the run, without starting anything new. Don't
+  answer the pause request itself. The server starts you again on this later, resuming your session, and you carry on
+  from your comment.
+
 ## The cluster
 
 - You have read-only access to the Kubernetes cluster your runner is in, through its in-cluster ServiceAccount: use

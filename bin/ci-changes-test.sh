@@ -78,8 +78,9 @@ head="$(commit bin/kind-cluster.sh bin/test/kind-cluster-test.sh)"
 expect "${base}" "${head}" "$(outputs false false true false false false false false)"
 
 base="${head}"
+# claude.yaml calls claude-agent.yaml with notify-orchestrator, and ci-claude-actions.sh checks its inputs, issue #204
 head="$(commit .github/workflows/claude.yaml)"
-expect "${base}" "${head}" "$(outputs false false false true false false false false)"
+expect "${base}" "${head}" "$(outputs false false false true true false false false)"
 
 # The CD workflow builds the images when it changes
 base="${head}"
@@ -130,6 +131,11 @@ expect "${base}" "${head}" "$(outputs false false false true true false false fa
 # The recovery actions' client, issue #136, and their test against a real API server, which is a bin/test script too
 base="${head}"
 head="$(commit .github/actions/claude-agent/cluster-action)"
+expect "${base}" "${head}" "$(outputs false false false true true false false false false false false false true)"
+
+# The status API's client, issue #204, which ci-claude-orchestrator.sh tests against the server
+base="${head}"
+head="$(commit .github/actions/claude-agent/agent-activities)"
 expect "${base}" "${head}" "$(outputs false false false true true false false false false false false false true)"
 
 base="${head}"

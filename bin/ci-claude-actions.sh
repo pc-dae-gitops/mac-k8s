@@ -877,10 +877,51 @@ agent[bot]|issues|labeled||An alert is firing|false|alert-queued
 agent[bot]|issues|labeled||An alert is firing|false|claude
 orch[bot]|issues|labeled||An alert is firing|false|alert-start
 CASES
+    # A run the orchestration server dispatched, issue #204: the dispatch must be the server's, or by someone who can
+    # write, and the event it names is authorised as the event itself would be, from the payload dispatched-event wrote
+    function dispatched_case() { # <dispatcher> <event> <action> <sender> <permission> <body> [label]
+        reset_stub
+        jq -n --arg p "$5" '{permission: $p}' > "${STUB}/api"
+        local file="${work}/dispatched.json"
+        if [[ "$2" == missing ]]; then
+            file=""
+        else
+            jq -n --arg e "$2" --arg a "$3" --arg s "$4" --arg b "${6//\\n/$'\n'}" --arg l "${7:-}" \
+                '{action: $a, sender: {login: $s}, claude_orchestrator: {event: $e}, comment: {body: $b},
+                  label: (if $l == "" then null else {name: $l} end)}' > "${file}"
+        fi
+        : > "${work}/authorise.out"
+        env -i PATH="${PATH}" STUB="${STUB}" GH_TOKEN=t GITHUB_REPOSITORY=example/repository \
+            GITHUB_OUTPUT="${work}/authorise.out" ACTOR="$1" AGENT_BOT='agent[bot]' ORCHESTRATOR_BOT='orch[bot]' \
+            TRIGGER=@claude EVENT=workflow_dispatch START_LABEL=alert-start DISPATCHED=true DISPATCH_FILE="${file}" \
+            bash "${work}/authorise.sh" > /dev/null 2>&1 || { echo failed; return; }
+        sed -n 's/^allowed=//p' "${work}/authorise.out"
+    }
+    while IFS='|' read -r dispatcher event action sender permission body want label; do
+        got="$(dispatched_case "${dispatcher}" "${event}" "${action}" "${sender}" "${permission}" "${body}" "${label}")"
+        [[ "${got}" == "${want}" ]] ||
+            fail "authorise: dispatched by ${dispatcher}, ${event} ${action} by ${sender} (${permission}) '${body}': allowed=${got}, not ${want}"
+    done <<'CASES'
+orch[bot]|issue_comment|created|human|write|@claude fix it|true
+orch[bot]|issue_comment|created|human|read|@claude fix it|false
+human|issue_comment|created|human|write|@claude fix it|true
+human|issue_comment|created|human|read|@claude fix it|false
+orch[bot]|issue_comment|created|agent[bot]||<!-- claude-agent-report: o/r#3 -->\nMerged|true
+orch[bot]|issue_comment|created|agent[bot]||<!-- claude-agent-status run=1 -->|false
+orch[bot]|issue_comment|created|orch[bot]||<!-- claude-orchestrator: nudge c-1 -->\n@claude, no reply|true
+orch[bot]|issue_comment|created|orch[bot]||<!-- claude-orchestrator: queue -->\nqueued|false
+orch[bot]|issues|opened|agent[bot]||Raised by the agent|true
+orch[bot]|issues|labeled|agent[bot]||An alert|true|alert-start
+orch[bot]|issues|labeled|agent[bot]||An alert|false|claude
+orch[bot]|resume||orch[bot]|||true
+orch[bot]|resume||agent[bot]|||false
+orch[bot]|resume||human|write||false
+orch[bot]|missing||human|write||false
+CASES
     # The alert queue, issue #173: alert-slot runs on the general runners before the agent job takes a Claude runner,
     # the agent job doesn't run for a queued issue, alert-release frees the slot however the agent job finished, and
     # authorise's if lets the start label through only on alert issues, while alerts are queued
-    [[ "$(yq '.jobs.alert-slot.needs' "${WORKFLOW}")" == authorise &&
+    [[ "$(yq '.jobs.alert-slot.needs | join(",")' "${WORKFLOW}")" == authorise,notify &&
         "$(yq '.jobs.alert-slot.steps[0].with.command' "${WORKFLOW}")" == queue-take &&
         "$(yq '.jobs.alert-slot.runs-on' "${WORKFLOW}")" == "$(yq '.jobs.merge.runs-on' "${WORKFLOW}")" ]] ||
         fail "claude-agent.yaml: alert-slot doesn't take a slot after authorise, on the merge job's general runners"
@@ -891,10 +932,35 @@ CASES
         [[ "${slot_if}" == *"${condition}"* ]] || fail "claude-agent.yaml: alert-slot's if doesn't have ${condition}"
     done
     agent_if="$(yq '.jobs.agent.if' "${WORKFLOW}")"
-    [[ "$(yq '.jobs.agent.needs | join(",")' "${WORKFLOW}")" == authorise,alert-slot &&
+    [[ "$(yq '.jobs.agent.needs | join(",")' "${WORKFLOW}")" == authorise,notify,alert-slot &&
         "${agent_if}" == *"!cancelled()"* &&
         "${agent_if}" == *"(needs.alert-slot.result != 'success' || needs.alert-slot.outputs.run == 'true')"* ]] ||
         fail "claude-agent.yaml: the agent job doesn't wait for alert-slot, or runs for a queued alert issue, or not when alert-slot was skipped or failed"
+    # The orchestration server's queue, issue #204: notify runs after authorise on the general runners, and when the
+    # server took the event neither alert-slot nor the agent job runs. When notify was skipped or failed, they run
+    notify_if="$(yq '.jobs.notify.if' "${WORKFLOW}")"
+    [[ "$(yq '.jobs.notify.needs' "${WORKFLOW}")" == authorise &&
+        "${notify_if}" == *"inputs.notify-orchestrator"* &&
+        "${notify_if}" == *"needs.authorise.outputs.allowed == 'true'"* &&
+        "${notify_if}" == *"github.event_name != 'workflow_dispatch'"* &&
+        "$(yq '.jobs.notify.runs-on' "${WORKFLOW}")" == *"-runners"* &&
+        "$(yq '.jobs.notify.runs-on' "${WORKFLOW}")" != *"claude-"* &&
+        "$(yq '.jobs.notify.outputs.queued' "${WORKFLOW}")" == "\${{ steps.send.outputs.outcome == 'queued' }}" ]] ||
+        fail "claude-agent.yaml: notify doesn't send the authorised event from the general runners, or says queued for another outcome"
+    for job in agent alert-slot; do
+        [[ "$(yq ".jobs.${job}.if" "${WORKFLOW}")" == *"needs.notify.outputs.queued != 'true'"* &&
+            "$(yq ".jobs.${job}.if" "${WORKFLOW}")" == *"!cancelled()"* ]] ||
+            fail "claude-agent.yaml: ${job} runs when the orchestration server took the event, or not when notify was skipped"
+    done
+    [[ "$(yq '.jobs.agent.concurrency.group' "${WORKFLOW}")" == *"github.event.inputs.number"* ]] ||
+        fail "claude-agent.yaml: a dispatched run isn't in its issue's concurrency group"
+    authorise_if="$(yq '.jobs.authorise.if' "${WORKFLOW}")"
+    [[ "${authorise_if}" == *"github.event_name == 'workflow_dispatch' && github.event.inputs.event != ''"* ]] ||
+        fail "claude-agent.yaml: authorise doesn't check a dispatched run"
+    CALLER="${ROOT_DIR}/.github/workflows/claude.yaml"
+    [[ "$(yq '.jobs.claude.with.notify-orchestrator' "${CALLER}")" == true &&
+        "$(yq '.on.workflow_dispatch.inputs | keys | join(",")' "${CALLER}")" == "event,action,number,object-id,sender,activity" ]] ||
+        fail "claude.yaml: doesn't notify the orchestration server, or can't be dispatched with the event's reference"
     [[ "$(yq '.jobs.alert-release.needs | join(",")' "${WORKFLOW}")" == alert-slot,agent &&
         "$(yq '.jobs.alert-release.if' "${WORKFLOW}")" == "always() && needs.alert-slot.outputs.run == 'true'" &&
         "$(yq '.jobs.alert-release.steps[0].with.command' "${WORKFLOW}")" == queue-release ]] ||
@@ -921,6 +987,140 @@ CASES
     [[ "$(yq '[.jobs.merge.steps[].name] | (to_entries | map(select(.value | test("^Wait for the approved"))) | .[0].key) < (to_entries | map(select(.value == "Merge the approved pull request")) | .[0].key)' "${WORKFLOW}")" == true ]] ||
         fail "claude-agent.yaml: the merge job merges before waiting for the approved commit's runs"
 fi
+
+echo "--- action.yml: dispatched runs' prompts, issue #204"
+if command -v yq > /dev/null; then
+    function dispatched_prompt() { # <event> <action> <sender> <labels> <comment body> [label]
+        : > "${work}/args.out"
+        jq -n --arg a "$2" '{action: $a}' > "${work}/dispatched-args.json"
+        env -i PATH="${PATH}" HOME="${work}" GITHUB_EVENT_NAME=workflow_dispatch CLAUDE_AGENT_EVENT_NAME="$1" \
+            CLAUDE_AGENT_EVENT_PATH="${work}/dispatched-args.json" GITHUB_EVENT_PATH="${work}/opened.json" \
+            GITHUB_OUTPUT="${work}/args.out" GITHUB_REPOSITORY=example/repository AUTO_RESPOND=false \
+            TRIGGER=@claude LABEL=claude BRANCH_PREFIX=claude/ MAX_TURNS=10 ISSUE_NUMBER=7 NUMBER=7 ISSUE_TITLE="Bug" \
+            ISSUE_LABELS="$4" COMMENT_BODY="$5" COMMENT_URL=https://example/c SENDER="$3" AGENT_BOT="agent[bot]" \
+            ISSUE_IS_PR=false ORCHESTRATOR_BOT="orch[bot]" DISPATCHED=true ACTIVITY="example/repository#7" \
+            LABEL_NAME="${6:-}" START_LABEL=alert-start bash "${work}/args.sh" > /dev/null || return 1
+        sed -n '/^prompt<<CLAUDE_AGENT_EOF$/,/^CLAUDE_AGENT_EOF$/p' "${work}/args.out" | sed '1d;$d'
+    }
+    got="$(dispatched_prompt issue_comment created human '' '@claude please look')"
+    [[ "${got}" == "@human mentioned @claude in a comment on #7"*"https://example/c"*"activity example/repository#7"* ]] ||
+        fail "action.yml: a dispatched comment mentioning the trigger phrase gets no prompt of its own: ${got}"
+    got="$(dispatched_prompt issues labeled human claude '' claude)"
+    [[ "${got}" == "Issue #7 in example/repository, \"Bug\", was labelled claude for you by @human."* ]] ||
+        fail "action.yml: a dispatched labelled issue gets no new issue prompt: ${got}"
+    got="$(dispatched_prompt resume '' 'orch[bot]' claude '')"
+    [[ "${got}" == "The orchestration server asked your last run on #7"*"carry on"* ]] ||
+        fail "action.yml: a resumed run doesn't get the resume prompt: ${got}"
+    got="$(dispatched_prompt issue_comment created 'orch[bot]' '' $'<!-- claude-orchestrator: nudge c-1 -->\n@claude, x')"
+    [[ "${got}" == "The orchestration server, which watches"*"started this run from its queue"* ]] ||
+        fail "action.yml: a dispatched nudge doesn't get the nudge prompt and the queue's note: ${got}"
+    [[ "$(yq '.runs.steps[] | select(.id == "event") | .run' "${AGENT}/action.yml")" == *dispatched-event* ]] ||
+        fail "action.yml: a dispatched run doesn't read its event with dispatched-event"
+    grep -qF 'github.event.' <<< "$(yq '.runs.steps[] | select(.id == "args") | .env' "${AGENT}/action.yml")" &&
+        fail "action.yml: the prompt reads the event that started the run, not the one it is for"
+fi
+
+echo "--- dispatched-event"
+# A gh answering each API path from a file named after it
+mkdir -p "${work}/dbin" "${work}/dstub"
+cat > "${work}/dbin/gh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+path=""
+for a in "$@"; do [[ "${a}" == api || "${a}" == --* ]] || path="${a}"; done
+path="${path%%\?*}"
+f="${DSTUB}/${path//\//_}.json"
+[[ -f "${f}" ]] || { echo "gh: 404 ${path}" >&2; exit 1; }
+cat "${f}"
+STUB
+chmod +x "${work}/dbin/gh"
+function dispatched() { # <event> <action> <number> <object id> <sender>
+    jq -n --arg e "$1" --arg a "$2" --arg n "$3" --arg o "$4" --arg s "$5" \
+        '{inputs: {event: $e, action: $a, number: $n, "object-id": $o, sender: $s, activity: "example/repository#7"},
+          repository: {name: "repository", default_branch: "main"}}' > "${work}/dispatch.json"
+    rm -f "${work}/payload.json"
+    env -i PATH="${work}/dbin:${PATH}" DSTUB="${work}/dstub" GH_TOKEN=t GITHUB_REPOSITORY=example/repository \
+        GITHUB_EVENT_PATH="${work}/dispatch.json" bash "${AGENT}/dispatched-event" "${work}/payload.json" 2> "${work}/derr"
+}
+d="${work}/dstub"
+echo '{"number": 7, "title": "Bug", "user": {"login": "human"}, "labels": []}' > "${d}/repos_example_repository_issues_7.json"
+echo '{"number": 9, "title": "Fix", "user": {"login": "agent[bot]"}, "pull_request": {}}' > "${d}/repos_example_repository_issues_9.json"
+echo '{"number": 9, "head": {"ref": "claude/x"}, "user": {"login": "agent[bot]"}}' > "${d}/repos_example_repository_pulls_9.json"
+echo '{"id": 101, "user": {"login": "human"}, "body": "@claude go", "issue_url": "https://api/repos/example/repository/issues/7"}' > "${d}/repos_example_repository_issues_comments_101.json"
+echo '{"id": 102, "user": {"login": "human"}, "body": "x", "issue_url": "https://api/repos/example/repository/issues/8"}' > "${d}/repos_example_repository_issues_comments_102.json"
+echo '{"id": 55, "user": {"login": "human"}, "body": "@claude", "state": "commented"}' > "${d}/repos_example_repository_pulls_9_reviews_55.json"
+echo '[{"event": "labeled", "actor": {"login": "human"}, "label": {"name": "claude"}}]' > "${d}/repos_example_repository_issues_7_events.json"
+out="$(dispatched issue_comment created 7 101 human)" || fail "dispatched-event: refused a real comment: $(cat "${work}/derr")"
+[[ "${out}" == *"event=issue_comment"*"number=7"*"is-pr=false"* &&
+    "$(jq -r '.comment.body + "|" + (.issue.number | tostring) + "|" + .sender.login + "|" + .repository.name' "${work}/payload.json")" == "@claude go|7|human|repository" ]] ||
+    fail "dispatched-event: the comment's payload isn't the event's: ${out}"
+dispatched issue_comment created 7 102 human > /dev/null && fail "dispatched-event: took a comment on another issue"
+dispatched issue_comment created 7 101 mallory > /dev/null && fail "dispatched-event: took a comment that isn't the sender's"
+dispatched issue_comment created 7 103 human > /dev/null && fail "dispatched-event: took a comment that doesn't exist"
+dispatched pull_request_review submitted 9 55 human > /dev/null || fail "dispatched-event: refused a real review: $(cat "${work}/derr")"
+[[ "$(jq -r '.review.id, .pull_request.head.ref' "${work}/payload.json" | paste -sd,)" == "55,claude/x" &&
+    "$(jq -r 'has("issue")' "${work}/payload.json")" == false ]] || fail "dispatched-event: the review's payload isn't the event's"
+dispatched pull_request_review submitted 7 55 human > /dev/null && fail "dispatched-event: took a review of an issue"
+dispatched issues labeled 7 0 human > /dev/null || fail "dispatched-event: refused a label the sender added"
+[[ "$(jq -r .label.name "${work}/payload.json")" == claude ]] || fail "dispatched-event: no label in the payload"
+dispatched issues labeled 7 0 mallory > /dev/null && fail "dispatched-event: took a label the sender didn't add"
+dispatched issues opened 7 0 human > /dev/null || fail "dispatched-event: refused an issue the sender opened"
+dispatched issues opened 7 0 mallory > /dev/null && fail "dispatched-event: took an issue the sender didn't open"
+dispatched resume '' 7 0 'orch[bot]' > /dev/null || fail "dispatched-event: refused a resume"
+[[ "$(jq -r '.resume.created_at != null and .sender.type == "Bot"' "${work}/payload.json")" == true ]] ||
+    fail "dispatched-event: a resume has no time, or its sender isn't a bot"
+dispatched push '' 7 0 human > /dev/null && fail "dispatched-event: took an event the agent doesn't handle"
+dispatched issue_comment created '7; rm -rf' 101 human > /dev/null && fail "dispatched-event: took a number that isn't one"
+dispatched issue_comment created 7 101 'not a login' > /dev/null && fail "dispatched-event: took a sender that isn't a login"
+
+echo "--- claude-notify: send-event"
+SEND="${ROOT_DIR}/.github/actions/claude-notify/send-event"
+# A curl answering each try from $CSTUB/codes, one per line, and logging the requests
+mkdir -p "${work}/cbin"
+cat > "${work}/cbin/curl" <<'STUB'
+#!/usr/bin/env bash
+out=""; data=""
+args=("$@")
+for i in "${!args[@]}"; do
+    [[ "${args[i]}" == -o ]] && out="${args[i + 1]}"
+    [[ "${args[i]}" == --data-binary ]] && data="${args[i + 1]#@}"
+    [[ "${args[i]}" == -H && "${args[i + 1]}" == @* ]] && auth="${args[i + 1]#@}"
+done
+code="$(head -n 1 "${CSTUB}/codes")"
+sed -i 1d "${CSTUB}/codes"
+[[ -n "${code}" ]] || code=000
+{ echo "url ${args[-1]}"; cat "${data}"; echo; cat "${auth}"; } >> "${CSTUB}/log"
+echo '{"message": "m", "activity": "example/repository#7"}' > "${out}"
+printf '%s' "${code}"
+STUB
+chmod +x "${work}/cbin/curl"
+mkdir -p "${work}/cstub"
+echo '{"action": "created", "issue": {"number": 7}, "comment": {"id": 101, "html_url": "https://github.com/example/repository/issues/7#issuecomment-101", "created_at": "2026-12-29T10:00:00Z", "body": "secret words"}, "sender": {"login": "human"}}' > "${work}/comment-event.json"
+printf 'token-value
+' > "${work}/events-token"
+function send() { # <codes, one per line>
+    printf '%s' "$1" > "${work}/cstub/codes"
+    : > "${work}/cstub/log"
+    : > "${work}/send.out"
+    env -i PATH="${work}/cbin:${PATH}" CSTUB="${work}/cstub" GITHUB_EVENT_NAME=issue_comment \
+        GITHUB_EVENT_PATH="${work}/comment-event.json" GITHUB_REPOSITORY=example/repository GITHUB_RUN_ID=9 \
+        GITHUB_RUN_ATTEMPT=1 GITHUB_OUTPUT="${work}/send.out" CLAUDE_NOTIFY_RETRY_SECONDS=0 \
+        CLAUDE_ORCHESTRATOR_EVENTS_URL="${URL-http://orchestrator:8080}" \
+        CLAUDE_ORCHESTRATOR_EVENTS_TOKEN_FILE="${work}/events-token" bash "${SEND}" > /dev/null 2>&1 || echo "exit $?"
+    sed -n 's/^outcome=//p' "${work}/send.out"
+}
+[[ "$(send $'202\n')" == queued ]] || fail "send-event: a 202 isn't queued"
+if ! grep -qF "url http://orchestrator:8080/v1/events/example/repository/7" "${work}/cstub/log" ||
+    ! grep -qF '"id":"issue_comment:101"' "${work}/cstub/log" || ! grep -qF "Authorization: Bearer token-value" "${work}/cstub/log"; then
+    fail "send-event: didn't send the comment's reference with the token"
+fi
+grep -qF "secret words" "${work}/cstub/log" && fail "send-event: sent the comment's body"
+[[ "$(send $'503\n000\n202\n')" == queued && "$(grep -c '^url ' "${work}/cstub/log")" -eq 3 ]] ||
+    fail "send-event: didn't retry until the server took it"
+[[ "$(send $'503\n503\n503\n503\n503\n503\n')" == fallback && "$(grep -c '^url ' "${work}/cstub/log")" -eq 5 ]] ||
+    fail "send-event: didn't fall back to a direct run after 5 tries"
+[[ "$(send $'403\n403\n403\n403\n403\n')" == fallback ]] || fail "send-event: a refusal isn't a direct run"
+[[ "$(URL='' send '')" == fallback ]] || fail "send-event: a runner without the server's URL doesn't run the agent directly"
 
 echo "--- mcp-config"
 MCP="${AGENT}/mcp-config"

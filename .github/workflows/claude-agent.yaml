@@ -36,6 +36,35 @@
 # The alerts workflow's schedule starts queued issues too, so the queue can't stall. A comment on an alert issue still
 # starts the agent at once. Not a workflow concurrency group: GitHub keeps only one pending run per group and cancels
 # the others, so a burst would lose all but the last alert.
+#
+# With notify-orchestrator, issue #204, the orchestration server decides when the agent runs: once authorise has
+# allowed an event, the notify job, on the repository's general runners, sends the server a reference to it, retrying
+# for about a minute, and the agent job doesn't run. The server queues it with the other activities, by priority, and
+# starts the agent when the cluster has room, after CI/CD, with a workflow_dispatch of the calling workflow, whose
+# inputs name the event: event, action, number, object-id, sender and activity. The caller must have that trigger, see
+# below. authorise then reads the event from the API, see dispatched-event, and authorises it as it would the event
+# itself, and the agent job runs. When the server doesn't take the event, any answer but 2xx, or none, after the
+# retries, notify warns and the agent job runs directly, as without it, and alert issues wait for a slot as above.
+# The calling workflow, with notify-orchestrator:
+#
+#   on:
+#     ...the events above
+#     workflow_dispatch:
+#       inputs:
+#         event: {type: string, required: true}
+#         action: {type: string, default: ""}
+#         number: {type: string, required: true}
+#         object-id: {type: string, default: "0"}
+#         sender: {type: string, required: true}
+#         activity: {type: string, default: ""}
+#   permissions:
+#     contents: read
+#   jobs:
+#     claude:
+#       uses: pc-dae-gitops/mac-k8s/.github/workflows/claude-agent.yaml@main
+#       with:
+#         notify-orchestrator: true
+#       secrets: ...as above
 name: Claude agent
 
 on:
@@ -45,6 +74,22 @@ on:
         description: The runner scale set, the calling repository's CLAUDE_AGENT_RUNNER variable when empty, or [<RUNNER_PREFIX>-]claude-<owner>-<repository> when that isn't set, with no prefix when the RUNNER_PREFIX variable is unset or local
         type: string
         default: ""
+      notify-orchestrator:
+        description: Send each event authorise allows to the orchestration server, issue #204, from the notify job on the general runners, whose arc-runners release has orchestratorEvents on, and let the server start the agent, with a workflow_dispatch of the calling workflow, which must have that trigger. When the server doesn't take the event, after notify-tries tries, the agent job runs directly. false, the default, runs the agent directly
+        type: boolean
+        default: false
+      notify-runner:
+        description: The notify job's runner scale set, the repository's general runners, [<RUNNER_PREFIX>-]<owner>-<repository>-runners, when empty. They need the arc-runners chart's orchestratorEvents, for the server's URL and a token it accepts
+        type: string
+        default: ""
+      notify-tries:
+        description: How many times notify sends the event before the agent job runs directly
+        type: number
+        default: 5
+      notify-retry-seconds:
+        description: How long notify waits between tries, 5 tries 15 seconds apart take about a minute
+        type: number
+        default: 15
       merge-runner:
         description: The merge job's and the alert queue's jobs' runner scale set, the runner input when empty, or the repository's general runners, [<RUNNER_PREFIX>-]<owner>-<repository>-runners, when that isn't set either. Not a Claude runner, the merge job runs no Claude and waits for up to two hours for runs that need the cluster's memory, e.g. ubuntu-latest
         type: string
@@ -148,10 +193,14 @@ jobs:
   # another repository's agent reporting the outcome of an issue raised from this one, see report-origin, or the merge
   # job reporting failed runs on the agent's pull request, see wait-pr-checks. The orchestration server's App's issues,
   # and its comments that mention the trigger phrase, its nudges, start the agent too, issue #118. Its other comments,
-  # notices, never mention it, so they don't start a runner
+  # notices, never mention it, so they don't start a runner. A workflow_dispatch the orchestration server makes, issue
+  # #204, names the event it starts the agent for: authorise reads it from the API, see dispatched-event, and checks its
+  # sender as it would the event's, and that the dispatch was made by the server's App or someone who can write
   authorise:
     if: >-
       (
+        github.event_name == 'workflow_dispatch' && github.event.inputs.event != '' && github.event.inputs.number != ''
+      ) || (
         github.event_name == 'issue_comment' &&
         github.event.comment.user.login == format('{0}[bot]', inputs.app-slug) &&
         startsWith(github.event.comment.body, '<!-- claude-agent-report')
@@ -194,10 +243,44 @@ jobs:
     outputs:
       allowed: ${{ steps.check.outputs.allowed }}
     steps:
+      # A dispatched run, issue #204: the App's token reads the issue, comment or review the dispatch names
+      - name: Get the agent's token for this repository
+        id: app-token
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.CLAUDE_AGENT_APP_ID }}
+          private-key: ${{ secrets.CLAUDE_AGENT_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+
+      - name: Get the agent's scripts
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@v4
+        with:
+          repository: pc-dae-gitops/mac-k8s
+          ref: main
+          sparse-checkout: .github/actions/claude-agent
+          path: .claude-agent-scripts
+          persist-credentials: false
+
+      # When the reference doesn't check out, there's no payload, and the check refuses the run
+      - name: Read the event the orchestration server started this run for
+        id: dispatch
+        if: github.event_name == 'workflow_dispatch'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          file="${RUNNER_TEMP}/claude-dispatched-event.json"
+          bash .claude-agent-scripts/.github/actions/claude-agent/dispatched-event "${file}"
+          echo "file=${file}" >> "${GITHUB_OUTPUT}"
+
       - name: Check the triggering user can write to the repository
         id: check
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          DISPATCHED: ${{ github.event_name == 'workflow_dispatch' }}
+          DISPATCH_FILE: ${{ steps.dispatch.outputs.file }}
           ACTOR: ${{ github.triggering_actor }}
           AGENT_BOT: ${{ format('{0}[bot]', inputs.app-slug) }}
           ORCHESTRATOR_BOT: ${{ inputs.orchestrator-app-slug != '' && format('{0}[bot]', inputs.orchestrator-app-slug) || '' }}
@@ -209,6 +292,42 @@ jobs:
           LABEL_NAME: ${{ github.event.label.name }}
           START_LABEL: ${{ inputs.alert-concurrency > 0 && inputs.alert-start-label || '' }}
         run: |
+          # A dispatched run, issue #204: the dispatch must be the orchestration server's, or by someone who can write,
+          # and then the event it names is authorised as the event itself would be, its sender as the actor
+          if [[ "${DISPATCHED:-false}" == "true" ]]; then
+            dispatcher="${ACTOR}"
+            if [[ -z "${DISPATCH_FILE:-}" || ! -s "${DISPATCH_FILE}" ]]; then
+              echo "::warning::The dispatch's event reference didn't check out, see the step before, not running the agent"
+              echo "allowed=false" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+            if [[ -z "${ORCHESTRATOR_BOT:-}" || "${dispatcher}" != "${ORCHESTRATOR_BOT}" ]]; then
+              dispatcher_permission="$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${dispatcher}/permission" --jq .permission || true)"
+              case "${dispatcher_permission}" in
+                admin|maintain|write) ;;
+                *)
+                  echo "${dispatcher} dispatched the run, but isn't the orchestration server and can't write, not allowed"
+                  echo "allowed=false" >> "${GITHUB_OUTPUT}"
+                  exit 0
+                  ;;
+              esac
+            fi
+            EVENT="$(jq -r '.claude_orchestrator.event' "${DISPATCH_FILE}")"
+            ACTION="$(jq -r '.action // ""' "${DISPATCH_FILE}")"
+            ACTOR="$(jq -r '.sender.login' "${DISPATCH_FILE}")"
+            REVIEW_BODY="$(jq -r '.review.body // ""' "${DISPATCH_FILE}")"
+            COMMENT_BODY="$(jq -r '.comment.body // ""' "${DISPATCH_FILE}")"
+            LABEL_NAME="$(jq -r '.label.name // ""' "${DISPATCH_FILE}")"
+            echo "Dispatched by ${dispatcher} for ${EVENT} ${ACTION} by ${ACTOR}"
+            if [[ "${EVENT}" == "resume" ]]; then
+              # Only the server resumes a run it paused
+              allowed=false
+              [[ -n "${ORCHESTRATOR_BOT:-}" && "${ACTOR}" == "${ORCHESTRATOR_BOT}" ]] && allowed=true
+              echo "resume by ${ACTOR}, allowed: ${allowed}"
+              echo "allowed=${allowed}" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+          fi
           # Issues the agents raise, e.g. the other repositories' agents and the merge job, the reviews
           # claude-reviewer.yaml posts, marked in their body, and the agents' reports, starting with their marker, the
           # bot has no repository permission to check. And the alert queue's start label, which the App adds to the
@@ -244,14 +363,42 @@ jobs:
           echo "${ACTOR}: ${permission:-an agent bot}, allowed: ${allowed}"
           echo "allowed=${allowed}" >> "${GITHUB_OUTPUT}"
 
+  # Sends the event authorise allowed to the orchestration server, issue #204, which starts the agent when there is
+  # room, so the agent job doesn't run. When the server doesn't take it, after notify-tries tries, queued is false and
+  # the agent job runs directly. On the general runners, whose arc-runners release gives them the server's URL and a
+  # token for its events API, orchestratorEvents. Not for a dispatched run, nor an approval the agent doesn't answer
+  notify:
+    needs: authorise
+    if: >-
+      inputs.notify-orchestrator &&
+      needs.authorise.outputs.allowed == 'true' &&
+      github.event_name != 'workflow_dispatch' &&
+      !(github.event_name == 'pull_request_review' && !contains(github.event.review.body, inputs.trigger-phrase) &&
+        !(github.event.pull_request.user.login == format('{0}[bot]', inputs.app-slug) &&
+          github.event.review.state != 'approved'))
+    runs-on: ${{ inputs.notify-runner != '' && inputs.notify-runner || format('{0}{1}-{2}-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}
+    timeout-minutes: 5
+    outputs:
+      queued: ${{ steps.send.outputs.outcome == 'queued' }}
+    steps:
+      - name: Send the event to the orchestration server
+        id: send
+        uses: pc-dae-gitops/mac-k8s/.github/actions/claude-notify@main
+        with:
+          tries: ${{ inputs.notify-tries }}
+          retry-seconds: ${{ inputs.notify-retry-seconds }}
+
   # An alert issue's run waits for a slot, issue #173: gives the issue one when one is free and it is the oldest alert
   # issue waiting, else queues it and the agent job doesn't run. On the general runners, like the merge job, it only
   # calls the GitHub API, so a queued alert never takes a Claude runner's memory. Only for the alert issue being
   # opened, or started from the queue: comments on alert issues start the agent at once
   alert-slot:
-    needs: authorise
+    needs: [authorise, notify]
+    # Not when the orchestration server took the event, it orders the alerts itself, issue #204
     if: >-
+      !cancelled() &&
       needs.authorise.outputs.allowed == 'true' &&
+      needs.notify.outputs.queued != 'true' &&
       inputs.alert-concurrency > 0 &&
       github.event_name == 'issues' &&
       contains(github.event.issue.labels.*.name, inputs.alert-label) &&
@@ -277,12 +424,15 @@ jobs:
           agent-bot: ${{ format('{0}[bot]', inputs.app-slug) }}
 
   agent:
-    needs: [authorise, alert-slot]
+    needs: [authorise, notify, alert-slot]
     # Not for an approval without the trigger phrase, that is the merge job's. Not for an alert issue that was queued,
-    # alert-slot said run=false. When alert-slot didn't run, or failed, it runs, an alert is never dropped
+    # alert-slot said run=false. When alert-slot didn't run, or failed, it runs, an alert is never dropped. Not when the
+    # orchestration server took the event, it starts the agent with a workflow_dispatch, issue #204: when notify didn't
+    # run, or failed, it runs, an event is never dropped
     if: >-
       !cancelled() &&
       needs.authorise.outputs.allowed == 'true' &&
+      needs.notify.outputs.queued != 'true' &&
       (needs.alert-slot.result != 'success' || needs.alert-slot.outputs.run == 'true') &&
       !(github.event_name == 'pull_request_review' && !contains(github.event.review.body, inputs.trigger-phrase) &&
         !(github.event.pull_request.user.login == format('{0}[bot]', inputs.app-slug) &&
@@ -291,7 +441,7 @@ jobs:
     timeout-minutes: ${{ inputs.timeout-minutes }}
     # One run at a time per issue or pull request, queued rather than cancelled, so no comment is missed
     concurrency:
-      group: claude-agent-${{ github.repository }}-${{ github.event.issue.number || github.event.pull_request.number }}
+      group: claude-agent-${{ github.repository }}-${{ github.event.issue.number || github.event.pull_request.number || github.event.inputs.number }}
       cancel-in-progress: false
     steps:
       - name: Run the Claude agent
