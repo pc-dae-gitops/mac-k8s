@@ -15,10 +15,11 @@
 # - builds the apps ResourceSet with an app that has a secret of each kind, and checks a deploy-apps.sh secret and an
 #   { external: true } one get ExternalSecrets reading the right Vault paths, and a { pushed: true } one gets none
 # - builds it again with the app's deploy-apps.sh pre-deploy and post-deploy scripts, deploy, and checks its objects
-#   are unchanged, the ResourceSet ignores them
+#   are unchanged, the ResourceSet ignores them, comparing both builds sorted into a canonical order, as flux-operator
+#   doesn't always output the objects in the same order, and checks the build in reverse order sorts the same way
 # Needs Go, kubectl, yq and jq, installs kubeconform, flux-operator and shellcheck with bin/ci-tools.sh.
 # Usage: bin/ci-commit-status.sh
-# Version: 1.2
+# Version: 1.3
 
 set -euo pipefail
 
@@ -35,6 +36,13 @@ failures=0
 function fail() {
     echo "FAIL: $*" >&2
     failures=$((failures + 1))
+}
+
+# canonical <file>: prints a multi-document YAML file's objects sorted by apiVersion, kind, namespace and name, with
+# each object's keys sorted, so two builds of the same objects compare equal whatever order they came out in
+function canonical() {
+    yq ea --no-doc '[.] | sort_by(.apiVersion, .kind, .metadata.namespace // "", .metadata.name) | .[] | sort_keys(..)
+        | split_doc' "$1"
 }
 
 echo "--- shellcheck"
@@ -189,13 +197,18 @@ yq '.[0].apps[0].deploy = {"preScript": "bin/apps/grafana-pre.sh", "postScript":
     "${work}/secrets-inputs.yaml" >"${work}/deploy-inputs.yaml"
 if flux-operator build rset -f "${ROOT_DIR}/local-cluster/resourcesets/apps.yaml" --inputs-from "${work}/deploy-inputs.yaml" \
     >"${work}/deploy-build.yaml"; then
-    # flux-operator build doesn't always print the objects in the same order, so compare them sorted
-    for f in secrets-build deploy-build; do
-        yq ea '[.] | sort_by(.kind, .metadata.namespace, .metadata.name) | .[] | split_doc' "${work}/${f}.yaml" \
-            >"${work}/${f}-sorted.yaml"
-    done
-    diff -u "${work}/secrets-build-sorted.yaml" "${work}/deploy-build-sorted.yaml" >&2 ||
-        fail "the apps ResourceSet's objects change when an app has deploy scripts"
+    if canonical "${work}/secrets-build.yaml" >"${work}/secrets-canonical.yaml" &&
+        canonical "${work}/deploy-build.yaml" >"${work}/deploy-canonical.yaml"; then
+        [[ -s "${work}/secrets-canonical.yaml" ]] || fail "the apps ResourceSet built no objects"
+        # the comparison mustn't depend on the order flux-operator outputs the objects in
+        yq ea '[.] | reverse | .[] | split_doc' "${work}/secrets-build.yaml" >"${work}/secrets-reversed.yaml"
+        diff -u "${work}/secrets-canonical.yaml" <(canonical "${work}/secrets-reversed.yaml") >&2 ||
+            fail "canonical doesn't sort the same objects in another order the same way"
+        diff -u "${work}/secrets-canonical.yaml" "${work}/deploy-canonical.yaml" >&2 ||
+            fail "the apps ResourceSet's objects change when an app has deploy scripts"
+    else
+        fail "yq couldn't sort the apps ResourceSet's objects"
+    fi
 else
     fail "flux-operator build local-cluster/resourcesets/apps.yaml with an app's deploy scripts"
 fi
