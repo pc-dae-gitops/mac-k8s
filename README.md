@@ -760,7 +760,8 @@ Use the ingress URL, not the Service, so it works when Grafana is on another clu
 Grafana, Administration, Users and access, Service accounts, with the Viewer role, add a token, and set
 `CLAUDE_GRAFANA_VIEWER_TOKEN` to it before running `deploy-apps.sh`.
 
-The action's `mcp-config` writes the MCP configuration, passed to Claude Code with `--mcp-config`, and the agent's
+The action's `mcp-config` writes the MCP configuration, passed to Claude Code as inline JSON with `--mcp-config`,
+as claude-code-action keeps a file path only when it adds no MCP servers of its own, and the agent's
 "This run" instructions say which Grafana it has. mcp-grafana runs with `--disable-write`, which removes every tool
 that creates, changes or deletes something, e.g. dashboards, alert rules, silences, annotations and incidents, and
 `--disable-api`, which removes the raw API and data source proxy tool. The Viewer token is the real guard rail:

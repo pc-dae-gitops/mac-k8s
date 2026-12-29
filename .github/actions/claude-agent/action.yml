@@ -550,7 +550,12 @@ runs:
           # Only a session agent-session put in place and checked, Claude Code fails the run on one it can't find
           [[ "${SESSION_ID:-}" =~ ^[0-9a-f-]{36}$ ]] && echo "--resume ${SESSION_ID}"
           echo "--permission-mode bypassPermissions"
-          [[ -n "${MCP_CONFIG}" ]] && echo "--mcp-config ${MCP_CONFIG}"
+          # Inline JSON, not the file's path: claude-code-action merges inline --mcp-config values with its own servers,
+          # e.g. github_comment, and drops a file path when it has any of its own, issue #216. jq's @sh quotes it for
+          # the shell-style parsing of claude_args. It holds no secret, mcp-grafana inherits the token
+          if [[ -n "${MCP_CONFIG}" ]]; then
+            echo "--mcp-config $(jq -r 'tojson | @sh' "${MCP_CONFIG}")"
+          fi
           echo "--disallowedTools \"${disallowed}\""
           echo "CLAUDE_AGENT_EOF"
         } >> "${GITHUB_OUTPUT}"
