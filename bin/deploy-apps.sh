@@ -279,6 +279,7 @@ args "$@"
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
 source $SCRIPT_DIR/envs.sh
 source $SCRIPT_DIR/lib.sh
+print_scripts_commit deploy-apps.sh
 check_mgmt_branch
 # The Vault policies and roles are written from apps.yaml and these scripts, fail rather than write stale ones
 check_checkouts_current

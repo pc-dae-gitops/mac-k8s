@@ -19,6 +19,14 @@ function add_to_path() {
     PATH="${new_path}:$PATH"
 }
 
+# Print the mac-k8s commit the calling script runs from, so a log shows which copy of the scripts ran
+# usage: print_scripts_commit <script name>
+function print_scripts_commit() {
+    local commit
+    commit="$(git -C "${SCRIPT_DIR}" rev-parse --short HEAD 2>/dev/null || echo "unknown, not a git checkout")"
+    echo "${1:-$(basename "${0}")} from ${SCRIPT_DIR}, mac-k8s commit ${commit}"
+}
+
 function local_or_global() {
     local_file="${1:-}"
     if [ -e "${local_file}" ]; then
