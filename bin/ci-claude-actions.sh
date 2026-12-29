@@ -11,7 +11,7 @@
 # untrusted pull request restriction on the agent's own pull requests, and push-branch, which pushes only the agent's
 # own branches, and a branch it rebased on the default branch only with a lease, against a local origin, then requests
 # the pull request's human reviewers' reviews again, issue #202. Tests mcp-config, which writes the agent's MCP configuration, and starts the image's mcp-grafana with it to
-# check it lists the query tools and no write tools. Runs action.yml's prompt step for new issues, the agent App's with
+# check it lists the query tools and no write tools, and that action.yml passes it to Claude Code inline, issue #216. Runs action.yml's prompt step for new issues, the agent App's with
 # the label or without, and checks which get the new-issue prompt, that the agents' issues are implemented without
 # asking, and that the agents' reports get the report prompt. Runs claude-agent.yaml's authorise step, which lets the
 # agents' App's reports start the agent but not its other comments. Tests target-access, the "This run" lines for the
@@ -25,7 +25,7 @@
 # Checks claude-agent.yaml's alert queue jobs, issue #173: authorise lets the agents' App's alert-start label through,
 # not its other labels, the dequeued issue gets the new-issue prompt, and the agent job waits for alert-slot.
 # Usage: bin/ci-claude-actions.sh
-# Version: 2.13
+# Version: 2.14
 
 set -euo pipefail
 
@@ -1165,6 +1165,43 @@ got="$(MCP_GRAFANA=no-such-mcp-grafana "${MCP}" "${cfg}" 2> "${work}/err")" || f
 grep -q "isn't installed" "${work}/err" || fail "mcp-config: didn't warn mcp-grafana isn't installed"
 rc=0; "${MCP}" 2> /dev/null || rc=$?
 [[ "${rc}" -eq 2 ]] || fail "mcp-config: exit ${rc} without an output file, not 2"
+
+echo "--- action.yml: the MCP configuration in claude_args"
+# claude-code-action merges inline --mcp-config JSON with its own servers, e.g. github_comment, and drops a file path
+# when it has any, issue #216: the args step passes the configuration inline, quoted for claude_args' shell-style parsing
+if [[ -s "${work}/args.sh" ]]; then
+    # mcp_args <MCP_CONFIG>: the --mcp-config values in the args step's claude-args, one JSON document per line
+    function mcp_args() {
+        : > "${work}/args.out"
+        env -i PATH="${PATH}" HOME="${work}" GITHUB_EVENT_NAME=issues GITHUB_EVENT_PATH="${work}/opened.json" \
+            GITHUB_OUTPUT="${work}/args.out" GITHUB_REPOSITORY=example/repository AUTO_RESPOND=false \
+            TRIGGER=@claude LABEL=claude BRANCH_PREFIX=claude/ MAX_TURNS=10 ISSUE_NUMBER=7 ISSUE_TITLE="Alert" \
+            ISSUE_BODY="Raised by the agent" ISSUE_LABELS=claude SENDER="agent[bot]" AGENT_BOT="agent[bot]" \
+            MCP_CONFIG="${1}" bash "${work}/args.sh" > /dev/null || return 1
+        sed -n '/^claude-args<<CLAUDE_AGENT_EOF$/,/^CLAUDE_AGENT_EOF$/p' "${work}/args.out" | sed '1d;$d' |
+            python3 -c '
+import shlex, sys
+args = shlex.split(sys.stdin.read())
+for i, arg in enumerate(args):
+    if arg == "--mcp-config":
+        print(args[i + 1])'
+    }
+    # A CA path with a quote and spaces, so the quoting is tested
+    ca="${work}/it's a ca.crt"
+    printf 'ca' > "${ca}"
+    CLAUDE_AGENT_GRAFANA_CA_FILE="${ca}" "${MCP}" "${cfg}" > /dev/null
+    got="$(mcp_args "${cfg}")" || fail "action.yml: the args step failed with an MCP configuration"
+    [[ "$(grep -c . <<< "${got}")" -eq 1 ]] || fail "action.yml: claude-args hasn't one --mcp-config: ${got}"
+    [[ "${got}" == "{"* ]] ||
+        fail "action.yml: claude-args' --mcp-config isn't inline JSON, claude-code-action drops a file path: ${got}"
+    jq -e --arg ca "${ca}" '.mcpServers.grafana.args[-1] == $ca' <<< "${got}" > /dev/null ||
+        fail "action.yml: claude-args' --mcp-config isn't the configuration: ${got}"
+    jq -e --slurpfile want "${cfg}" '. == $want[0]' <<< "${got}" > /dev/null ||
+        fail "action.yml: claude-args' --mcp-config differs from mcp-config's file: ${got}"
+    got="$(mcp_args '')" || fail "action.yml: the args step failed without an MCP configuration"
+    [[ -z "${got}" ]] || fail "action.yml: --mcp-config in claude-args without an MCP configuration: ${got}"
+    grep -q -- '--mcp-config' "${work}/args.out" && fail "action.yml: --mcp-config in claude-args without an MCP configuration"
+fi
 
 echo "--- mcp-grafana's tools, started as the configuration says"
 "${MCP}" "${cfg}" > /dev/null
