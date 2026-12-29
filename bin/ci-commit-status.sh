@@ -189,7 +189,12 @@ yq '.[0].apps[0].deploy = {"preScript": "bin/apps/grafana-pre.sh", "postScript":
     "${work}/secrets-inputs.yaml" >"${work}/deploy-inputs.yaml"
 if flux-operator build rset -f "${ROOT_DIR}/local-cluster/resourcesets/apps.yaml" --inputs-from "${work}/deploy-inputs.yaml" \
     >"${work}/deploy-build.yaml"; then
-    diff -u "${work}/secrets-build.yaml" "${work}/deploy-build.yaml" >&2 ||
+    # flux-operator build doesn't always print the objects in the same order, so compare them sorted
+    for f in secrets-build deploy-build; do
+        yq ea '[.] | sort_by(.kind, .metadata.namespace, .metadata.name) | .[] | split_doc' "${work}/${f}.yaml" \
+            >"${work}/${f}-sorted.yaml"
+    done
+    diff -u "${work}/secrets-build-sorted.yaml" "${work}/deploy-build-sorted.yaml" >&2 ||
         fail "the apps ResourceSet's objects change when an app has deploy scripts"
 else
     fail "flux-operator build local-cluster/resourcesets/apps.yaml with an app's deploy scripts"
