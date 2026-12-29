@@ -12,9 +12,9 @@ Each poll, for every open issue with the agent's label and every open pull reque
 - for a repository with merge on, a pull request from the agent's branches approved by a human with write access:
   what the merge job in claude-agent.yaml did, taking an approval only when it was submitted after the head arrived, as
   GitHub moves an old review's commit_id to a force-pushed head, issue #199, and otherwise asking the approvers once per
-  head to approve again, wait for the agent's runs on it and the issues it closes, wait for every
-  workflow run on the approved commit, rerunning transient failures, not merge when the base branch has changed an image
-  version file the pull request also changes since its merge base, issue #182, or a file or component, by the
+  head to approve again, dismissing their carried-over approvals and requesting their reviews again, issue #202,
+  wait for the agent's runs on it and the issues it closes, wait for every workflow run on the approved commit,
+  rerunning transient failures, not merge when the base branch has changed an image version file the pull request also changes since its merge base, issue #182, or a file or component, by the
   repository's componentsFile, it also changes, issue #189, asking the agent to rebase, merge with
   the approved commit as the head, watch the runs on the default branch, raising an issue for the agent when one fails,
   and report the merge on the issues the closed issues were raised from
@@ -774,11 +774,38 @@ class Orchestrator:
             return f"at {r.get('submitted_at') or 'an earlier time'}"
         approvers = ", ".join(f"@{r['user']['login']}" for r in approvals)
         approved = "; ".join(f"{r['user']['login']}'s {what(r)}" for r in approvals)
-        self.comment(gh, repo, number, kind,
-                     f"{approvers}, #{number}'s head has changed to {head_sha[:12]} since your approval "
-                     f"({approved}), so the orchestration server won't merge it on that approval, even if GitHub still "
-                     f"shows it as approved. Review the changes and approve again to merge it.",
-                     f"ask {approvers} to approve {repo}#{number} again at {head_sha[:12]}")
+        posted = self.comment(gh, repo, number, kind,
+                              f"{approvers}, #{number}'s head has changed to {head_sha[:12]} since your approval "
+                              f"({approved}), so the orchestration server won't merge it on that approval, even if "
+                              f"GitHub still shows it as approved. Its approval is dismissed and your review requested "
+                              f"again. Review the changes and approve again to merge it.",
+                              f"ask {approvers} to approve {repo}#{number} again at {head_sha[:12]}")
+        self.dismiss_and_rerequest(gh, repo, number, head_sha, approvals, existing, posted)
+
+    def dismiss_and_rerequest(self, gh: GitHub, repo: str, number: int, head_sha: str, approvals: List[Dict],
+                              existing: Optional[Dict], posted: Optional[Dict]) -> None:
+        """Issue #202: GitHub doesn't dismiss an approval a clean rebase carries over, so the pull request still shows
+        Approved and the approver isn't asked to review. Dismisses each carried-over approval, linking the approve-again
+        comment, and requests the approvers' reviews again, so it shows Review required and is in their queue. Called
+        once per head, with the approve-again comment, and in a dry run only logged. A failure is logged, not raised,
+        the comment has already asked them."""
+        link = (posted or {}).get("html_url") or f"the approve-again comment on #{number}"
+        for r in approvals:
+            old = (existing.get("sha") if existing and existing.get("review") == r["id"] else None) or r.get("commit_id")
+            since = f"from {old[:12]} " if old and old != head_sha else ""
+            message = (f"Head changed {since}to {head_sha[:12]} since this approval, approve the new head, see {link}")
+            try:
+                self._act(f"dismiss {r['user']['login']}'s approval {r['id']} of {repo}#{number} at {head_sha[:12]}",
+                          gh.send, "PUT", f"/repos/{repo}/pulls/{number}/reviews/{r['id']}/dismissals",
+                          {"message": message, "event": "DISMISS"})
+            except GitHubError as e:
+                log.warning("couldn't dismiss %s's approval of %s#%s: %s", r["user"]["login"], repo, number, e)
+        logins = [r["user"]["login"] for r in approvals]
+        try:
+            self._act(f"request {', '.join(logins)}'s review of {repo}#{number} again at {head_sha[:12]}",
+                      gh.send, "POST", f"/repos/{repo}/pulls/{number}/requested_reviewers", {"reviewers": logins})
+        except GitHubError as e:
+            log.warning("couldn't request %s's review of %s#%s again: %s", ", ".join(logins), repo, number, e)
 
     def closing_issues(self, gh: GitHub, repo: str, number: int) -> List[int]:
         owner, name = repo.split("/", 1)

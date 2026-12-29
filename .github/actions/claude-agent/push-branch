@@ -7,6 +7,10 @@
 # rebased on the default branch, which replaces its commits on origin: only when HEAD contains origin's default branch,
 # and with --force-with-lease against the origin branch head it last fetched, so it never drops a commit someone else
 # pushed since. The default branch's ruleset rejects a push to it anyway.
+# After a --rebased push to a branch with an open pull request, it requests a review again from each human who reviewed
+# it, issue #202: GitHub doesn't dismiss an approval when a rebase leaves the diff as it was, so without this the
+# pull request still shows Approved and isn't in the reviewers' queue, though the merge needs a new approval. It prints
+# whom it asked, for the agent to say so in its comment, and only warns when it can't, the push has succeeded.
 
 set -euo pipefail
 
@@ -46,3 +50,29 @@ fi
 # The lease: origin's branch head as last fetched, or none when the branch isn't on origin yet
 expected="$(git rev-parse --quiet --verify "refs/remotes/origin/${branch}" || true)"
 git push --set-upstream --force-with-lease="refs/heads/${branch}:${expected}" origin "HEAD:refs/heads/${branch}"
+
+# Issue #202: ask the pull request's human reviewers to review the rebased head
+repo="${GITHUB_REPOSITORY:-}"
+if [[ -z "${repo}" ]]; then
+  echo "push-branch: GITHUB_REPOSITORY is not set, didn't request reviews of the rebased head again" >&2
+  exit 0
+fi
+if ! number="$(gh pr list --repo "${repo}" --head "${branch}" --state open --json number --jq '.[0].number // empty')"; then
+  echo "push-branch: couldn't look up ${branch}'s pull request, request its reviewers' reviews again yourself" >&2
+  exit 0
+fi
+[[ -n "${number}" ]] || exit 0
+if ! reviewers="$(gh api --paginate "repos/${repo}/pulls/${number}/reviews" \
+    --jq '.[] | select(.user.type == "User" and .state != "PENDING") | .user.login' | sort -u)"; then
+  echo "push-branch: couldn't read #${number}'s reviews, request its reviewers' reviews again yourself" >&2
+  exit 0
+fi
+[[ -n "${reviewers}" ]] || exit 0
+args=()
+while IFS= read -r login; do args+=(-f "reviewers[]=${login}"); done <<< "${reviewers}"
+list="$(paste -sd, - <<< "${reviewers}" | sed 's/,/, /g')"
+if gh api --method POST "repos/${repo}/pulls/${number}/requested_reviewers" "${args[@]}" > /dev/null; then
+  echo "push-branch: requested ${list}'s review of #${number} again, as the rebase changed its head"
+else
+  echo "push-branch: couldn't request ${list}'s review of #${number} again, ask them to review the rebased head" >&2
+fi

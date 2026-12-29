@@ -9,7 +9,8 @@
 # one fails, agent-status, the run's status comment, new-comments, the comments humans added while the agent worked,
 # activity-log, the hook that logs the agent's tool calls, and pr-trust, which turns off claude-code-action's
 # untrusted pull request restriction on the agent's own pull requests, and push-branch, which pushes only the agent's
-# own branches, and a branch it rebased on the default branch only with a lease, against a local origin. Tests mcp-config, which writes the agent's MCP configuration, and starts the image's mcp-grafana with it to
+# own branches, and a branch it rebased on the default branch only with a lease, against a local origin, then requests
+# the pull request's human reviewers' reviews again, issue #202. Tests mcp-config, which writes the agent's MCP configuration, and starts the image's mcp-grafana with it to
 # check it lists the query tools and no write tools. Runs action.yml's prompt step for new issues, the agent App's with
 # the label or without, and checks which get the new-issue prompt, that the agents' issues are implemented without
 # asking, and that the agents' reports get the report prompt. Runs claude-agent.yaml's authorise step, which lets the
@@ -24,7 +25,7 @@
 # Checks claude-agent.yaml's alert queue jobs, issue #173: authorise lets the agents' App's alert-start label through,
 # not its other labels, the dequeued issue gets the new-issue prompt, and the agent job waits for alert-slot.
 # Usage: bin/ci-claude-actions.sh
-# Version: 2.12
+# Version: 2.13
 
 set -euo pipefail
 
@@ -624,6 +625,7 @@ unset CLAUDE_AGENT_ACTIVITY_LOG CLAUDE_AGENT_ACTIVITY_OUT
 
 echo "--- push-branch"
 PUSH="${AGENT}/push-branch"
+reset_stub
 export CLAUDE_AGENT_BRANCH_PREFIX=claude/ CLAUDE_AGENT_DEFAULT_BRANCH=main
 export GIT_AUTHOR_NAME=ci GIT_AUTHOR_EMAIL=ci@example.com GIT_COMMITTER_NAME=ci GIT_COMMITTER_EMAIL=ci@example.com
 # origin, a bare repository with main, and the agent's clone of it
@@ -669,6 +671,46 @@ in_clone "${PUSH}" --rebased > /dev/null 2>&1 && fail "push-branch: --rebased ov
 # a rebased branch not on origin yet
 in_clone git checkout -qb claude/two
 in_clone "${PUSH}" --rebased > /dev/null 2>&1 || fail "push-branch: --rebased didn't push a new branch"
+logged "requested_reviewers" && fail "push-branch: requested reviews for a branch without a pull request"
+# Issue #202: after a --rebased push to a branch with an open pull request, its human reviewers are asked again
+reset_stub
+echo '[{"number": 5}]' > "${STUB}/pr_list"
+cat > "${STUB}/api.1" <<'JSON'
+[{"user": {"login": "bob", "type": "User"}, "state": "APPROVED"},
+ {"user": {"login": "alice", "type": "User"}, "state": "CHANGES_REQUESTED"},
+ {"user": {"login": "bob", "type": "User"}, "state": "COMMENTED"},
+ {"user": {"login": "carol", "type": "User"}, "state": "PENDING"},
+ {"user": {"login": "reviewer[bot]", "type": "Bot"}, "state": "APPROVED"}]
+JSON
+echo '{}' > "${STUB}/api.2"
+commit five
+got="$(in_clone "${PUSH}" --rebased 2> /dev/null)" || fail "push-branch: --rebased failed with a pull request"
+logged "gh pr list --repo example/repository --head claude/two --state open" ||
+    fail "push-branch: didn't look up the branch's pull request"
+logged "gh api --paginate repos/example/repository/pulls/5/reviews" || fail "push-branch: didn't read the reviews"
+grep -qxF -- "gh api --method POST repos/example/repository/pulls/5/requested_reviewers -f reviewers[]=alice -f reviewers[]=bob" \
+    "${STUB}/log" || fail "push-branch: didn't request alice's and bob's reviews again, and only theirs: $(grep requested_reviewers "${STUB}/log")"
+[[ "${got}" == *"requested alice, bob's review of #5 again"* ]] || fail "push-branch: didn't say whom it asked: ${got}"
+# Without --rebased, nothing
+reset_stub
+echo '[{"number": 5}]' > "${STUB}/pr_list"
+commit six
+in_clone "${PUSH}" > /dev/null 2>&1 || fail "push-branch: didn't push a new commit"
+[[ -s "${STUB}/log" ]] && fail "push-branch: called gh without --rebased"
+# A pull request nobody has reviewed yet, nothing to ask
+reset_stub
+echo '[{"number": 5}]' > "${STUB}/pr_list"
+echo '[]' > "${STUB}/api"
+in_clone "${PUSH}" --rebased > /dev/null 2>&1 || fail "push-branch: --rebased failed without reviews"
+logged "requested_reviewers" && fail "push-branch: requested reviews nobody gave"
+# When GitHub refuses, it warns and still succeeds, the push is done
+reset_stub
+echo '[{"number": 5}]' > "${STUB}/pr_list"
+touch "${STUB}/api_fails"
+commit seven
+in_clone "${PUSH}" --rebased > /dev/null 2> "${work}/err" || fail "push-branch: failed when it couldn't read the reviews"
+grep -q "request its reviewers' reviews again yourself" "${work}/err" || fail "push-branch: didn't warn it couldn't ask"
+[[ "$(remote_head claude/two)" == "$(in_clone git rev-parse HEAD)" ]] || fail "push-branch: didn't push before asking"
 in_clone git checkout -q --detach && in_clone "${PUSH}" > /dev/null 2>&1 && fail "push-branch: pushed a detached HEAD"
 unset CLAUDE_AGENT_BRANCH_PREFIX CLAUDE_AGENT_DEFAULT_BRANCH GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME \
     GIT_COMMITTER_EMAIL
@@ -706,7 +748,8 @@ for rule in \
     "Before you ask a human to change the cluster, look for a way to make the same change through Git" \
     "raise an issue, with \`raise-issue\`, on the repository that could automate that kind of step" \
     "with \`delete-custom-resources\` first" \
-    "until each one is \`already gone\`, then run \`uninstall-without-hooks\`"; do
+    "until each one is \`already gone\`, then run \`uninstall-without-hooks\`" \
+    "\`push-branch --rebased\` then requests a review again from each human who reviewed it"; do
     grep -qF -- "${rule}" <<< "${policy}" || fail "agent-policy.md no longer says: ${rule}"
 done
 

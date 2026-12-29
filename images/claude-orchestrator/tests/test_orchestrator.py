@@ -1285,7 +1285,7 @@ def test_an_approval_from_before_a_force_push_isnt_taken_for_the_new_head():
     [body] = fake.comments()
     assert body.startswith(f"<!-- claude-orchestrator: approve-again {SHA} -->\n@human, #5's head has changed")
     assert "approve again" in body and "at 2026-12-22T11:59:00Z" in body
-    assert not [w for w in fake.writes() if w[0] == "PUT"]
+    assert not [w for w in fake.writes() if w[0] == "PUT" and w[1].endswith("/merge")]
 
     # The next poll finds the comment and doesn't post it again
     fake.requests.clear()
@@ -1321,6 +1321,90 @@ def test_an_approval_of_an_earlier_head_names_the_commit_it_approved():
         [body] = fake.comments()
         assert f"human's of {old[:12]}" in body, body
         assert o.state.merges.get(f"{REPO}#5", {}).get("review") in (None, 70)
+
+
+def stale_approvals(fake, old="c" * 40, approvers=("human",)):
+    """An approved pull request whose approvers' latest approvals are of an earlier head, issue #202."""
+    approved_pull(fake)
+    fake.replace("GET", f"{R}/pulls/5/reviews", [
+        {"id": 70 + i, "user": user(a), "state": "APPROVED", "commit_id": old, "body": "",
+         "submitted_at": "2026-12-22T10:00:00Z", "html_url": f"r{70 + i}"} for i, a in enumerate(approvers)])
+    for a in approvers:
+        fake.replace("GET", f"{R}/collaborators/{a}/permission", {"permission": "write"})
+    fake.replace("POST", f"{R}/issues/5/comments",
+                 {"id": 30, "html_url": f"https://github.com/{REPO}/pull/5#issuecomment-30"}, status=201)
+
+
+def dismissals(fake):
+    return [w for w in fake.writes() if w[0] == "PUT" and w[1].endswith("/dismissals")]
+
+
+def rerequests(fake):
+    return [w for w in fake.writes() if w[0] == "POST" and w[1].endswith("/requested_reviewers")]
+
+
+def test_an_approval_of_an_earlier_head_is_dismissed_and_its_review_requested_again_once_per_head():
+    """Issue #202: GitHub keeps showing an approval a clean rebase carried over, so with the approve-again comment the
+    orchestrator dismisses each such approval and requests the approvers' reviews again, once per head."""
+    fake = FakeGitHub()
+    old = "c" * 40
+    stale_approvals(fake, old, approvers=("human", "other"))
+    o, _ = make(fake, merge=True)
+    o.poll()
+    assert o.state.merges == {}
+    [body] = fake.comments()
+    assert body.startswith(f"<!-- claude-orchestrator: approve-again {SHA} -->")
+    assert "dismissed" in body
+    gone = dismissals(fake)
+    assert sorted(w[1] for w in gone) == [f"{R}/pulls/5/reviews/70/dismissals", f"{R}/pulls/5/reviews/71/dismissals"]
+    for w in gone:
+        assert w[2]["event"] == "DISMISS"
+        assert w[2]["message"] == (f"Head changed from {old[:12]} to {SHA[:12]} since this approval, approve the new "
+                                   f"head, see https://github.com/{REPO}/pull/5#issuecomment-30")
+    [asked] = rerequests(fake)
+    assert asked[1] == f"{R}/pulls/5/requested_reviewers" and sorted(asked[2]["reviewers"]) == ["human", "other"]
+    # The comment comes first, so the dismissal can link it
+    writes = [w[1] for w in fake.writes() if w[1] != "/graphql"]
+    assert writes[0] == f"{R}/issues/5/comments"
+
+    # The next poll, for the same head, finds the comment and does nothing again
+    fake.requests.clear()
+    fake.replace("GET", f"{R}/issues/5/comments", [comment(30, ORCHESTRATOR, "2026-12-22T12:00:00Z", body, "Bot")])
+    o.poll()
+    assert fake.writes() == [] and o.state.merges == {}
+
+
+def test_an_approval_of_an_earlier_head_in_a_dry_run_is_only_logged(caplog):
+    fake = FakeGitHub()
+    stale_approvals(fake)
+    o, _ = make(fake, dry=True, merge=True)
+    with caplog.at_level("INFO"):
+        o.poll()
+    assert [w for w in fake.writes() if w[1] != "/graphql"] == []
+    assert any(a.startswith("dismiss human's approval 70") for a in o.actions)
+    assert any(a.startswith("request human's review") for a in o.actions)
+    assert "dry run, would dismiss human's approval 70" in caplog.text
+
+
+def test_an_approval_at_the_head_isnt_dismissed():
+    fake = FakeGitHub()
+    approved_pull(fake)
+    runs_on(fake, SHA, [])
+    o, _ = make(fake, merge=True)
+    o.poll()
+    assert o.state.merges[f"{REPO}#5"]["review"] == 70
+    assert dismissals(fake) == [] and rerequests(fake) == []
+    assert not [b for b in fake.comments() if "approve-again" in b]
+
+
+def test_a_dismissal_github_refuses_still_requests_the_review_again(caplog):
+    fake = FakeGitHub()
+    stale_approvals(fake)
+    fake.replace("PUT", f"{R}/pulls/5/reviews/70/dismissals", {"message": "Validation Failed"}, status=422)
+    o, _ = make(fake, merge=True)
+    o.poll()
+    assert len(rerequests(fake)) == 1
+    assert "couldn't dismiss human's approval" in caplog.text
 
 
 def fake_pull(fake):
