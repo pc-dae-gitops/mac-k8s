@@ -24,14 +24,17 @@
 # scale set on the cluster that runs the agent's runners, the Kind cluster, not on a cluster being watched, so alerts
 # about a broken cluster are still handled. It only calls the GitHub API, so the scale set needs no cluster access.
 #
-# On schedule and workflow_dispatch the flux-recovery job closes the open Flux issues whose objects are Ready again, as
-# Flux sends no recovery event the workflow gets for some failures, see alerts/README.md. It reads the objects with
+# On schedule and workflow_dispatch, and after the alert dispatches the alert-issues job handles, the flux-recovery job
+# closes the open Flux issues whose objects are Ready again, as Flux sends no recovery event the workflow gets for some
+# failures, see alerts/README.md. GitHub runs the 15-minute schedule hours apart, so it is only a fallback, issue #208.
+# After a dispatch it only runs when it hasn't run for recovery-interval-minutes, so a burst of dispatches starts its
+# runner at most once. It reads the objects with
 # kubectl, so it runs on the Claude agent's scale set, [<RUNNER_PREFIX>-]claude-<owner>-<repository>, or
 # CLAUDE_AGENT_RUNNER, unless the recovery-runner input names another: it has read access to the Kind cluster, and to
-# the EKS target cluster through TARGET_KUBECONFIG. Those events only run the default branch's workflow, reviewed code.
-# The alert-queue job runs first, on the general runners, and the flux-recovery job only runs when there are open Flux
-# issues, so the Claude runner's pod, over a gigabyte with its BuildKit sidecar, isn't started every 15 minutes for
-# nothing, issue #173. alert-queue also starts the queued alert issues while the agent's alert slots are free, see the
+# the EKS target cluster through TARGET_KUBECONFIG. Those events, repository_dispatch too, only run the default branch's
+# workflow, reviewed code. The alert-queue job runs first, on the general runners, and the flux-recovery job only runs
+# when there are open Flux issues, so the Claude runner's pod, over a gigabyte with its BuildKit sidecar, isn't started
+# for nothing, issue #173. alert-queue also starts the queued alert issues while the agent's alert slots are free, see the
 # agent workflow's alert-concurrency and .github/actions/alert-issues/alert_queue.py, so the queue can't stall when a
 # run's slot isn't freed.
 name: Alert issues
@@ -60,6 +63,10 @@ on:
         description: The flux-recovery job closes a Flux object's issue when it has been Ready, and its alert hasn't fired, for this many minutes
         type: number
         default: 15
+      recovery-interval-minutes:
+        description: After an alert dispatch, run the flux-recovery job only when it hasn't run for this many minutes, so a burst of dispatches starts its runner at most once, 0 to run it after every dispatch. schedule and workflow_dispatch always run it
+        type: number
+        default: 10
       recovery-runner:
         description: The flux-recovery job's self-hosted runner scale set, which needs read access to the clusters, the Claude agent's, CLAUDE_AGENT_RUNNER or [<RUNNER_PREFIX>-]claude-<owner>-<repository>, when empty
         type: string
@@ -120,9 +127,15 @@ jobs:
           flux-grace-minutes: ${{ inputs.flux-grace-minutes }}
 
   # Starts the queued alert issues while the agent's alert slots are free, freeing slots whose runs have gone, and
-  # counts the open Flux issues for flux-recovery. It only calls the GitHub API, so it runs on the general runners
+  # counts the open Flux issues for flux-recovery. It only calls the GitHub API, so it runs on the general runners. On
+  # schedule and workflow_dispatch, and after the alert-issues job, so it runs on the dispatches that job's if lets
+  # through, not on Flux's info events it ignores, issue #208. The concurrency group keeps one run going and one
+  # pending, the newest, so a burst of dispatches runs it at most twice at a time
   alert-queue:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: alert-issues
+    if: >-
+      !cancelled() &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.alert-issues.result != 'skipped')
     runs-on: ${{ inputs.runner != '' && inputs.runner || format('{0}{1}-{2}-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}
     timeout-minutes: 10
     concurrency:
@@ -130,6 +143,7 @@ jobs:
       cancel-in-progress: false
     outputs:
       flux-issues: ${{ steps.flux-open.outputs.flux-issues }}
+      recovery-due: ${{ steps.flux-open.outputs.recovery-due }}
     steps:
       - name: Start the queued alert issues while slots are free
         if: inputs.alert-concurrency > 0
@@ -154,16 +168,20 @@ jobs:
           app-private-key: ${{ secrets.CLAUDE_AGENT_APP_PRIVATE_KEY }}
           alert-label: ${{ inputs.alert-label }}
           agent-label: ${{ inputs.agent-label }}
+          recovery-interval-minutes: ${{ github.event_name == 'repository_dispatch' && inputs.recovery-interval-minutes || 0 }}
 
   flux-recovery:
     # Closes the open Flux issues whose objects have recovered without a recovery event, e.g. a GitRepository that
-    # failed before it had an artifact, or PatchOperationFailed, see alerts/README.md. Only when there are some, or
-    # alert-queue couldn't count them
+    # failed before it had an artifact, or PatchOperationFailed, see alerts/README.md. Only when there are some and,
+    # after an alert dispatch, it hasn't run for recovery-interval-minutes, or, on schedule and workflow_dispatch,
+    # alert-queue couldn't count them. A dispatch whose alert-queue failed doesn't run it, so a failing GitHub API
+    # can't start a Claude runner for every Flux event, the schedule still does
     needs: alert-queue
     if: >-
-      !cancelled() &&
-      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
-      (needs.alert-queue.result != 'success' || needs.alert-queue.outputs.flux-issues != '0')
+      !cancelled() && (
+        (needs.alert-queue.result == 'success' && needs.alert-queue.outputs.flux-issues != '0' && needs.alert-queue.outputs.recovery-due != 'false') ||
+        (needs.alert-queue.result == 'failure' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'))
+      )
     runs-on: ${{ inputs.recovery-runner != '' && inputs.recovery-runner || vars.CLAUDE_AGENT_RUNNER || format('{0}claude-{1}-{2}', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}
     timeout-minutes: 10
     concurrency:
@@ -180,3 +198,5 @@ jobs:
           agent-label: ${{ inputs.agent-label }}
           close-on-resolve: ${{ inputs.close-on-resolve }}
           flux-recovered-minutes: ${{ inputs.flux-recovered-minutes }}
+          # A dispatch's run that waited in the concurrency group behind another does nothing when that one just ran
+          recovery-interval-minutes: ${{ github.event_name == 'repository_dispatch' && inputs.recovery-interval-minutes || 0 }}

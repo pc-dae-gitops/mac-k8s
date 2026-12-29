@@ -22,8 +22,9 @@
 #   is still the one the if copies
 # - checks the action keeps the Flux grace period record in the Actions cache, restoring and saving the same path
 # - checks the flux-recovery job, which closes the issues of Flux objects that recovered without a recovery event, runs
-#   recover on schedule and workflow_dispatch, on the Claude agent's scale set, which can read the clusters, and that
-#   the configuration repositories' workflow is scheduled and lets those events through
+#   recover on schedule and workflow_dispatch, and after alert dispatches at most once every
+#   recovery-interval-minutes, issue #208, on the Claude agent's scale set, which can read the clusters, and that the
+#   configuration repositories' workflow is scheduled and lets those events through
 # - renders resources/cluster-config.yaml with a8m envsubst, as setup.sh does, and checks it puts the pc-dae-claude-mon
 #   App's IDs, GITHUB_CLAUDE_MON_APP_ID and GITHUB_CLAUDE_MON_APP_INSTALL_ID, in claudeMonAppId and
 #   claudeMonAppInstallId, empty when they aren't set, for the configuration repositories' grafana app
@@ -33,7 +34,7 @@
 #   the alerts workflow's alert-queue job starts queued issues and counts the open Flux issues on the general runners,
 #   flux-recovery only runs when there are some, and the queue's settings match the agent workflow's
 # Usage: bin/ci-alert-issues.sh
-# Version: 1.12
+# Version: 1.13
 
 set -euo pipefail
 
@@ -223,13 +224,18 @@ done < <(grep -E '^ +timeout: [0-9]+[hms]' "${ROOT_DIR}/local-cluster/resourcese
 
 echo "--- Check the action keeps the Flux grace period record in the Actions cache"
 action="${ROOT_DIR}/.github/actions/alert-issues/action.yml"
-restore="$(yq '.runs.steps[] | select(.uses == "actions/cache/restore@*") | .with.path' "${action}")"
-save="$(yq '.runs.steps[] | select(.uses == "actions/cache/save@*") | .with.path' "${action}")"
-[[ -n "${restore}" && "${restore}" == "${save}" ]] ||
-    fail "${action#"${ROOT_DIR}/"} doesn't restore and save the grace period record at the same path"
-# shellcheck disable=SC2016
-[[ "$(yq '.runs.steps[] | select(.id == "handle") | .env.STATE_FILE' "${action}")" == *"${restore#"\${{ runner.temp }}/"}/state.json"* ]] ||
-    fail "${action#"${ROOT_DIR}/"}'s STATE_FILE isn't in the cached path, ${restore}"
+# The grace period record, and when recover last ran, issue #208, each restored and saved at its own path
+for record in "grace period record:handle:STATE_FILE:state.json:grace period record" \
+    "recovery record:recover:RECOVERY_STATE_FILE:recovery.json:when recover last ran"; do
+    IFS=: read -r what id variable file name <<<"${record}"
+    restore="$(yq ".runs.steps[] | select(.uses == \"actions/cache/restore@*\" and (.name | test(\"${name}\"))) | .with.path" "${action}")"
+    save="$(yq ".runs.steps[] | select(.uses == \"actions/cache/save@*\" and (.name | test(\"${name}\"))) | .with.path" "${action}")"
+    [[ -n "${restore}" && "${restore}" != *$'\n'* && "${restore}" == "${save}" ]] ||
+        fail "${action#"${ROOT_DIR}/"} doesn't restore and save the ${what} at the same path"
+    # shellcheck disable=SC2016
+    [[ "$(yq ".runs.steps[] | select(.id == \"${id}\") | .env.${variable}" "${action}")" == *"${restore#"\${{ runner.temp }}/"}/${file}"* ]] ||
+        fail "${action#"${ROOT_DIR}/"}'s ${variable} isn't in the cached path, ${restore}"
+done
 # shellcheck disable=SC2016
 grep -q 'flux-grace-minutes: ${{ inputs.flux-grace-minutes }}' "${ROOT_DIR}/.github/workflows/alert-issues.yaml" ||
     fail ".github/workflows/alert-issues.yaml doesn't pass its flux-grace-minutes input to the action"
@@ -286,14 +292,30 @@ echo "--- Check the flux-recovery job closes recovered Flux objects' issues"
 # artifact, or PatchOperationFailed, so a scheduled job reads the objects with kubectl, see alerts/README.md
 reusable="${ROOT_DIR}/.github/workflows/alert-issues.yaml"
 config_workflow="${ROOT_DIR}/alerts/config-repo-workflow.yaml"
-[[ "$(yq '.jobs.alert-queue.if' "${reusable}")" == "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'" ]] ||
-    fail ".github/workflows/alert-issues.yaml's alert-queue job doesn't run on schedule and workflow_dispatch only"
+# GitHub runs the schedule hours apart, so alert-queue and flux-recovery also run after the dispatches alert-issues
+# handles, flux-recovery at most once every recovery-interval-minutes, issue #208
+[[ "$(yq '.jobs.alert-queue.needs' "${reusable}")" == alert-issues &&
+    "$(yq '.jobs.alert-queue.if' "${reusable}")" == "!cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.alert-issues.result != 'skipped')" ]] ||
+    fail ".github/workflows/alert-issues.yaml's alert-queue job doesn't run on schedule, workflow_dispatch and after the alert-issues job"
 recovery_if="$(yq '.jobs.flux-recovery.if' "${reusable}")"
 [[ "$(yq '.jobs.flux-recovery.needs' "${reusable}")" == alert-queue &&
-    "${recovery_if}" == *"(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')"* &&
-    "${recovery_if}" == *"!cancelled()"* &&
-    "${recovery_if}" == *"(needs.alert-queue.result != 'success' || needs.alert-queue.outputs.flux-issues != '0')"* ]] ||
-    fail ".github/workflows/alert-issues.yaml's flux-recovery job doesn't run on schedule and workflow_dispatch only, when there are open Flux issues or they couldn't be counted"
+    "${recovery_if}" == *"!cancelled() && ("* &&
+    "${recovery_if}" == *"(needs.alert-queue.result == 'success' && needs.alert-queue.outputs.flux-issues != '0' && needs.alert-queue.outputs.recovery-due != 'false')"* &&
+    "${recovery_if}" == *"(needs.alert-queue.result == 'failure' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'))"* ]] ||
+    fail ".github/workflows/alert-issues.yaml's flux-recovery job doesn't run when there are open Flux issues and it is due, or, on schedule and workflow_dispatch, they couldn't be counted"
+# shellcheck disable=SC2016
+interval='${{ github.event_name == '"'"'repository_dispatch'"'"' && inputs.recovery-interval-minutes || 0 }}'
+[[ "$(yq '.jobs.flux-recovery.steps[0].with.recovery-interval-minutes' "${reusable}")" == "${interval}" &&
+    "$(yq '.jobs.alert-queue.steps[] | select(.with.command == "flux-open") | .with.recovery-interval-minutes' "${reusable}")" == "${interval}" ]] ||
+    fail ".github/workflows/alert-issues.yaml doesn't pass recovery-interval-minutes to flux-open and recover on repository_dispatch only"
+# shellcheck disable=SC2016
+[[ "$(yq '.jobs.alert-queue.outputs.recovery-due' "${reusable}")" == '${{ steps.flux-open.outputs.recovery-due }}' &&
+    "$(yq '.outputs.recovery-due.value' "${action}")" == '${{ steps.flux-open.outputs.due }}' ]] ||
+    fail "the alert-issues action's recovery-due output, or alert-queue's, isn't wired to its step"
+[[ "$(yq '.runs.steps[] | select(.id == "recover") | .env.RECOVERY_STATE_FILE' "${action}")" == \
+    "$(yq '.runs.steps[] | select(.id == "flux-open") | .env.RECOVERY_STATE_FILE' "${action}")" &&
+    "$(yq '.runs.steps[] | select(.name == "Save when recover last ran") | .if' "${action}")" == "always() && steps.recover.outputs.recorded == 'true'" ]] ||
+    fail "the alert-issues action's flux-open and recover don't share the recovery record, or it isn't saved when recover records it"
 [[ "$(yq '.jobs.alert-issues.if' "${reusable}")" == *"github.event_name == 'repository_dispatch' &&"* ]] ||
     fail ".github/workflows/alert-issues.yaml's alert-issues job runs on events other than repository_dispatch"
 step='.jobs.flux-recovery.steps[0]'

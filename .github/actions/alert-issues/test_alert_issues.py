@@ -791,7 +791,84 @@ class CliTest(unittest.TestCase):
     def test_flux_open_prints_the_count(self):
         out = self.run_cli("flux-open")
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertEqual(out.stdout, "count=0\n")
+        self.assertEqual(out.stdout, "count=0\ndue=true\n")
+
+    def test_recovery_is_due_once_the_interval_has_passed(self):
+        now = ai.timestamp("2026-12-29T13:00:00Z")
+        self.assertTrue(ai.recovery_due(None, 10, now))
+        self.assertTrue(ai.recovery_due(ai.timestamp("2026-12-29T12:59:00Z"), 0, now))
+        self.assertFalse(ai.recovery_due(ai.timestamp("2026-12-29T12:51:00Z"), 10, now))
+        self.assertTrue(ai.recovery_due(ai.timestamp("2026-12-29T12:50:00Z"), 10, now))
+
+    def recovery_record(self, minutes_ago):
+        """A recovery record, as recover writes it, from minutes_ago, and GITHUB_OUTPUT, as the action passes them."""
+        directory = tempfile.mkdtemp()
+        record = os.path.join(directory, "recovery", "recovery.json")
+        output = os.path.join(directory, "output")
+        open(output, "w").close()
+        if minutes_ago is not None:
+            os.makedirs(os.path.dirname(record))
+            last = ai.datetime.datetime.now(ai.datetime.timezone.utc) - ai.datetime.timedelta(minutes=minutes_ago)
+            with open(record, "w") as f:
+                json.dump({"last": last.isoformat()}, f)
+        self.env.update(RECOVERY_STATE_FILE=record, GITHUB_OUTPUT=output)
+        return record, output
+
+    def test_flux_open_says_recovery_isnt_due_after_a_recent_run(self):
+        """Issue #208: a burst of alert dispatches starts the flux-recovery job's runner at most once an interval."""
+        record, _ = self.recovery_record(3)
+        self.env["RECOVERY_INTERVAL_MINUTES"] = "10"
+        out = self.run_cli("flux-open")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout, "count=0\ndue=false\n")
+        self.assertIn("isn't due", out.stderr)
+        self.env["RECOVERY_INTERVAL_MINUTES"] = "0"  # schedule and workflow_dispatch
+        self.assertEqual(self.run_cli("flux-open").stdout, "count=0\ndue=true\n")
+        record, _ = self.recovery_record(11)
+        self.env["RECOVERY_INTERVAL_MINUTES"] = "10"
+        self.assertEqual(self.run_cli("flux-open").stdout, "count=0\ndue=true\n")
+        with open(record, "w") as f:
+            f.write("not json")
+        out = self.run_cli("flux-open")
+        self.assertEqual(out.stdout, "count=0\ndue=true\n")
+        self.assertIn("::warning::Ignoring the recovery record", out.stderr)
+        self.env["RECOVERY_INTERVAL_MINUTES"] = "ten"
+        self.assertEqual(self.run_cli("flux-open").returncode, 1)
+
+    def test_recover_skips_when_it_ran_recently(self):
+        """A dispatch's flux-recovery job that waited behind another does nothing when that one has just run."""
+        self.stub.issues.append({"number": 100, "title": "t", "body": "b", "state": "open",
+                                 "created_at": "2000-01-01T00:00:00Z", "labels": [{"name": "alert"}]})
+        record, output = self.recovery_record(3)
+        with open(record) as f:
+            before = f.read()
+        self.env.pop("GITHUB_EVENT_PATH")
+        self.env["RECOVERY_INTERVAL_MINUTES"] = "10"
+        out = self.run_cli("recover")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("isn't due", out.stdout)
+        self.assertEqual(self.stub.calls, [])
+        with open(output) as f:
+            self.assertEqual(f.read(), "")  # so the action saves no new record
+        with open(record) as f:
+            self.assertEqual(f.read(), before)
+
+    def test_recover_records_when_it_ran(self):
+        record, output = self.recovery_record(None)
+        self.env.pop("GITHUB_EVENT_PATH")
+        self.env["RECOVERY_INTERVAL_MINUTES"] = "10"
+        self.env["TARGET_KUBECONFIG"] = "/nonexistent"
+        self.env["PATH"] = tempfile.mkdtemp()  # no kubectl, so no cluster to read, recover still runs
+        out = subprocess.run([sys.executable, "-I", os.path.join(HERE, "alert_issues.py"), "recover"],
+                             env=self.env, capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        with open(output) as f:
+            self.assertEqual(f.read(), "recorded=true\n")
+        with open(record) as f:
+            last = ai.timestamp(json.load(f)["last"])
+        self.assertLess(ai.datetime.datetime.now(ai.datetime.timezone.utc) - last, ai.datetime.timedelta(minutes=1))
+        # The next dispatch's flux-open finds it isn't due
+        self.assertEqual(self.run_cli("flux-open").stdout, "count=0\ndue=false\n")
 
     def test_invalid_repository_fails(self):
         self.env["GITHUB_REPOSITORY"] = "not a repo"

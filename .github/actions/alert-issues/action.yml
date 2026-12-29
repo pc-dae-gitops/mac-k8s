@@ -14,8 +14,8 @@ inputs:
       handle, the default, raises, updates and closes the issues of the repository_dispatch event's alerts. recover closes
       the open Flux issues whose objects have been Ready for flux-recovered-minutes, reading them with kubectl from the
       runner's cluster, and the cluster TARGET_KUBECONFIG names when it is set, so the runner needs read access to them.
-      flux-open sets the flux-issues output to the number of open Flux issues, so the workflow only starts recover's
-      runner when there are some. queue-take, queue-release and queue-next run the agent on alert issues
+      flux-open sets the flux-issues output to the number of open Flux issues, and recovery-due to whether recover is
+      due, see recovery-interval-minutes, so the workflow only starts recover's runner when there are some and it is. queue-take, queue-release and queue-next run the agent on alert issues
       alert-concurrency at a time, see alert_queue.py: queue-take gives the issue input a slot, or queues it, and sets the
       run output, queue-release frees its slot and starts the next queued issue, queue-next starts queued issues while
       slots are free
@@ -82,6 +82,13 @@ inputs:
       minutes
     required: false
     default: "15"
+  recovery-interval-minutes:
+    description: >-
+      flux-open's and recover's, recover isn't due, and does nothing, while it last ran less than this many minutes ago,
+      so a burst of alert dispatches starts it at most once, issue #208. 0, the default, for always due. When recover
+      last ran is kept in the Actions cache, recover records it each time it runs, whatever this is
+    required: false
+    default: "0"
 
 outputs:
   run:
@@ -90,6 +97,9 @@ outputs:
   flux-issues:
     description: flux-open's, the number of open Flux issues
     value: ${{ steps.flux-open.outputs.count }}
+  recovery-due:
+    description: flux-open's, true when recover is due, false when it ran less than recovery-interval-minutes ago
+    value: ${{ steps.flux-open.outputs.due }}
 
 runs:
   using: composite
@@ -150,12 +160,25 @@ runs:
         path: ${{ runner.temp }}/alert-issues-state
         key: ${{ steps.state.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
 
+    # When recover last ran, so it runs at most once every recovery-interval-minutes after alert dispatches, issue
+    # #208. One entry per run, the latest restored by the key's prefix
+    - name: Restore when recover last ran
+      if: inputs.command == 'recover' || inputs.command == 'flux-open'
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ runner.temp }}/alert-issues-recovery
+        key: alert-issues-recovery-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: alert-issues-recovery-
+
     # Flux sends no recovery event the workflow gets for some failures, e.g. a source that failed before it had an
     # artifact, or PatchOperationFailed, see alerts/README.md
     - name: Close the issues of Flux objects that have recovered
+      id: recover
       if: inputs.command == 'recover'
       shell: bash
       env:
+        RECOVERY_INTERVAL_MINUTES: ${{ inputs.recovery-interval-minutes }}
+        RECOVERY_STATE_FILE: ${{ runner.temp }}/alert-issues-recovery/recovery.json
         FLUX_RECOVERED_MINUTES: ${{ inputs.flux-recovered-minutes }}
         GH_TOKEN: ${{ steps.app-token.outputs.token }}
         TARGET_REPO: ${{ github.repository }}
@@ -164,11 +187,20 @@ runs:
         CLOSE_ON_RESOLVE: ${{ inputs.close-on-resolve }}
       run: python3 -I "${GITHUB_ACTION_PATH}/alert_issues.py" recover
 
+    - name: Save when recover last ran
+      if: always() && steps.recover.outputs.recorded == 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ runner.temp }}/alert-issues-recovery
+        key: alert-issues-recovery-${{ github.run_id }}-${{ github.run_attempt }}
+
     - name: Count the open Flux issues
       id: flux-open
       if: inputs.command == 'flux-open'
       shell: bash
       env:
+        RECOVERY_INTERVAL_MINUTES: ${{ inputs.recovery-interval-minutes }}
+        RECOVERY_STATE_FILE: ${{ runner.temp }}/alert-issues-recovery/recovery.json
         GH_TOKEN: ${{ steps.app-token.outputs.token }}
         TARGET_REPO: ${{ github.repository }}
         ALERT_LABEL: ${{ inputs.alert-label }}

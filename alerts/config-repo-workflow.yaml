@@ -4,14 +4,16 @@
 # issues on this repository with the Claude agent's GitHub App, so the agent here diagnoses them. The repository needs
 # the CLAUDE_AGENT_APP_ID and CLAUDE_AGENT_APP_PRIVATE_KEY secrets, which it already has for the agent, and its
 # self-hosted runner scale set, <owner>-<repository>-runners, on the Kind cluster that runs the agent's runners. Set
-# runner to use another scale set. Every 15 minutes, and on workflow_dispatch, it starts queued alert issues while the
-# agent has a free alert slot, and, when there are open Flux issues, closes those whose objects are Ready again, on the
-# Claude agent's scale set, claude-<owner>-<repository>, which can read the clusters, see alerts/README.md.
+# runner to use another scale set. After each alert dispatch, and every 15 minutes and on workflow_dispatch, it starts
+# queued alert issues while the agent has a free alert slot, and, when there are open Flux issues, closes those whose
+# objects are Ready again, on the Claude agent's scale set, claude-<owner>-<repository>, which can read the clusters,
+# at most once every 10 minutes after dispatches, see alerts/README.md.
 name: Alerts
 
 on:
   repository_dispatch:
-  # The Flux issues whose objects recovered without a recovery event, see alerts/README.md
+  # The Flux issues whose objects recovered without a recovery event, see alerts/README.md. GitHub runs it hours
+  # apart, so alert dispatches run that check too, and this is only a fallback
   schedule:
     - cron: "*/15 * * * *"
   workflow_dispatch:
@@ -23,7 +25,7 @@ jobs:
     # grafana-alert from Grafana's contact points, alertmanager-alert from Alertmanager's receiver,
     # <Kind>/<name>.<namespace> from Flux's githubdispatch provider. The
     # types filter only matches whole names, so other dispatch events, e.g. a deployment's, are skipped here.
-    # schedule and workflow_dispatch run the flux-recovery job
+    # schedule and workflow_dispatch run the flux-recovery job, and so do the alert dispatches
     if: github.event_name != 'repository_dispatch' || github.event.action == 'grafana-alert' || github.event.action == 'alertmanager-alert' || contains(github.event.action, '/')
     uses: pc-dae-gitops/mac-k8s/.github/workflows/alert-issues.yaml@main
     secrets:
