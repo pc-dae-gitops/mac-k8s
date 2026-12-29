@@ -34,10 +34,15 @@ notification-controller doesn't send them to a githubdispatch Provider.
 Not every Flux object sends a recovery event the workflow gets: a source that failed before it had an artifact
 recovers with a NewArtifact event, "stored artifact for commit ...", which the Flux Alert excludes, a failed status
 patch, PatchOperationFailed, never sets Ready to False, so there is no recovery to send, and a Kustomization that
-recovers from a build failure sends none. So recover, which the reusable workflow runs on a schedule, reads each open
+recovers from a build failure sends none. So recover, which the reusable workflow runs on its schedule and after alert
+dispatches, reads each open
 Flux issue's object with kubectl, from the cluster named in its metadata, and closes the issue, with the same rules as a
 resolved alert, when the object has been Ready, with its latest generation, for FLUX_RECOVERED_MINUTES, and no error
 event has fired for it for as long. Issues for clusters it can't read are left alone.
+
+Alert dispatches arrive in bursts, so the workflow only runs recover after one when RECOVERY_INTERVAL_MINUTES have passed
+since it last ran: recover records when it ran in RECOVERY_STATE_FILE, which the action keeps in the Actions cache, and
+flux-open prints due=false, and recover itself does nothing, while that record is more recent than that, issue #208.
 
 Each issue's body holds the alert's fingerprint in an HTML comment, which finds it again. Only the standard library is
 used, so it runs on any runner with Python 3.
@@ -48,8 +53,10 @@ there diagnoses the alert, and raises issues on other repositories, e.g. an appl
 Usage:
   alert_issues.py handle      raises, updates and closes the issues on TARGET_REPO
   alert_issues.py recover     closes the open Flux issues on TARGET_REPO whose objects have recovered
-  alert_issues.py flux-open   prints count=<the number of open Flux issues>, for $GITHUB_OUTPUT, so the workflow
-                              runs recover, on a runner that can read the clusters, only when there are some
+  alert_issues.py flux-open   prints count=<the number of open Flux issues> and due=<true or false, whether
+                              recover is due>, for $GITHUB_OUTPUT, so the workflow runs recover, on a runner that can
+                              read the clusters, only when there are some and it hasn't run in the last
+                              RECOVERY_INTERVAL_MINUTES
   alert_issues.py state-key   prints key=<the Actions cache key of the event's grace period record>, for
                               $GITHUB_OUTPUT, key= when the event is not from Flux or FLUX_GRACE_MINUTES is 0
 
@@ -69,6 +76,10 @@ Environment:
                      error event, before it closes the issue
   TARGET_KUBECONFIG  recover's, a kubeconfig of another cluster to read, besides the runner's own, when the file exists
                      and isn't empty. Each cluster's name is its flux-system/cluster-config ConfigMap's clusterName
+  RECOVERY_INTERVAL_MINUTES  flux-open's and recover's, default 0: recover isn't due while it last ran less than this
+                     many minutes ago, by RECOVERY_STATE_FILE, 0 for always due
+  RECOVERY_STATE_FILE  flux-open's and recover's, JSON, when recover last ran: read when it exists, and written by
+                     recover when it runs, which then appends recorded=true to GITHUB_OUTPUT, when set
 """
 
 import datetime
@@ -82,7 +93,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.5"
+VERSION = "2.6"
 
 MARKER = "<!-- alert-fingerprint: {} -->"
 MARKER_RE = re.compile(r"<!-- alert-fingerprint: ([A-Za-z0-9_.:-]{1,128}) -->")
@@ -700,6 +711,44 @@ def recover(gh, alert_label, agent_label, close_on_resolve, minutes, readable, n
     return actions
 
 
+def load_recovery(path):
+    """When recover last ran, by its record in path, or None."""
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            return timestamp(json.load(f)["last"])
+    except (OSError, ValueError, TypeError, KeyError) as e:
+        # On stderr, flux-open's stdout goes to GITHUB_OUTPUT
+        print(f"::warning::Ignoring the recovery record in {path}: {e}", file=sys.stderr)
+        return None
+
+
+def recovery_due(last, minutes, now):
+    """Whether recover is due: when minutes is 0, it has no record of running, or it last ran minutes or more ago."""
+    return minutes <= 0 or last is None or now - last >= datetime.timedelta(minutes=minutes)
+
+
+def record_recovery(path, now):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"last": now.isoformat()}, f)
+    output = os.environ.get("GITHUB_OUTPUT")
+    if output:
+        with open(output, "a", encoding="utf-8") as f:
+            f.write("recorded=true\n")
+
+
+def recovery_settings():
+    value = os.environ.get("RECOVERY_INTERVAL_MINUTES") or "0"
+    try:
+        minutes = int(value)
+    except ValueError:
+        raise ValueError(f"RECOVERY_INTERVAL_MINUTES, {value!r}, isn't a number")
+    path = os.environ.get("RECOVERY_STATE_FILE") or ""
+    return minutes, path
+
+
 def flux_open(gh, alert_label):
     """How many open alert issues are Flux's, the issues recover reads, so the workflow can skip recover's runner when
     there are none."""
@@ -744,16 +793,33 @@ def main(argv):
     if len(argv) != 2 or argv[1] not in ("handle", "state-key", "recover", "flux-open"):
         print(__doc__, file=sys.stderr)
         return 2
+    now = datetime.datetime.now(datetime.timezone.utc)
     if argv[1] == "flux-open":
         try:
+            interval, record = recovery_settings()
             count = flux_open(target_repo(), os.environ.get("ALERT_LABEL") or "alert")
         except (ValueError, RuntimeError) as e:
             print(f"::error::{e}", file=sys.stderr)
             return 1
+        last = load_recovery(record)
+        due = recovery_due(last, interval, now)
+        if not due:
+            print(f"::notice::recover last ran at {last.isoformat()}, less than {interval} minutes ago, so it isn't "
+                  "due", file=sys.stderr)
         print(f"count={count}")
+        print(f"due={str(due).lower()}")
         return 0
     if argv[1] == "recover":
         try:
+            interval, record = recovery_settings()
+            last = load_recovery(record)
+            if not recovery_due(last, interval, now):
+                print(f"::notice::recover last ran at {last.isoformat()}, less than {interval} minutes ago, so it "
+                      "isn't due, leaving the issues to its next run")
+                return 0
+            # Before it runs, so a run that fails doesn't make every dispatch start another at once
+            if record:
+                record_recovery(record, now)
             minutes = int(os.environ.get("FLUX_RECOVERED_MINUTES") or "15")
             gh = target_repo()
             recover(
@@ -763,6 +829,7 @@ def main(argv):
                 (os.environ.get("CLOSE_ON_RESOLVE") or "true").lower() == "true",
                 minutes,
                 clusters(os.environ.get("TARGET_KUBECONFIG")),
+                now,
             )
         except (ValueError, RuntimeError) as e:
             print(f"::error::{e}", file=sys.stderr)

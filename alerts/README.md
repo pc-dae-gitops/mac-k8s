@@ -1,5 +1,5 @@
 **Classification:** Public
-**Document Status:** Draft v0.3
+**Document Status:** Draft v0.4
 **Review Status:** Unreviewed AI output
 
 # Alerts to issues
@@ -112,7 +112,7 @@ the search API, which lags.
 | firing | yes | When the issue's most recent comment is the workflow's "Still firing." comment, edits it with the time the alert last fired, when it started firing again and how many notifications it has had, and the latest details, rather than adding another. Otherwise, e.g. the agent or a human has commented since, comments "Still firing.", so the latest status always follows the discussion. A still firing comment is the workflow App's comment that starts "Still firing.", or holds its `alert-still-firing` marker. When the edit fails it comments instead |
 | resolved | yes | Comments and closes it, unless an open pull request refers to the issue, a human removed the `claude` label, so a human is looking at it, or `close-on-resolve` is false. Then it comments and leaves the issue open. When the agent removed its own label, to hand the issue to a human for a fix outside the repositories, e.g. unsealing Vault, it closes the issue: the alert resolving shows the fix has been made. It reads who removed the label from the issue's events |
 | resolved | none | Nothing |
-| a Flux object Ready again, on schedule | yes | The `flux-recovery` job closes it, with the same rules as a resolved alert, when the object has been `Ready` for `flux-recovered-minutes`, 15 by default, and its alert hasn't fired for as long, see Objects that recover without a recovery event. When it leaves the issue open it doesn't comment, as it runs every 15 minutes |
+| a Flux object Ready again, on schedule or after an alert dispatch | yes | The `flux-recovery` job closes it, with the same rules as a resolved alert, when the object has been `Ready` for `flux-recovered-minutes`, 15 by default, and its alert hasn't fired for as long, see Objects that recover without a recovery event. When it leaves the issue open it doesn't comment, as it runs often |
 
 No new issue is opened while `max-open-issues`, 10 by default, alert issues are open, so an alert storm can't flood
 the agent. The workflow logs a warning for each alert it skips, and raises it on its next notification once there is
@@ -142,8 +142,9 @@ burst would lose all but the last alert. The queue is kept in the issues' labels
 2. When the `agent` job finishes, however it finished, the `alert-release` job frees the slot and labels the oldest
    queued issue `alert-start`, which starts the agent's workflow on it, with the prompt the issue being opened would
    have had.
-3. The alerts workflow's 15-minute schedule runs the `alert-queue` job, on the general runners, which starts queued
-   issues while slots are free, so the queue can't stall. Both free a slot whose issue has had no agent run going for
+3. The alerts workflow's 15-minute schedule, and each alert dispatch the `alert-issues` job handles, runs the
+   `alert-queue` job, on the general runners, which starts queued issues while slots are free, so the queue can't
+   stall. Both free a slot whose issue has had no agent run going for
    15 minutes since it took the slot, e.g. a run whose `alert-release` job never ran.
 
 A comment on an alert issue still starts the agent at once, and so does mentioning the agent on a queued issue. A
@@ -153,8 +154,8 @@ workflow and the alerts workflow, sets the number of slots, `0` turns the queue 
 aren't queued.
 
 The same `alert-queue` job counts the open Flux issues, and the `flux-recovery` job, on the Claude agent's scale set,
-only runs when there are some, or they couldn't be counted, rather than starting a Claude runner pod every 15 minutes.
-It still needs that scale set when it runs: it reads the Flux objects with `kubectl`, and the general runners have no
+only runs when there are some, rather than starting a Claude runner pod every 15 minutes. On `schedule` and
+`workflow_dispatch` it also runs when they couldn't be counted. It still needs that scale set when it runs: it reads the Flux objects with `kubectl`, and the general runners have no
 cluster access.
 
 Flux error events fire. Its info events resolve when their reason ends `Succeeded` or `Ready`, e.g. a HelmRelease's
@@ -179,7 +180,7 @@ its health check, e.g. a build failure, sends no recovery event the workflow get
 - a Kustomization that recovers from a failure other than its health check, e.g. a build failure
 
 So the configuration repository's workflow also runs every 15 minutes, and on `workflow_dispatch`, and its
-`flux-recovery` job runs `alert_issues.py recover`: for each open Flux issue it reads the object, from the cluster in
+`flux-recovery` job runs `alert_issues.py recover`, then and after the alert dispatches the `alert-issues` job handles: for each open Flux issue it reads the object, from the cluster in
 the issue's metadata, with `kubectl get`, and closes the issue when the object is `Ready`, has reconciled its latest
 generation, isn't suspended, has been `Ready` for `flux-recovered-minutes`, 15 by default, and its alert hasn't fired
 for as long, the issue's creation or its "Still firing." comment's last edit, so a `PatchOperationFailed` object whose
@@ -187,12 +188,24 @@ stale `Ready` condition is still `True` stays open while its errors continue. Th
 open pull request referring to the issue, or a human having removed the `claude` label, keeps it open. Issues for an
 object that no longer exists, or for a cluster the job can't read, are left for the agent or a human.
 
+**Recovery after alert dispatches.** GitHub runs scheduled workflows far less often than they ask, hours apart rather
+than every 15 minutes, so a Flux issue whose object had recovered stayed open for hours, and queued alert issues waited
+as long, issue #208. So `alert-queue` and `flux-recovery` also run after each dispatch the `alert-issues` job handles,
+the same events its `if` lets through, not Flux's info events it ignores, and the schedule is only a fallback. Flux
+sends events in bursts, so after a dispatch `flux-recovery` only runs when it hasn't run for
+`recovery-interval-minutes`, 10 by default, `0` for after every dispatch: `recover` records when it ran in the Actions
+cache, `alert-queue`'s `flux-open` reads it, and `flux-recovery` only starts its Claude runner when it is due. A run
+that waited in `flux-recovery`'s concurrency group behind another reads it again and does nothing when the other has
+just run. `schedule` and `workflow_dispatch` always run it. A dispatch whose `alert-queue` failed doesn't run it, so a
+failing GitHub API doesn't start a Claude runner for every event. As an object must have been `Ready` for
+`flux-recovered-minutes`, its issue closes on the first dispatch, or scheduled run, after that.
+
 The job reads the runner's own cluster, and the EKS target cluster through `TARGET_KUBECONFIG` when the runner has
 one, matching the issue's `cluster` to each cluster's `flux-system/cluster-config` `clusterName`. So it runs on the
 Claude agent's scale set, `claude-<owner>-<repository>`, or `CLAUDE_AGENT_RUNNER`, which has `clusterReader` and
 `targetReader`, not the repository's general one, which runs pull requests' CI and has no cluster access. Set the
-reusable workflow's `recovery-runner` input to use another. `schedule` and `workflow_dispatch` only run the default
-branch's workflow, so only reviewed code runs there.
+reusable workflow's `recovery-runner` input to use another. `schedule`, `workflow_dispatch` and `repository_dispatch`
+only run the default branch's workflow, so only reviewed code runs there.
 
 **Grace period.** Flux `Alert`s have no "for" duration: notification-controller sends each event as it happens. So a
 Flux error event for an object without an open issue only raises one when the object is still failing
@@ -234,7 +247,7 @@ These are for a human, the agent can't create secrets or tokens. For each config
    `<owner>-<repository>-runners`, e.g. `pc-dae-gitops-aws-eks-voters-runners`, or the scale set in its `runner`
    input, never on GitHub-hosted runners. That scale set already runs on the Kind cluster, which runs the agent's
    runners and isn't a cluster being watched. The job only calls the GitHub API, so it needs no `clusterReader`,
-   `envFromSecrets` or BuildKit. The scheduled `flux-recovery` job reads the Flux objects, so it runs on the Claude
+   `envFromSecrets` or BuildKit. The `flux-recovery` job reads the Flux objects, so it runs on the Claude
    agent's scale set, `claude-<owner>-<repository>`, which the repository already has for the agent, see Objects that
    recover without a recovery event.
 3. **The GitHub App for Grafana, Flux and Alertmanager.** A dedicated App, e.g. `pc-dae-claude-mon`, with only the
@@ -327,7 +340,7 @@ payloads in its `testdata`. It also builds
 `flux/` with kustomize and checks the result with `kubeconform`, after substituting the `cluster-config` variables,
 checks that the `Provider`'s address comes from `cluster-config`, that the namespace template's `Alert` matches it and every app namespace gets one, that the `flux-alerts` Kustomization applies `flux/`
 without waiting, and that `bin/secrets.sh` writes the secret and the `flux-system` Vault policy reads it. It lints the configuration repositories' alerts workflow with `actionlint`, and checks it accepts Grafana's,
-Alertmanager's and Flux's events, and is scheduled for the `flux-recovery` job, which runs `alert_issues.py recover` on the Claude agent's scale set when the `alert-queue` job counts open Flux issues. It tests the alert queue, `alert_queue.py`, against an in-memory GitHub: three alerts run one at a time, in turn, none dropped, two taking the last slot at once, stale slots, and closed or answered queued issues, and checks the queue's jobs and settings in both workflows. The tests check `recover` closes an issue whose object is `Ready`, and leaves open one that isn't, one whose alert fired recently, one a human took or an open pull request refers to, and one for a cluster it can't read. It checks the `Alert` doesn't exclude `Health check passed`, that every Kustomization
+Alertmanager's and Flux's events, and is scheduled for the `flux-recovery` job, which runs `alert_issues.py recover` on the Claude agent's scale set when the `alert-queue` job counts open Flux issues, and after alert dispatches when it hasn't run for `recovery-interval-minutes`, with tests that `flux-open` and `recover` skip it while its last run is recent, issue #208. It tests the alert queue, `alert_queue.py`, against an in-memory GitHub: three alerts run one at a time, in turn, none dropped, two taking the last slot at once, stale slots, and closed or answered queued issues, and checks the queue's jobs and settings in both workflows. The tests check `recover` closes an issue whose object is `Ready`, and leaves open one that isn't, one whose alert fired recently, one a human took or an open pull request refers to, and one for a cluster it can't read. It checks the `Alert` doesn't exclude `Health check passed`, that every Kustomization
 that waits gives its health checks at least 2 minutes, and that the action restores and saves the grace period record
 at the path the script writes it to. CI runs it when any of these files change, or `bin/secrets.sh`, `bin/lib.sh`,
 `local-cluster/release.yaml`, `local-cluster/resourcesets/apps.yaml`, `local-cluster/core/charts/crc/release.yaml`,
@@ -337,12 +350,12 @@ at the path the script writes it to. CI runs it when any of these files change, 
 
 | Field | Value |
 | --- | --- |
-| AI Involvement | Co-authored, issue #143 edited "The issue asks the agent" under What happens to an alert, issue #173 added One alert at a time |
+| AI Involvement | Co-authored, issue #143 edited "The issue asks the agent" under What happens to an alert, issue #173 added One alert at a time, issue #208 added Recovery after alert dispatches |
 | AI Model | Claude Opus 5.5 (`claude-opus-5-5`) |
 | AI Platform | Claude Code, in the Claude agent's GitHub Actions workflow |
 | Human Accountable | Paul Carlton |
-| Date of Generation | 28 December 2026 |
-| Document Status | Draft v0.3 |
+| Date of Generation | 29 December 2026 |
+| Document Status | Draft v0.4 |
 | Review Status | Unreviewed AI output |
 | Classification | Public |
 | Intended Audience and Distribution Scope | Maintainers of this repository and the configuration repositories it serves |
@@ -358,3 +371,4 @@ at the path the script writes it to. CI runs it when any of these files change, 
 | IDR-003 | `images/claude-orchestrator/README.md` | Repository document | This repository | 27 December 2026 | Internal | The recovery actions available |
 | IDR-004 | AI Training Data / General Knowledge | AI Training Data / General Knowledge | Anthropic | June 2026 | Public | Flux HelmRelease and Kustomization fields, GitHub Actions concurrency groups |
 | IDR-005 | Run alert-triggered Claude agent runs one at a time per cluster, issue #173, raised for pc-dae-gitops/aws-eks-voters#328 | Conversation | Claude agent in pc-dae-gitops/aws-eks-voters | 28 December 2026 | Internal | The requirement for One alert at a time |
+| IDR-006 | Run flux-recovery and alert-queue on alert dispatches, issue #208, raised for pc-dae-gitops/aws-eks-voters#379 | Conversation | Claude agent in pc-dae-gitops/aws-eks-voters | 29 December 2026 | Internal | The requirement for Recovery after alert dispatches, and the evidence of GitHub's delayed schedule |
