@@ -945,8 +945,9 @@ CASES
         "${notify_if}" == *"github.event_name != 'workflow_dispatch'"* &&
         "$(yq '.jobs.notify.runs-on' "${WORKFLOW}")" == *"-runners"* &&
         "$(yq '.jobs.notify.runs-on' "${WORKFLOW}")" != *"claude-"* &&
+        "$(yq -o=json -I=0 '.jobs.notify.permissions' "${WORKFLOW}")" == "{}" &&
         "$(yq '.jobs.notify.outputs.queued' "${WORKFLOW}")" == "\${{ steps.send.outputs.outcome == 'queued' }}" ]] ||
-        fail "claude-agent.yaml: notify doesn't send the authorised event from the general runners, or says queued for another outcome"
+        fail "claude-agent.yaml: notify doesn't send the authorised event from the general runners with no GitHub permissions, or says queued for another outcome"
     for job in agent alert-slot; do
         [[ "$(yq ".jobs.${job}.if" "${WORKFLOW}")" == *"needs.notify.outputs.queued != 'true'"* &&
             "$(yq ".jobs.${job}.if" "${WORKFLOW}")" == *"!cancelled()"* ]] ||

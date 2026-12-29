@@ -378,6 +378,8 @@ jobs:
           github.event.review.state != 'approved'))
     runs-on: ${{ inputs.notify-runner != '' && inputs.notify-runner || format('{0}{1}-{2}-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}
     timeout-minutes: 5
+    # It sends only its runner's projected ServiceAccount token, to the server in the cluster, and needs no GitHub token
+    permissions: {}
     outputs:
       queued: ${{ steps.send.outputs.outcome == 'queued' }}
     steps:
