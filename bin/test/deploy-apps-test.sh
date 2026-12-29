@@ -12,6 +12,8 @@
 # role, with the app's settings exported, a failing one stops the run, one that isn't a tracked, executable file in the
 # cluster repository, or is given as an absolute or .. path, is rejected before any app is configured, and
 # --skip-hooks skips them.
+# It runs check_checkouts_current, see check-checkouts-test.sh, before it writes anything, and stops when it fails,
+# unless --allow-stale is given, and prints what each app's policy grants.
 # usage: bin/test/deploy-apps-test.sh, needs yq and git
 
 set -euo pipefail
@@ -39,6 +41,14 @@ EOT
 # The lib.sh functions deploy-apps.sh calls, each logs its call
 cat > "${test_dir}/bin/lib.sh" <<'EOT'
 function check_mgmt_branch() { :; }
+# Fails, as for a stale checkout, when STUB_STALE is true, unless ALLOW_STALE is
+function check_checkouts_current() {
+  echo "check_checkouts_current ALLOW_STALE=${ALLOW_STALE:-}" >> "${STUB_LOG}"
+  if [[ "${STUB_STALE:-}" == "true" && "${ALLOW_STALE:-}" != "true" ]]; then
+    echo "The cluster repository is behind origin/main" >&2
+    return 1
+  fi
+}
 function default_cluster_name() { echo test; }
 function configure_vault_environment() {
   export VAULT_KV_MOUNT=secret VAULT_SECRETS_PREFIX="" VAULT_AUTH_MOUNT=kubernetes VAULT_POLICY_PREFIX=""
@@ -115,6 +125,7 @@ if run_case "spec:
   grep -q "^ensure_namespace ns1$" "${test_dir}/calls.log" || fail "one app: ns1 wasn't ensured"
   grep -q "^vault kv put -mount=secret apps/app1/creds -$" "${test_dir}/calls.log" || fail "one app: the secret wasn't written"
   grep -q "^vault write auth/kubernetes/role/ns1 " "${test_dir}/calls.log" || fail "one app: the role wasn't written"
+  grep -qx "check_checkouts_current ALLOW_STALE=" "${test_dir}/calls.log" || fail "one app: the checkouts weren't checked"
 else
   fail "one app: deploy-apps.sh failed"; cat "${test_dir}/output" >&2
 fi
@@ -187,7 +198,8 @@ if run_case "spec:
           grafana-admin:
             admin-user: admin
           apps/other/shared: { external: true }"; then
-  ! grep -q "claude-grafana-viewer-token" "${test_dir}/output" || fail "pushed: it should be neither written nor warned about"
+  ! grep -q "^Create Vault secret: .*claude-grafana-viewer-token\|^Warning: .*claude-grafana-viewer-token" "${test_dir}/output" ||
+    fail "pushed: it should be neither written nor warned about"
   ! grep -q "^vault kv put .*claude-grafana-viewer-token" "${test_dir}/calls.log" || fail "pushed: it was written to Vault"
   grep -q "^vault kv put -mount=secret apps/grafana/grafana-admin -$" "${test_dir}/calls.log" ||
     fail "pushed: the app's other secret wasn't written"
@@ -207,6 +219,14 @@ if run_case "spec:
   }
 EOT
   diff -u "${test_dir}/policy-want" "${test_dir}/policy" >&2 || fail "pushed: the app's policy isn't as expected"
+  sed -n '/^Vault policy app-grafana grants:$/,/^Create Vault role/p' "${test_dir}/output" | grep '^  ' > "${test_dir}/grants"
+  cat > "${test_dir}/grants-want" <<'EOT'
+  read secret/data/apps/grafana/*
+  read secret/data/apps/other/shared
+  create,update,read secret/data/apps/grafana/claude-grafana-viewer-token
+  create,update,read secret/metadata/apps/grafana/claude-grafana-viewer-token
+EOT
+  diff -u "${test_dir}/grants-want" "${test_dir}/grants" >&2 || fail "pushed: the policy's grants aren't printed as expected"
 else
   fail "pushed: deploy-apps.sh failed"; cat "${test_dir}/output" >&2
 fi
@@ -388,6 +408,27 @@ for deploy in "deploy: bin/apps/app1-pre.sh" "deploy: { prescript: bin/apps/app1
     ! grep -Eq "^(hook|ensure_namespace|vault) " "${test_dir}/calls.log" || fail "${deploy}: something ran"
   fi
 done
+
+one_app="spec:
+  defaultValues:
+    apps:
+      - name: app1
+        namespace: ns1"
+echo "Test: a stale checkout stops it before anything is written"
+if STUB_STALE=true run_case "${one_app}"; then
+  fail "stale: deploy-apps.sh should fail"
+else
+  grep -q "is behind origin/main" "${test_dir}/output" || { fail "stale: expected the error"; cat "${test_dir}/output" >&2; }
+  ! grep -q "^vault \|^combined_ca_certs\|^ensure_namespace " "${test_dir}/calls.log" || fail "stale: something was written"
+fi
+
+echo "Test: --allow-stale configures the apps from a stale checkout"
+if STUB_STALE=true run_case "${one_app}" --allow-stale; then
+  grep -qx "check_checkouts_current ALLOW_STALE=true" "${test_dir}/calls.log" || fail "allow stale: ALLOW_STALE wasn't set"
+  grep -q "^Configured 1 app(s) from " "${test_dir}/output" || fail "allow stale: app1 wasn't configured"
+else
+  fail "allow stale: deploy-apps.sh failed"; cat "${test_dir}/output" >&2
+fi
 
 if [ "${failures}" -gt 0 ]; then
   echo "${failures} check(s) failed" >&2

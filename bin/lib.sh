@@ -236,6 +236,61 @@ function check_mgmt_branch() {
     fi
 }
 
+# check_checkout_current <description> <dir> <branch> [<pathspec>...]
+# Fail if the checkout in <dir> is behind origin/<branch>, naming the commits it's missing, or has uncommitted changes
+# to the pathspecs. Warn, without failing, when origin can't be fetched, e.g. offline
+function check_checkout_current() {
+    local description="${1}" dir="${2}" branch="${3}" missing dirty status=0
+    shift 3
+    if ! git -C "${dir}" fetch --quiet origin "${branch}" >/dev/null 2>&1 ||
+        ! git -C "${dir}" rev-parse --verify --quiet "refs/remotes/origin/${branch}" >/dev/null; then
+        echo "Warning: couldn't fetch origin/${branch} for ${description}, ${dir}, not checking it is up to date" >&2
+        return 0
+    fi
+    missing="$(git -C "${dir}" log --oneline "HEAD..refs/remotes/origin/${branch}")"
+    if [ -n "${missing}" ]; then
+        echo "${description}, ${dir}, is behind origin/${branch}, it is missing:" >&2
+        echo "${missing}" | sed 's/^/  /' >&2
+        status=1
+    fi
+    if [ "$#" -gt 0 ]; then
+        dirty="$(git -C "${dir}" status --porcelain -- "$@")"
+        if [ -n "${dirty}" ]; then
+            echo "${description}, ${dir}, has uncommitted changes, which Flux doesn't deploy:" >&2
+            echo "${dirty}" | sed 's/^/  /' >&2
+            status=1
+        fi
+    fi
+    return ${status}
+}
+
+# Fail if the cluster repository is behind origin/GITHUB_MGMT_BRANCH or has uncommitted changes to an apps.yaml, or the
+# mac-k8s checkout holding these scripts is behind its origin/main, MAC_K8S_BRANCH. The scripts write Vault policies
+# and roles from them, so a stale checkout quietly writes old ones. ALLOW_STALE=true, the scripts' --allow-stale,
+# skips the check, e.g. offline
+function check_checkouts_current() {
+    if [[ "${ALLOW_STALE:-false}" == "true" ]]; then
+        echo "Warning: --allow-stale, not checking the cluster repository and mac-k8s checkouts are up to date" >&2
+        return 0
+    fi
+    local status=0 cluster_top lib_top
+    cluster_top="$(git rev-parse --show-toplevel)"
+    check_checkout_current "The cluster repository" "${cluster_top}" "${GITHUB_MGMT_BRANCH:-main}" \
+        '*/apps/inputs/apps.yaml' || status=1
+    # This file's checkout, BASH_SOURCE is lib.sh even when called from another script
+    if lib_top="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel 2>/dev/null)"; then
+        if [ "${lib_top}" != "${cluster_top}" ]; then
+            check_checkout_current "The mac-k8s checkout" "${lib_top}" "${MAC_K8S_BRANCH:-main}" || status=1
+        fi
+    else
+        echo "Warning: $(dirname "${BASH_SOURCE[0]}") isn't in a git checkout, not checking it is up to date" >&2
+    fi
+    if [ "${status}" -ne 0 ]; then
+        echo "Pull the latest changes, and commit and push apps.yaml changes, or run with --allow-stale to use them as they are." >&2
+    fi
+    return ${status}
+}
+
 function route_crc_ca() {
   # Extract the ingress CA from the live TLS chain (CRC often does not publish a CA bundle)
   local host

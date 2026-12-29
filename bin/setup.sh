@@ -8,7 +8,7 @@ set -euo pipefail
 
 function usage()
 {
-    echo "usage ${0} [--debug] [--kind] [--target <type>] [--no-wait]" >&2
+    echo "usage ${0} [--debug] [--kind] [--target <type>] [--no-wait] [--allow-stale]" >&2
     echo "This script will initialize the cluster referenced by the current context, or a kind cluster if --kind is specified" >&2
     echo "OpenShift Local (crc) clusters are detected from the current context and set up by crc-setup.sh" >&2
     echo "  --debug: emmit debugging information" >&2
@@ -22,6 +22,8 @@ function usage()
     echo "          configuration is in the cluster config repo target-cluster folder. Once its Claude agent runner" >&2
     echo "          scale sets are ready, the RUNNER_PREFIX organisation variables are set to aws, see runner-prefix.sh" >&2
     echo "  --no-wait: do not wait for flux to be ready" >&2
+    echo "  --allow-stale: don't fail when the cluster repository is behind origin/GITHUB_MGMT_BRANCH, or has" >&2
+    echo "          uncommitted apps.yaml changes, or the mac-k8s checkout is behind origin/main, e.g. offline" >&2
 }
 
 function args()
@@ -41,6 +43,7 @@ function args()
         "--target") (( arg_index+=1 )); target="${arg_list[${arg_index}]:-}"
                     if [ -z "$target" ]; then echo "--target needs a type" >&2; usage; exit 1; fi;;
           "--no-wait") wait=0;;
+    "--allow-stale") export ALLOW_STALE=true;;
                "-h") usage; exit;;
            "--help") usage; exit;;
                "-?") usage; exit;;
@@ -73,6 +76,9 @@ if [[ "${EXTERNAL_VAULT}" == "true" ]]; then
 fi
 
 check_mgmt_branch
+# The scripts write Vault policies and roles from apps.yaml and themselves, fail rather than write stale ones.
+# ALLOW_STALE, from --allow-stale, is exported, so deploy-apps.sh, which checks again, gets it too
+check_checkouts_current
 
 if [ -n "$target" ]; then
   if [ ! -f $SCRIPT_DIR/${target}-target.sh ]; then
