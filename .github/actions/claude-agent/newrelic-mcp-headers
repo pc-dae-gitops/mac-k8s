@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+
+# New Relic's MCP server's headersHelper, see mcp-config: prints the Api-Key header, from NEW_RELIC_API_KEY in Claude
+# Code's environment, as the JSON object Claude Code merges into the server's headers, so the key is never written to
+# the MCP configuration, which claude-code-action passes on Claude Code's command line.
+# usage: newrelic-mcp-headers
+
+set -euo pipefail
+
+if [[ -z "${NEW_RELIC_API_KEY:-}" ]]; then
+    echo "newrelic-mcp-headers: NEW_RELIC_API_KEY isn't set" >&2
+    exit 1
+fi
+# env.NEW_RELIC_API_KEY, not --arg, so the key isn't on jq's command line
+jq -nc '{"api-key": env.NEW_RELIC_API_KEY}'

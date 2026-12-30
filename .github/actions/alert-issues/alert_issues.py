@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Turns alerts, sent to a repository as repository_dispatch events, into GitHub issues for the Claude agent.
 
-Grafana's webhook contact points, whose custom payload pc-dae/observability's grafana chart provisions, Alertmanager,
+Grafana's webhook contact points, whose custom payload pc-dae/observability's grafana chart provisions, New Relic's
+workflows, whose payload template, source newrelic, pc-dae/observability's newrelic/terraform provisions, Alertmanager,
 whose receiver sends its webhook data as an alertmanager-alert event, and Flux's notification-controller, with a
 githubdispatch Provider, send the events. For each alert in an event:
 
@@ -123,7 +124,9 @@ FLUX_RESOURCES = {
     "HelmRelease": "helmreleases.helm.toolkit.fluxcd.io",
 }
 # The sources that send alerts in the webhook format, Alertmanager's, with an alerts list, and their names in issues
-WEBHOOK_SOURCES = {"grafana": "Grafana", "alertmanager": "Alertmanager"}
+WEBHOOK_SOURCES = {"grafana": "Grafana", "alertmanager": "Alertmanager", "newrelic": "New Relic"}
+# What a webhook alert's generatorURL links to, by source: New Relic's payload puts its issue's page there
+GENERATOR_LINKS = {"newrelic": "New Relic issue"}
 MAX_TITLE = 200
 MAX_BODY = 60000
 
@@ -145,6 +148,17 @@ def timestamp(value):
         return at if at.tzinfo else at.replace(tzinfo=datetime.timezone.utc)
     except ValueError:
         return datetime.datetime.now(datetime.timezone.utc)
+
+
+def when(value):
+    """A webhook alert's time, as text: New Relic's are epoch milliseconds, shown as RFC 3339, others as they are."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+        try:
+            at = datetime.datetime.fromtimestamp(value / 1000, datetime.timezone.utc)
+            return at.strftime("%Y-%m-%dT%H:%M:%SZ")
+        except (OverflowError, OSError, ValueError):
+            pass
+    return text(value, 40)
 
 
 def text(value, limit=500):
@@ -177,7 +191,7 @@ def table(values):
 
 
 def webhook_alerts(payload):
-    """The alerts in a Grafana or Alertmanager payload, both of which have Alertmanager's webhook fields."""
+    """The alerts in a Grafana, New Relic or Alertmanager payload, all of which have Alertmanager's webhook fields."""
     source = str(payload.get("source") or "grafana").lower()
     source_name = WEBHOOK_SOURCES.get(source) or text(source, 50)
     alerts = []
@@ -200,7 +214,7 @@ def webhook_alerts(payload):
         links = [
             link(n, a.get(k))
             for n, k in (
-                ("Alert rule", "generatorURL"),
+                (GENERATOR_LINKS.get(source, "Alert rule"), "generatorURL"),
                 ("Dashboard", "dashboardURL"),
                 ("Panel", "panelURL"),
                 ("Silence", "silenceURL"),
@@ -211,8 +225,8 @@ def webhook_alerts(payload):
         links.append(runbook)
         details = [
             f"**Source:** {source_name}, receiver `{text(payload.get('receiver'), 100)}`",
-            f"**Status:** {status}, since {text(a.get('startsAt'), 40)}"
-            + (f", ended {text(a.get('endsAt'), 40)}" if status == "resolved" else ""),
+            f"**Status:** {status}, since {when(a.get('startsAt'))}"
+            + (f", ended {when(a.get('endsAt'))}" if status == "resolved" else ""),
         ]
         if a.get("valueString"):
             details.append(f"**Values:** `{text(a.get('valueString'), 1000)}`")
@@ -287,7 +301,7 @@ def parse(event):
         return webhook_alerts(payload)
     if "involvedObject" in payload:
         return flux_alerts(payload, event_type)
-    raise ValueError(f"an event, {event_type!r}, that isn't from Grafana, Alertmanager or Flux")
+    raise ValueError(f"an event, {event_type!r}, that isn't from Grafana, New Relic, Alertmanager or Flux")
 
 
 class GitHub:

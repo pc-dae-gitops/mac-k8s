@@ -255,9 +255,11 @@ runs:
         CLAUDE_AGENT_IS_PR: ${{ steps.event.outputs.is-pr }}
       run: bash "${GITHUB_ACTION_PATH}/agent-session" restore >> "${GITHUB_OUTPUT}"
 
-    # The agent's MCP servers: Grafana's, read only, when the runner scale set's CLAUDE_AGENT_GRAFANA_URL is set, see
-    # mcp-config. The URL comes from the configuration repository's apps.yaml, the Viewer token from the runner's
-    # envFromSecrets, mcp-grafana inherits it and it isn't written to the configuration
+    # The agent's MCP servers: Grafana's, read only, when the runner scale set's CLAUDE_AGENT_GRAFANA_URL is set, and
+    # New Relic's, when CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID and NEW_RELIC_API_KEY are, see mcp-config. The settings come
+    # from the configuration repository's apps.yaml, the Viewer token and the read-only user's API key from the
+    # runner's envFromSecrets: mcp-grafana inherits the token, newrelic-mcp-headers reads the key when Claude Code
+    # connects, neither is written to the configuration. nr-query runs NRQL with the same key
     - name: Install the agent's policy, raise-issue and report-origin
       if: steps.covered.outputs.skip != 'true'
       id: policy
@@ -282,13 +284,10 @@ runs:
         install -m 755 "${GITHUB_ACTION_PATH}/activity-log" "${HOME}/.local/bin/activity-log"
         install -m 755 "${GITHUB_ACTION_PATH}/cluster-action" "${HOME}/.local/bin/cluster-action"
         install -m 755 "${GITHUB_ACTION_PATH}/agent-activities" "${HOME}/.local/bin/agent-activities"
+        install -m 755 "${GITHUB_ACTION_PATH}/nr-query" "${HOME}/.local/bin/nr-query"
         mcp_config="$(bash "${GITHUB_ACTION_PATH}/mcp-config" "${RUNNER_TEMP}/claude-agent/mcp.json")"
         echo "mcp-config=${mcp_config}" >> "${GITHUB_OUTPUT}"
-        if [[ -n "${mcp_config}" ]]; then
-          observability="Grafana at ${CLAUDE_AGENT_GRAFANA_URL}, through the grafana MCP server's read-only tools"
-        else
-          observability="none, CLAUDE_AGENT_GRAFANA_URL isn't set for this runner scale set"
-        fi
+        observability="$(bash "${GITHUB_ACTION_PATH}/observability-line" "${mcp_config}")"
         # The read-only target cluster and AWS account, when the runner scale set has them, see target-access
         target_access="$(bash "${GITHUB_ACTION_PATH}/target-access")"
         {
@@ -552,7 +551,8 @@ runs:
           echo "--permission-mode bypassPermissions"
           # Inline JSON, not the file's path: claude-code-action merges inline --mcp-config values with its own servers,
           # e.g. github_comment, and drops a file path when it has any of its own, issue #216. jq's @sh quotes it for
-          # the shell-style parsing of claude_args. It holds no secret, mcp-grafana inherits the token
+          # the shell-style parsing of claude_args. It holds no secret, mcp-grafana inherits the token and
+          # newrelic-mcp-headers reads the API key from the environment
           if [[ -n "${MCP_CONFIG}" ]]; then
             echo "--mcp-config $(jq -r 'tojson | @sh' "${MCP_CONFIG}")"
           fi

@@ -1,0 +1,36 @@
+{
+  "event_type": "grafana-alert",
+  "client_payload": {
+    "source": "newrelic",
+    "group": "4c2f8e7a-1b3d-4e5f-9a8b-7c6d5e4f3a2b",
+    "receiver": "github-aws-eks-voters",
+    "status": "firing",
+    "alerts": [
+      {
+        "status": "firing",
+        "fingerprint": "4c2f8e7a-1b3d-4e5f-9a8b-7c6d5e4f3a2b",
+        "labels": {
+          "alertname": "KubePodCrashLooping",
+          "severity": "warning",
+          "priority": "HIGH",
+          "policy": "Kubernetes",
+          "cluster": "voters",
+          "namespace": "voters",
+          "pod": "voters-api-0",
+          "k8s.cluster.name": "voters",
+          "k8s.namespace.name": "voters",
+          "k8s.pod.name": "voters-api-0",
+          "k8s.container.name": "api"
+        },
+        "annotations": {
+          "summary": "Pod is crash looping, \"voters-api\"",
+          "description": "Pod is crash looping. A container has been in CrashLoopBackOff for 15 minutes.",
+          "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubepodcrashlooping"
+        },
+        "startsAt": 1766530800000,
+        "endsAt": "",
+        "generatorURL": "https://radar-api.service.eu.newrelic.com/accounts/1/issues/4c2f8e7a"
+      }
+    ]
+  }
+}

@@ -11,7 +11,10 @@
 # untrusted pull request restriction on the agent's own pull requests, and push-branch, which pushes only the agent's
 # own branches, and a branch it rebased on the default branch only with a lease, against a local origin, then requests
 # the pull request's human reviewers' reviews again, issue #202. Tests mcp-config, which writes the agent's MCP configuration, and starts the image's mcp-grafana with it to
-# check it lists the query tools and no write tools, and that action.yml passes it to Claude Code inline, issue #216. Runs action.yml's prompt step for new issues, the agent App's with
+# check it lists the query tools and no write tools, and that action.yml passes it to Claude Code inline, issue #216.
+# Tests mcp-config's New Relic server, issue #226: the key never in the file, its headersHelper, newrelic-mcp-headers,
+# and only the read tools' tags, observability-line, "This run"'s Observability line, and nr-query, which runs NRQL,
+# against a stub NerdGraph, never printing the key or putting it on curl's command line. Runs action.yml's prompt step for new issues, the agent App's with
 # the label or without, and checks which get the new-issue prompt, that the agents' issues are implemented without
 # asking, and that the agents' reports get the report prompt. Runs claude-agent.yaml's authorise step, which lets the
 # agents' App's reports start the agent but not its other comments. Tests target-access, the "This run" lines for the
@@ -25,7 +28,7 @@
 # Checks claude-agent.yaml's alert queue jobs, issue #173: authorise lets the agents' App's alert-start label through,
 # not its other labels, the dequeued issue gets the new-issue prompt, and the agent job waits for alert-slot.
 # Usage: bin/ci-claude-actions.sh
-# Version: 2.14
+# Version: 2.15
 
 set -euo pipefail
 
@@ -1127,6 +1130,7 @@ echo "--- mcp-config"
 MCP="${AGENT}/mcp-config"
 cfg="${work}/mcp/mcp.json"
 unset CLAUDE_AGENT_GRAFANA_URL GRAFANA_SERVICE_ACCOUNT_TOKEN CLAUDE_AGENT_GRAFANA_CA_FILE MCP_GRAFANA
+unset CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID CLAUDE_AGENT_NEWRELIC_REGION NEW_RELIC_API_KEY NR_QUERY_ENDPOINT
 mkdir -p "${work}/mcp"
 echo '{}' > "${cfg}"
 got="$("${MCP}" "${cfg}" 2> "${work}/err")" || fail "mcp-config: failed without CLAUDE_AGENT_GRAFANA_URL"
@@ -1234,6 +1238,164 @@ if grep -E "${writes}" "${work}/tools"; then
 fi
 echo "ok $(wc -l < "${work}/tools") read-only tools, of $(wc -l < "${work}/all-tools")"
 unset CLAUDE_AGENT_GRAFANA_URL GRAFANA_SERVICE_ACCOUNT_TOKEN
+
+echo "--- mcp-config: New Relic"
+# Issue #226: New Relic's remote MCP server when the account and key are set, the key never in the file, only the read
+# tools' tags, and alongside Grafana's
+NRKEY="NRAK-not-a-real-key-0123456789"
+export CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID=1234567 NEW_RELIC_API_KEY="${NRKEY}"
+unset CLAUDE_AGENT_NEWRELIC_REGION
+got="$("${MCP}" "${cfg}" 2> "${work}/err")" || fail "mcp-config: failed with New Relic"
+[[ "${got}" == "${cfg}" ]] || fail "mcp-config: printed ${got} with New Relic, not the configuration's path"
+[[ -s "${work}/err" ]] && fail "mcp-config: warned with New Relic: $(cat "${work}/err")"
+jq -e --arg helper "bash ${AGENT}/newrelic-mcp-headers" '
+    (.mcpServers | keys) == ["newrelic"] and
+    .mcpServers.newrelic == {
+        type: "http",
+        url: "https://mcp.newrelic.com/mcp/",
+        headers: {"include-tags": "discovery,data-access,alerting,incident-response,performance-analytics"},
+        headersHelper: $helper
+    }' "${cfg}" > /dev/null || fail "mcp-config: unexpected New Relic configuration: $(cat "${cfg}")"
+grep -qF "${NRKEY}" "${cfg}" && fail "mcp-config: wrote New Relic's key to the configuration"
+for tag in advanced-analysis gap-analysis monitoring-analysis; do
+    grep -qF "${tag}" "${cfg}" && fail "mcp-config: New Relic's include-tags has ${tag}, whose tools aren't read only or need OAuth"
+done
+CLAUDE_AGENT_NEWRELIC_REGION=EU "${MCP}" "${cfg}" > /dev/null 2> "${work}/err"
+jq -e '.mcpServers.newrelic.url == "https://mcp.eu.newrelic.com/mcp/"' "${cfg}" > /dev/null ||
+    fail "mcp-config: an EU account doesn't get New Relic's EU server: $(cat "${cfg}")"
+CLAUDE_AGENT_NEWRELIC_REGION=us "${MCP}" "${cfg}" > /dev/null 2> "${work}/err"
+jq -e '.mcpServers.newrelic.url == "https://mcp.newrelic.com/mcp/"' "${cfg}" > /dev/null ||
+    fail "mcp-config: region us doesn't get New Relic's US server"
+# The helper's output, run as Claude Code runs it, in a shell
+helper="$(jq -r .mcpServers.newrelic.headersHelper "${cfg}")"
+got="$(bash -c "${helper}")" || fail "newrelic-mcp-headers: failed with the key set"
+jq -e --arg key "${NRKEY}" '. == {"api-key": $key}' <<< "${got}" > /dev/null ||
+    fail "newrelic-mcp-headers: printed ${got//${NRKEY}/<key>}, not the api-key header"
+NEW_RELIC_API_KEY='' bash -c "${helper}" > "${work}/out" 2> "${work}/err" &&
+    fail "newrelic-mcp-headers: succeeded without the key"
+[[ -s "${work}/out" ]] && fail "newrelic-mcp-headers: printed headers without the key"
+# Both stacks: two servers
+CLAUDE_AGENT_GRAFANA_URL=https://grafana.example.com GRAFANA_SERVICE_ACCOUNT_TOKEN=glsa_not-a-real-token \
+    "${MCP}" "${cfg}" > /dev/null 2> "${work}/err"
+jq -e '(.mcpServers | keys) == ["grafana", "newrelic"]' "${cfg}" > /dev/null ||
+    fail "mcp-config: Grafana and New Relic don't give both servers: $(cat "${cfg}")"
+# Misconfigured: a warning, no server, nothing written
+for bad in "CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID=12ab|isn't an account ID" "CLAUDE_AGENT_NEWRELIC_REGION=JP|isn't US or EU" \
+    "NEW_RELIC_API_KEY=|NEW_RELIC_API_KEY isn't set"; do
+    setting="${bad%%|*}"
+    got="$(env "${setting}" "${MCP}" "${cfg}" 2> "${work}/err")" || fail "mcp-config: failed with ${setting}"
+    [[ -z "${got}" && ! -e "${cfg}" ]] || fail "mcp-config: configured New Relic with ${setting}"
+    grep -qF "${bad#*|}" "${work}/err" || fail "mcp-config: didn't warn ${bad#*|} with ${setting}"
+done
+got="$(CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID='' "${MCP}" "${cfg}" 2> "${work}/err")" || fail "mcp-config: failed without an account"
+[[ -z "${got}" && ! -e "${cfg}" && ! -s "${work}/err" ]] ||
+    fail "mcp-config: configured or warned about New Relic without an account, it is optional"
+
+echo "--- observability-line"
+OBS="${AGENT}/observability-line"
+"${MCP}" "${cfg}" > /dev/null
+got="$(CLAUDE_AGENT_NEWRELIC_REGION=eu "${OBS}" "${cfg}")"
+[[ "${got}" == "New Relic account 1234567, region EU, through the newrelic MCP server's tools and nr-query, with a read-only user's API key" ]] ||
+    fail "observability-line: with New Relic: ${got}"
+CLAUDE_AGENT_GRAFANA_URL=https://grafana.example.com "${MCP}" "${cfg}" > /dev/null 2>&1
+got="$(CLAUDE_AGENT_GRAFANA_URL=https://grafana.example.com "${OBS}" "${cfg}")"
+[[ "${got}" == "Grafana at https://grafana.example.com, through the grafana MCP server's read-only tools; New Relic account 1234567, region US,"* ]] ||
+    fail "observability-line: with both: ${got}"
+got="$("${OBS}" '')"
+[[ "${got}" == "none, "* ]] || fail "observability-line: without a configuration: ${got}"
+grep -qF -- "observability-line" "${AGENT}/action.yml" || fail "action.yml: doesn't use observability-line"
+grep -qF -- '"${GITHUB_ACTION_PATH}/nr-query" "${HOME}/.local/bin/nr-query"' "${AGENT}/action.yml" ||
+    fail "action.yml: doesn't install nr-query"
+
+echo "--- nr-query"
+# A stub NerdGraph, Python's http.server: logs each request's API-Key header and body to $NG/log, answers from
+# $NG/response, with the status in $NG/status
+NRQ="${AGENT}/nr-query"
+NG="${work}/nerdgraph"
+mkdir -p "${NG}"
+cat > "${work}/nerdgraph.py" <<'PY'
+import http.server, json, os, sys
+d = sys.argv[1]
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        with open(os.path.join(d, "log"), "a") as log:
+            log.write(json.dumps({"path": self.path, "key": self.headers.get("API-Key"),
+                                  "type": self.headers.get("Content-Type"), "body": json.loads(body)}) + "\n")
+        status = int(open(os.path.join(d, "status")).read())
+        out = open(os.path.join(d, "response"), "rb").read()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+open(os.path.join(d, "port"), "w").write(str(server.server_port))
+server.serve_forever()
+PY
+python3 -I "${work}/nerdgraph.py" "${NG}" &
+ng_pid=$!
+for _ in $(seq 50); do [[ -s "${NG}/port" ]] && break; sleep 0.1; done
+export NR_QUERY_ENDPOINT="http://127.0.0.1:$(cat "${NG}/port")/graphql"
+echo 200 > "${NG}/status"
+echo '{"data":{"actor":{"account":{"nrql":{"results":[{"facet":"voters","count":3}],"metadata":{"facets":["namespaceName"]}}}}}}' > "${NG}/response"
+q="SELECT count(*) FROM Log WHERE level = 'error' AND message LIKE '%\"x\"%' SINCE 30 minutes ago FACET namespaceName"
+got="$("${NRQ}" "${q}" 2> "${work}/err")" || fail "nr-query: failed: $(cat "${work}/err")"
+jq -e '. == [{"facet": "voters", "count": 3}]' <<< "${got}" > /dev/null || fail "nr-query: printed ${got}, not the results"
+jq -e --arg key "${NRKEY}" --arg q "${q}" '
+    .path == "/graphql" and .key == $key and .type == "application/json" and
+    .body.variables == {account: 1234567, nrql: $q, timeout: 30} and
+    (.body.query | test("account\\(id: \\$account\\)") and test("nrql\\(query: \\$nrql"))' \
+    <(tail -1 "${NG}/log") > /dev/null || fail "nr-query: unexpected request: $(tail -1 "${NG}/log" | sed "s/${NRKEY}/<key>/")"
+got="$(echo "${q}" | "${NRQ}" --account 42 --timeout 60 --metadata - 2> "${work}/err")" || fail "nr-query: failed with -"
+jq -e '.results[0].count == 3 and .metadata.facets == ["namespaceName"]' <<< "${got}" > /dev/null ||
+    fail "nr-query --metadata: printed ${got}"
+jq -e --arg q "${q}" '.body.variables == {account: 42, nrql: $q, timeout: 60}' <(tail -1 "${NG}/log") > /dev/null ||
+    fail "nr-query: --account, --timeout or - weren't used: $(tail -1 "${NG}/log" | sed "s/${NRKEY}/<key>/")"
+# NerdGraph's errors, one echoing the key: exit 1, errors on standard error, never the key
+printf '{"errors":[{"message":"NRQL Syntax Error near %s"}],"data":null}' "${NRKEY}" > "${NG}/response"
+rc=0; "${NRQ}" "SELECT" > "${work}/out" 2> "${work}/err" || rc=$?
+[[ "${rc}" -eq 1 ]] || fail "nr-query: exit ${rc} on NerdGraph's errors, not 1"
+grep -q "NRQL Syntax Error" "${work}/err" || fail "nr-query: didn't print NerdGraph's errors"
+grep -qF "${NRKEY}" "${work}/out" "${work}/err" && fail "nr-query: printed the key"
+echo 401 > "${NG}/status"
+echo 'Unauthorized' > "${NG}/response"
+rc=0; "${NRQ}" "SELECT 1" > "${work}/out" 2> "${work}/err" || rc=$?
+[[ "${rc}" -eq 1 ]] && grep -q "HTTP 401" "${work}/err" || fail "nr-query: exit ${rc} on HTTP 401, or didn't say so"
+echo 200 > "${NG}/status"
+# Usage errors: exit 2 and no request
+lines="$(wc -l < "${NG}/log")"
+for args in "" "--timeout 500 SELECT" "--account abc SELECT" "--bogus SELECT" "SELECT 1|SELECT 2" "   "; do
+    rc=0
+    if [[ "${args}" == *"|"* ]]; then "${NRQ}" "${args%|*}" "${args#*|}" > /dev/null 2>&1 || rc=$?
+    elif [[ -z "${args}" ]]; then "${NRQ}" > /dev/null 2>&1 || rc=$?
+    elif [[ "${args}" == "   " ]]; then "${NRQ}" "${args}" > /dev/null 2>&1 || rc=$?
+    else read -ra a <<< "${args}"; "${NRQ}" "${a[@]}" > /dev/null 2>&1 || rc=$?
+    fi
+    [[ "${rc}" -eq 2 ]] || fail "nr-query: exit ${rc} with '${args}', not 2"
+done
+rc=0; NEW_RELIC_API_KEY='' "${NRQ}" "SELECT 1" > /dev/null 2> "${work}/err" || rc=$?
+[[ "${rc}" -eq 2 ]] && grep -q "NEW_RELIC_API_KEY isn't set" "${work}/err" || fail "nr-query: exit ${rc} without the key"
+rc=0; CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID='' "${NRQ}" "SELECT 1" > /dev/null 2>&1 || rc=$?
+[[ "${rc}" -eq 2 ]] || fail "nr-query: exit ${rc} without an account"
+rc=0; CLAUDE_AGENT_NEWRELIC_REGION=JP "${NRQ}" "SELECT 1" > /dev/null 2>&1 || rc=$?
+[[ "${rc}" -eq 2 ]] || fail "nr-query: exit ${rc} with region JP"
+[[ "$(wc -l < "${NG}/log")" -eq "${lines}" ]] || fail "nr-query: sent a request on a usage error"
+# The key isn't on curl's command line: a stub curl records its arguments
+mkdir -p "${work}/nrq-bin"
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" > "%s/curl-args"\nprintf "{\\"data\\":{\\"actor\\":{\\"account\\":{\\"nrql\\":{\\"results\\":[]}}}}}\\n200"\n' "${work}" > "${work}/nrq-bin/curl"
+chmod +x "${work}/nrq-bin/curl"
+got="$(PATH="${work}/nrq-bin:${PATH}" "${NRQ}" "SELECT 1")" || fail "nr-query: failed with the stub curl"
+[[ "${got}" == "[]" ]] || fail "nr-query: printed ${got} with the stub curl, not []"
+grep -qF "${NRKEY}" "${work}/curl-args" && fail "nr-query: the key is on curl's command line"
+unset NR_QUERY_ENDPOINT
+kill "${ng_pid}" 2> /dev/null || true
+rc=0; CLAUDE_AGENT_NEWRELIC_REGION=EU "${NRQ}" --help > /dev/null 2>&1 || rc=$?
+[[ "${rc}" -eq 2 ]] || fail "nr-query: --help exit ${rc}, not 2"
+grep -qF 'https://api.eu.newrelic.com/graphql' "${NRQ}" && grep -qF 'https://api.newrelic.com/graphql' "${NRQ}" ||
+    fail "nr-query: NerdGraph's US or EU endpoint is missing"
+unset CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID NEW_RELIC_API_KEY
 
 echo "--- target-access"
 # The read-only target cluster and AWS account's "This run" lines, issue #81, with stub kubectl and aws: the stub aws

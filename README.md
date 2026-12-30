@@ -398,9 +398,9 @@ what a change touches and CI runs the checks for it:
 | `images/arc-runner` | `bin/ci-arc-runner-image.sh`: `hadolint`, the pinned docker CLI and buildx downloads for amd64 and arm64, and a `docker login` without a daemon, the pinned AWS CLI's downloads for both are signed with `awscli-public-key.asc` and it runs, and that the `Makefile`'s builder caps its build cache. `bin/ci-arc-runner-apt-test.sh`: `apt-get-update.sh`, which the Dockerfile runs to retry `apt-get update`, e.g. while Ubuntu's mirrors sync, retries and gives up as it should, and every `apt-get install` uses it. `bin/ci-arc-runner-version.sh`: `VERSION` is `x.y.z`, the chart's `runnerImageTag`, and raised by one patch, minor or major step when anything in the image but the `Makefile`, `VERSION` and Markdown changes |
 | `bin/kind-cluster.sh`, `bin/envs.sh`, `bin/lib.sh`, `bin/registry-gc.sh`, `bin/mac-cleanup.sh`, `bin/runner-prefix.sh`, `bin/eks-teardown.sh`, `bin/sync.sh`, `bin/test`, `resources/kind*` | `shellcheck`, `bin/test/kind-cluster-test.sh` renders the kind configuration with stub `kind`, `docker` and `kubectl`, and checks the storage classes and the paths local-path-provisioner gets for them, on new and existing clusters, `bin/test/registry-gc-test.sh` runs `registry-gc.sh` against a real registry, `bin/test/mac-cleanup-test.sh` runs `mac-cleanup.sh` with stub `docker` and `launchctl` and checks the launchd agent it writes, `bin/test/deploy-apps-test.sh` runs `deploy-apps.sh` with a stub `vault`, e.g. checks `targetReader`'s Vault policy and the apps' pre-deploy and post-deploy scripts, `bin/test/check-checkouts-test.sh` checks, against temporary origins and clones, that `setup.sh` and `deploy-apps.sh` fail when the cluster repository or mac-k8s checkout is behind `origin`, or an `apps.yaml` has uncommitted changes, unless `--allow-stale` is given, and `bin/test/runner-prefix-test.sh` runs `runner-prefix.sh` with stub `gh` and `kubectl`, checking which organisations it sets or removes `RUNNER_PREFIX` on, that `--wait` only sets it once the Claude agent runner scale sets are ready, and that it checks `gh`'s access first, ignoring a `GITHUB_TOKEN` without access and running `gh auth refresh` or `gh auth login` in a terminal, and `bin/test/setup-sibling-scripts-test.sh` runs `setup.sh` with stub sibling scripts in its own folder and on `PATH`, checking it only runs those in its own folder, and that no script in `bin` runs a sibling by its bare name, `bin/test/add-to-path-test.sh` checks `lib.sh`'s `add_to_path` with and without `--top`, and `bin/test/sync-test.sh` runs `sync.sh` against scratch git repositories with a logging `git` and stub `direnv` and `setup.sh`, checking it passes its arguments to the mac-k8s clone's `setup.sh` by full path, runs `direnv allow` only when `.envrc` changed, runs a changed `sync.sh`, carries on after a failed pass and stops on SIGINT |
 | `.github/workflows`, `.github/actions`, `bin/ci-runs-on` | `actionlint`, with the runner labels in `.github/actionlint.yaml`. `bin/ci-runs-on-test.sh` evaluates every job's `runs-on` with GitHub's expression evaluator, `@actions/expressions`, and checks it names the kind cluster's scale set, one of those labels, with `RUNNER_PREFIX` unset, empty or `local`, `aws-<that scale set>` with `aws`, and the `runner` input or `CLAUDE_AGENT_RUNNER` when they're set |
-| `.github/actions`, `.github/workflows/claude-agent.yaml` | `bin/ci-claude-actions.sh`: `shellcheck` on the actions' scripts, and tests of the Claude agent's `raise-issue`, `report-origin`, `wait-pr-checks`, `wait-agent-runs`, `wait-checks`, `watch-merge-runs`, `agent-status`, `new-comments`, `activity-log` and `agent-session` with a stub `gh`, of its prompts and of `claude-agent.yaml`'s `authorise` step, `target-access` with stub `kubectl` and `aws`, and a check that a covered run skips the action's later steps |
+| `.github/actions`, `.github/workflows/claude-agent.yaml` | `bin/ci-claude-actions.sh`: `shellcheck` on the actions' scripts, and tests of the Claude agent's `raise-issue`, `report-origin`, `wait-pr-checks`, `wait-agent-runs`, `wait-checks`, `watch-merge-runs`, `agent-status`, `new-comments`, `activity-log` and `agent-session` with a stub `gh`, of its prompts and of `claude-agent.yaml`'s `authorise` step, `target-access` with stub `kubectl` and `aws`, `mcp-config`'s Grafana and New Relic servers, never writing a key, `observability-line`, `nr-query` against a stub NerdGraph, and a check that a covered run skips the action's later steps |
 | `terraform`, `local-cluster/targets/eks/infra`, `resources/eks-config.yaml` | `bin/ci-terraform.sh`: `tofu fmt -check`, `tofu init -backend=false` and `tofu validate` on each module, and checks the Claude agent's role in `terraform/aws/eks/claude-agent.tf` only describes, lists and gets, denies the Terraform state and secret values, and has EKS's view policy, and that `terraform/aws/eks/main.tf` installs the `snapshot-controller` add-on, not `before_compute`, with the EBS CSI driver |
-| `.github/actions/alert-issues`, `.github/workflows/alert-issues.yaml`, `.github/workflows/claude-agent.yaml`, `alerts`, `local-cluster/templates/namespace` | `bin/ci-alert-issues.sh`: tests `alert_issues.py` against a stub GitHub API and on Grafana's rendered payloads in its `testdata`, `kubeconform` on the Flux `Provider` and `Alert` and a check that its address comes from `cluster-config`, checks the namespace template's per-namespace `Alert` matches flux-system's and every app namespace gets one, `actionlint` on the configuration repositories' alerts workflow, and tests the alert queue, `alert_queue.py`, and checks its jobs and settings in `alert-issues.yaml` and `claude-agent.yaml` |
+| `.github/actions/alert-issues`, `.github/workflows/alert-issues.yaml`, `.github/workflows/claude-agent.yaml`, `alerts`, `local-cluster/templates/namespace` | `bin/ci-alert-issues.sh`: tests `alert_issues.py` against a stub GitHub API and on Grafana's and New Relic's rendered payloads in its `testdata`, `kubeconform` on the Flux `Provider` and `Alert` and a check that its address comes from `cluster-config`, checks the namespace template's per-namespace `Alert` matches flux-system's and every app namespace gets one, `actionlint` on the configuration repositories' alerts workflow, and tests the alert queue, `alert_queue.py`, and checks its jobs and settings in `alert-issues.yaml` and `claude-agent.yaml` |
 | `local-cluster/bases/flux/alerts.yaml`, `local-cluster/templates/namespace`, `local-cluster/resourcesets/apps.yaml`, `bin/secrets.sh`, `bin/lib.sh`, `bin/test/eso-template` | `bin/ci-commit-status.sh`: builds Flux's `github` commit status Providers and their ExternalSecrets, the apps ResourceSet with `flux-operator build rset`, `kubeconform` on them, checks each Provider's secret comes from an ExternalSecret of its own, and renders its template, as External Secrets Operator does, with only the token, and with the commit status App, checking it gives the token or the App with the Provider's repository's owner, never both, see Flux commit statuses |
 | `images/claude-orchestrator`, `local-cluster/apps/claude-orchestrator`, `.github/actions/claude-agent/agent-session` | `bin/ci-claude-orchestrator.sh`: the orchestration server's pytest tests, `hadolint`, `helm lint`, `helm template` and `kubeconform` on its chart, checks the `config.json` the chart renders loads, its NetworkPolicy, image and RBAC, runs the agent's `agent-session` against its session store, and `bin/ci-arc-runner-version.sh` checks `images/claude-orchestrator/VERSION` is the chart's `appVersion` and raised when the image changes, and that the chart's default `imageTag` is `latest`, which the configuration repositories pin |
 | `bin/ci-*.sh`, `ci.yaml` | all of the above, `shellcheck`, `bin/ci-changes-test.sh` and `bin/ci-arc-runner-version-test.sh` |
@@ -769,6 +769,55 @@ that creates, changes or deletes something, e.g. dashboards, alert rules, silenc
 `--disable-api`, which removes the raw API and data source proxy tool. The Viewer token is the real guard rail:
 Grafana refuses a Viewer's writes whatever the client. The agent's policy says how to triage the `alert` issues raised
 from Grafana and Flux alerts, and never to silence or change an alert rule to close one.
+
+#### New Relic
+
+A runner scale set whose clusters send their telemetry to New Relic rather than Grafana, or as well, reads New Relic's
+metrics, logs, events, APM data, entities and alert issues with a New Relic API key, issue #226. Set it for the
+`claude-<owner>-<repository>` app the same way:
+
+```yaml
+        secrets:
+          claude-newrelic-api-key:
+            NEW_RELIC_API_KEY: ${CLAUDE_NEWRELIC_API_KEY}
+        ...
+              runner:
+                envFromSecrets:
+                  - claude-code-oauth-token
+                  - claude-newrelic-api-key
+                extraEnv:
+                  - name: CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID
+                    value: "1234567"
+                  - name: CLAUDE_AGENT_NEWRELIC_REGION
+                    value: EU
+```
+
+| Variable | Meaning |
+| --- | --- |
+| `CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID` | The New Relic account's ID. Unset, the agent has no New Relic access |
+| `CLAUDE_AGENT_NEWRELIC_REGION` | `US` or `EU`, the account's data centre, `US` when unset |
+| `NEW_RELIC_API_KEY` | A **User** key, `NRAK-...`, of a dedicated New Relic user with the read-only standard role, from a secret. Not written to the MCP configuration |
+
+With them set, `mcp-config` adds New Relic's own MCP server, the remote `https://mcp.newrelic.com/mcp/`, or
+`https://mcp.eu.newrelic.com/mcp/` for EU accounts, see [New Relic's MCP docs](https://docs.newrelic.com/docs/agentic-ai/mcp/overview/).
+Its `headersHelper`, the action's `newrelic-mcp-headers`, gives Claude Code the key in the `api-key` header when it
+connects, read from the environment, so the key is never in the configuration, which is on Claude Code's command
+line. Its `include-tags` header limits it to the `discovery`, `data-access`, `alerting`, `incident-response` and
+`performance-analytics` tools, which only read, e.g. `execute_nrql_query`, `list_recent_logs`, `search_incident` and
+`list_alert_conditions`. New Relic's tools that need OAuth, e.g. `natural_language_to_nrql_query`, aren't available
+with a key. The action also installs `nr-query`, which runs NRQL through NerdGraph, `https://api.newrelic.com/graphql`
+or `https://api.eu.newrelic.com/graphql`, and prints the results as JSON, for when the MCP server isn't available:
+
+```sh
+nr-query "SELECT count(*) FROM Log WHERE clusterName = 'voters' AND level = 'error' SINCE 30 minutes ago FACET namespaceName"
+```
+
+**The key can't be made read only by the client**, as a Grafana Viewer token is, and NerdGraph and the MCP server
+accept writes from a key whose user may make them. The guard rail is the user's role: create a dedicated user, e.g.
+`claude-agent`, in Administration, User management, give it only the **Read only** standard role on the account, and
+create its User key, in its API keys, then set `CLAUDE_NEWRELIC_API_KEY` to it before running `deploy-apps.sh`. Never
+use an admin's or a full platform user's key. A New Relic admin must also turn on the MCP server's API key access,
+off by default in its feature controls, see New Relic's MCP docs, or only `nr-query` works.
 
 ### The EKS target cluster and AWS
 

@@ -12,7 +12,10 @@ of the repository's README.
 | `agent-policy.md` | The agent's rules, installed as `~/.claude/CLAUDE.md` on the runner |
 | `select-model` | Chooses the run's model: a `/model <name>` line in the human's comment, review or new issue that started the run, a `model:<name>` label on the issue or pull request, or the `model` input, only from the `models` allowlist |
 | `model-trailer` | A `prepare-commit-msg` hook installed in the agent's checkout, adds a `Claude-Agent-Model:` trailer with the run's model to each commit, for the Claude reviewer's `reviewer-model` |
-| `mcp-config` | Writes the agent's MCP configuration, Grafana's read-only MCP server when the runner's `CLAUDE_AGENT_GRAFANA_URL` is set, see Metrics, logs and alerts in the repository's README |
+| `mcp-config` | Writes the agent's MCP configuration: Grafana's read-only MCP server when the runner's `CLAUDE_AGENT_GRAFANA_URL` is set, and New Relic's remote MCP server, limited to its read tools, when `CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID` and `NEW_RELIC_API_KEY` are, issue #226, see Metrics, logs and alerts in the repository's README |
+| `newrelic-mcp-headers` | New Relic's MCP server's `headersHelper`: prints the `api-key` header from `NEW_RELIC_API_KEY`, so the key is never in the MCP configuration |
+| `nr-query` | Lets the agent run NRQL on the runner scale set's New Relic account through NerdGraph and prints the results as JSON. It never prints the key |
+| `observability-line` | Prints "This run"'s Observability line from the MCP configuration: which of Grafana and New Relic the agent can read |
 | `mint-issue-tokens.sh` | Mints the tokens for the other repositories, contents and pull requests read and issues write, the App's private key stays in this step |
 | `pr-review-comments` | Lets the agent read a pull request's reviews and inline comments, read-only, it is denied `gh api` |
 | `read-repo` | Lets the agent clone another repository, read-only, into an ignored directory in its workspace |
