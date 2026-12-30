@@ -256,7 +256,8 @@ runs:
       run: bash "${GITHUB_ACTION_PATH}/agent-session" restore >> "${GITHUB_OUTPUT}"
 
     # The agent's MCP servers: Grafana's, read only, when the runner scale set's CLAUDE_AGENT_GRAFANA_URL is set, and
-    # New Relic's, when CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID and NEW_RELIC_API_KEY are, see mcp-config. The settings come
+    # New Relic's, when CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID and NEW_RELIC_API_KEY are and CLAUDE_AGENT_NEWRELIC_MCP is
+    # true, see mcp-config. The settings come
     # from the configuration repository's apps.yaml, the Viewer token and the read-only user's API key from the
     # runner's envFromSecrets: mcp-grafana inherits the token, newrelic-mcp-headers reads the key when Claude Code
     # connects, neither is written to the configuration. nr-query runs NRQL with the same key

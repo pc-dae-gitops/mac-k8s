@@ -12,7 +12,7 @@
 # own branches, and a branch it rebased on the default branch only with a lease, against a local origin, then requests
 # the pull request's human reviewers' reviews again, issue #202. Tests mcp-config, which writes the agent's MCP configuration, and starts the image's mcp-grafana with it to
 # check it lists the query tools and no write tools, and that action.yml passes it to Claude Code inline, issue #216.
-# Tests mcp-config's New Relic server, issue #226: the key never in the file, its headersHelper, newrelic-mcp-headers,
+# Tests mcp-config's New Relic server, issue #226: only with CLAUDE_AGENT_NEWRELIC_MCP=true, the key never in the file, its headersHelper, newrelic-mcp-headers,
 # and only the read tools' tags, observability-line, "This run"'s Observability line, and nr-query, which runs NRQL,
 # against a stub NerdGraph, never printing the key or putting it on curl's command line. Runs action.yml's prompt step for new issues, the agent App's with
 # the label or without, and checks which get the new-issue prompt, that the agents' issues are implemented without
@@ -1130,7 +1130,7 @@ echo "--- mcp-config"
 MCP="${AGENT}/mcp-config"
 cfg="${work}/mcp/mcp.json"
 unset CLAUDE_AGENT_GRAFANA_URL GRAFANA_SERVICE_ACCOUNT_TOKEN CLAUDE_AGENT_GRAFANA_CA_FILE MCP_GRAFANA
-unset CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID CLAUDE_AGENT_NEWRELIC_REGION NEW_RELIC_API_KEY NR_QUERY_ENDPOINT
+unset CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID CLAUDE_AGENT_NEWRELIC_REGION NEW_RELIC_API_KEY NR_QUERY_ENDPOINT CLAUDE_AGENT_NEWRELIC_MCP
 mkdir -p "${work}/mcp"
 echo '{}' > "${cfg}"
 got="$("${MCP}" "${cfg}" 2> "${work}/err")" || fail "mcp-config: failed without CLAUDE_AGENT_GRAFANA_URL"
@@ -1244,7 +1244,19 @@ echo "--- mcp-config: New Relic"
 # tools' tags, and alongside Grafana's
 NRKEY="NRAK-not-a-real-key-0123456789"
 export CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID=1234567 NEW_RELIC_API_KEY="${NRKEY}"
-unset CLAUDE_AGENT_NEWRELIC_REGION
+unset CLAUDE_AGENT_NEWRELIC_REGION CLAUDE_AGENT_NEWRELIC_MCP
+# Off unless turned on, the organisation must allow New Relic's MCP server
+for mcp in "" false yes TRUE; do
+    got="$(CLAUDE_AGENT_NEWRELIC_MCP="${mcp}" "${MCP}" "${cfg}" 2> "${work}/err")" ||
+        fail "mcp-config: failed with CLAUDE_AGENT_NEWRELIC_MCP=${mcp}"
+    [[ -z "${got}" && ! -e "${cfg}" && ! -s "${work}/err" ]] ||
+        fail "mcp-config: configured or warned about New Relic's MCP server with CLAUDE_AGENT_NEWRELIC_MCP=${mcp}, not true"
+done
+OBS="${AGENT}/observability-line"
+got="$("${OBS}" '')"
+[[ "${got}" == "New Relic account 1234567, region US, through nr-query, New Relic's MCP server isn't turned on, with a read-only user's API key" ]] ||
+    fail "observability-line: New Relic without its MCP server: ${got}"
+export CLAUDE_AGENT_NEWRELIC_MCP=true
 got="$("${MCP}" "${cfg}" 2> "${work}/err")" || fail "mcp-config: failed with New Relic"
 [[ "${got}" == "${cfg}" ]] || fail "mcp-config: printed ${got} with New Relic, not the configuration's path"
 [[ -s "${work}/err" ]] && fail "mcp-config: warned with New Relic: $(cat "${work}/err")"
@@ -1292,7 +1304,6 @@ got="$(CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID='' "${MCP}" "${cfg}" 2> "${work}/err")" 
     fail "mcp-config: configured or warned about New Relic without an account, it is optional"
 
 echo "--- observability-line"
-OBS="${AGENT}/observability-line"
 "${MCP}" "${cfg}" > /dev/null
 got="$(CLAUDE_AGENT_NEWRELIC_REGION=eu "${OBS}" "${cfg}")"
 [[ "${got}" == "New Relic account 1234567, region EU, through the newrelic MCP server's tools and nr-query, with a read-only user's API key" ]] ||
@@ -1301,8 +1312,10 @@ CLAUDE_AGENT_GRAFANA_URL=https://grafana.example.com "${MCP}" "${cfg}" > /dev/nu
 got="$(CLAUDE_AGENT_GRAFANA_URL=https://grafana.example.com "${OBS}" "${cfg}")"
 [[ "${got}" == "Grafana at https://grafana.example.com, through the grafana MCP server's read-only tools; New Relic account 1234567, region US,"* ]] ||
     fail "observability-line: with both: ${got}"
-got="$("${OBS}" '')"
-[[ "${got}" == "none, "* ]] || fail "observability-line: without a configuration: ${got}"
+got="$(NEW_RELIC_API_KEY='' "${OBS}" '')"
+[[ "${got}" == "none, "* ]] || fail "observability-line: without a configuration or key: ${got}"
+got="$(CLAUDE_AGENT_NEWRELIC_REGION=JP "${OBS}" '')"
+[[ "${got}" == "none, "* ]] || fail "observability-line: New Relic with region JP, which nr-query refuses: ${got}"
 grep -qF -- "observability-line" "${AGENT}/action.yml" || fail "action.yml: doesn't use observability-line"
 # shellcheck disable=SC2016 # the action's text, not expanded
 grep -qF -- '"${GITHUB_ACTION_PATH}/nr-query" "${HOME}/.local/bin/nr-query"' "${AGENT}/action.yml" ||
@@ -1398,7 +1411,7 @@ rc=0; CLAUDE_AGENT_NEWRELIC_REGION=EU "${NRQ}" --help > /dev/null 2>&1 || rc=$?
 for endpoint in https://api.eu.newrelic.com/graphql https://api.newrelic.com/graphql; do
     grep -qF "${endpoint}" "${NRQ}" || fail "nr-query: NerdGraph's endpoint ${endpoint} is missing"
 done
-unset CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID NEW_RELIC_API_KEY
+unset CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID NEW_RELIC_API_KEY CLAUDE_AGENT_NEWRELIC_MCP
 
 echo "--- target-access"
 # The read-only target cluster and AWS account's "This run" lines, issue #81, with stub kubectl and aws: the stub aws

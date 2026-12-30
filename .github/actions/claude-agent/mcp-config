@@ -5,7 +5,8 @@
 # - Grafana's MCP server, mcp-grafana: metrics and logs through Grafana's data sources, whichever backends they are,
 #   e.g. VictoriaMetrics or Mimir, and Loki, and Grafana's alerts and dashboards
 # - New Relic's MCP server, remote, https://mcp.newrelic.com/mcp/ or https://mcp.eu.newrelic.com/mcp/: NRQL over
-#   metrics, logs, events and APM data, entities, alert conditions and issues, issue #226
+#   metrics, logs, events and APM data, entities, alert conditions and issues, issue #226. Only when turned on with
+#   CLAUDE_AGENT_NEWRELIC_MCP=true, as the organisation must allow it; without it the agent has nr-query
 # Neither configured, no MCP servers, nothing is written or printed.
 # usage: mcp-config <output file>
 #
@@ -23,6 +24,8 @@
 # New Relic:
 #   CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID  The account's ID, digits. Unset, no New Relic server
 #   CLAUDE_AGENT_NEWRELIC_REGION      US or EU, US when unset
+#   CLAUDE_AGENT_NEWRELIC_MCP         true adds New Relic's MCP server. Unset or anything else, no New Relic server,
+#                                     the agent reads New Relic with nr-query alone
 #   NEW_RELIC_API_KEY                 A User key, NRAK-..., of a user with the read-only standard role, from the
 #                                     runner's envFromSecrets. Required, the server needs it. It is never written to
 #                                     the file: the server's headersHelper, newrelic-mcp-headers, beside this script,
@@ -92,7 +95,7 @@ function grafana() {
 # newrelic: the New Relic server's configuration, or nothing when it isn't configured
 function newrelic() {
     local account="${CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID:-}"
-    [[ -n "${account}" ]] || return 0
+    [[ -n "${account}" && "${CLAUDE_AGENT_NEWRELIC_MCP:-}" == true ]] || return 0
     if [[ ! "${account}" =~ ^[0-9]+$ ]]; then
         warn "CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID, ${account}, isn't an account ID, the agent has no New Relic MCP server"
         return 0

@@ -790,34 +790,41 @@ metrics, logs, events, APM data, entities and alert issues with a New Relic API 
                     value: "1234567"
                   - name: CLAUDE_AGENT_NEWRELIC_REGION
                     value: EU
+                  # Only once the organisation allows New Relic's MCP server
+                  - name: CLAUDE_AGENT_NEWRELIC_MCP
+                    value: "true"
 ```
 
 | Variable | Meaning |
 | --- | --- |
 | `CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID` | The New Relic account's ID. Unset, the agent has no New Relic access |
 | `CLAUDE_AGENT_NEWRELIC_REGION` | `US` or `EU`, the account's data centre, `US` when unset |
+| `CLAUDE_AGENT_NEWRELIC_MCP` | `true` adds New Relic's MCP server. Off by default, as it must be allowed by the organisation first, the agent then has `nr-query` alone |
 | `NEW_RELIC_API_KEY` | A **User** key, `NRAK-...`, of a dedicated New Relic user with the read-only standard role, from a secret. Not written to the MCP configuration |
 
-With them set, `mcp-config` adds New Relic's own MCP server, the remote `https://mcp.newrelic.com/mcp/`, or
+With them set, the action installs `nr-query`, which runs NRQL through NerdGraph, `https://api.newrelic.com/graphql`
+or `https://api.eu.newrelic.com/graphql`, and prints the results as JSON. NRQL reaches the metrics, logs, events, APM
+data and alert incidents and issues, `NrAiIncident` and `NrAiIssue`:
+
+```sh
+nr-query "SELECT count(*) FROM Log WHERE clusterName = 'voters' AND level = 'error' SINCE 30 minutes ago FACET namespaceName"
+```
+
+With `CLAUDE_AGENT_NEWRELIC_MCP` set to `true` as well, `mcp-config` adds New Relic's own MCP server, the remote `https://mcp.newrelic.com/mcp/`, or
 `https://mcp.eu.newrelic.com/mcp/` for EU accounts, see [New Relic's MCP docs](https://docs.newrelic.com/docs/agentic-ai/mcp/overview/).
 Its `headersHelper`, the action's `newrelic-mcp-headers`, gives Claude Code the key in the `api-key` header when it
 connects, read from the environment, so the key is never in the configuration, which is on Claude Code's command
 line. Its `include-tags` header limits it to the `discovery`, `data-access`, `alerting`, `incident-response` and
 `performance-analytics` tools, which only read, e.g. `execute_nrql_query`, `list_recent_logs`, `search_incident` and
 `list_alert_conditions`. New Relic's tools that need OAuth, e.g. `natural_language_to_nrql_query`, aren't available
-with a key. The action also installs `nr-query`, which runs NRQL through NerdGraph, `https://api.newrelic.com/graphql`
-or `https://api.eu.newrelic.com/graphql`, and prints the results as JSON, for when the MCP server isn't available:
-
-```sh
-nr-query "SELECT count(*) FROM Log WHERE clusterName = 'voters' AND level = 'error' SINCE 30 minutes ago FACET namespaceName"
-```
+with a key.
 
 **The key can't be made read only by the client**, as a Grafana Viewer token is, and NerdGraph and the MCP server
 accept writes from a key whose user may make them. The guard rail is the user's role: create a dedicated user, e.g.
 `claude-agent`, in Administration, User management, give it only the **Read only** standard role on the account, and
 create its User key, in its API keys, then set `CLAUDE_NEWRELIC_API_KEY` to it before running `deploy-apps.sh`. Never
-use an admin's or a full platform user's key. A New Relic admin must also turn on the MCP server's API key access,
-off by default in its feature controls, see New Relic's MCP docs, or only `nr-query` works.
+use an admin's or a full platform user's key. Before setting `CLAUDE_AGENT_NEWRELIC_MCP`, a New Relic admin
+must also turn on the MCP server's API key access, off by default in its feature controls, see New Relic's MCP docs.
 
 ### The EKS target cluster and AWS
 
