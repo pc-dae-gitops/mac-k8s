@@ -50,7 +50,9 @@ spec:
     # issue #134, about 99Mi while syncing its caches. Their limits are raised to 192Mi, their 64Mi requests are
     # unchanged so scheduling isn't affected. The background controller has since been seen peaking at about 140Mi,
     # 72% of 192Mi, which still fired KubeContainerMemoryHigh, issue #196, so its limit is raised to 256Mi, the peak is
-    # then about 55% of it
+    # then about 55% of it. The reports controller has likewise been seen peaking at 137-146Mi, 71-76% of 192Mi, in
+    # its normal sawtooth during report processing without a restart, which kept KubeContainerMemoryHigh firing,
+    # issue #222, so its limit is also raised to 256Mi, the peak is then about 54-57% of it
     admissionController:
       container:
         resources:
@@ -71,7 +73,7 @@ spec:
         requests:
           cpu: 25m
         limits:
-          memory: 192Mi
+          memory: 256Mi
     {{- end }}
     {{- if include "addon.isOpenShift" . }}
     # Do not block api requests if kyverno is unavailable, i.e. following crc stop/start
