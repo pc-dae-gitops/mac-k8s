@@ -8,7 +8,7 @@
 # upstream chart with those values. For kube-state-metrics, issues #126 and #218, checks it exports Flux's
 # gotk_resource_info, with the labels the Flux readiness alerts need, for every Flux kind, and External Secrets'
 # externalsecrets_resource_info, with the labels the ExternalSecretNotReady alert needs, for ExternalSecret and
-# PushSecret, and that the upstream chart renders the config, its argument and the ClusterRole rules for those kinds. For Kyverno, issues #130, #134 and #196, checks the upstream chart renders
+# PushSecret, and that the upstream chart renders the config, its argument and the ClusterRole rules for those kinds. For Kyverno, issues #130, #134, #196 and #222, checks the upstream chart renders
 # the kind cluster's controller CPU requests and the cleanup, background and reports controllers' raised memory limits.
 # For kind-storage, issue #172, checks it renders only on a kind cluster, in local-path-storage, its image with and
 # without a mirror, that its ConfigMap has the script and storage classes, and that its Job's name changes when they do,
@@ -222,7 +222,7 @@ else
     fail "kube-state-metrics: helm template of the upstream chart ${repository} ${version}"
 fi
 
-# Kyverno's controller resources on a kind cluster, issues #130, #134 and #196: the cleanup, background and reports
+# Kyverno's controller resources on a kind cluster, issues #130, #134, #196 and #222: the cleanup, background and reports
 # controllers' memory limits are raised above their peaks, their memory requests aren't, and nothing is overridden
 # elsewhere
 kyverno="${CHARTS}/common/kyverno"
@@ -243,7 +243,7 @@ if helm template kyverno kyverno --repo "${repository}" --version "${version}" -
     }
     for expected in "cleanup-controller limits.memory 192Mi" "cleanup-controller requests.memory 64Mi" \
         "cleanup-controller requests.cpu 25m" "background-controller limits.memory 256Mi" \
-        "background-controller requests.memory 64Mi" "reports-controller limits.memory 192Mi" \
+        "background-controller requests.memory 64Mi" "reports-controller limits.memory 256Mi" \
         "reports-controller requests.memory 64Mi" "reports-controller requests.cpu 25m" \
         "admission-controller requests.cpu 25m"; do
         read -r deploy field want <<<"${expected}"
