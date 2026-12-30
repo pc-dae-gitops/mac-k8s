@@ -207,7 +207,7 @@ function check_hooks()
     # check_hooks, checks every app's deploy.preScript and deploy.postScript before any app is configured, so a bad
     # one doesn't leave the apps half configured. A hook runs with Vault's root token, so it must be a file tracked by
     # git in the cluster repository, given relative to its top level folder, and executable, see run_hook
-    local bad_keys app kind script resolved
+    local bad_keys app kind script resolved real_root
     # deploy must be a map, and each setting a preScript or postScript string. Two queries, yq's select doesn't filter
     # inside an array, [select(...)], or a , list
     bad_keys="$(yq '.spec.defaultValues.apps[] | select(.deploy != null and (.deploy | kind) != "map") | .name + " deploy"' \
@@ -224,15 +224,23 @@ $(yq '.spec.defaultValues.apps[] | select((.deploy | kind) == "map") | .name + "
       $n + " " + .key + " " + (.value | tostring)' "${apps_file}")"
     [ -z "${hooks}" ] && return
     repo_root="$(git rev-parse --show-toplevel)"
+    # The repository's real path, so it compares with the hooks' real paths where a parent folder is a link, e.g.
+    # macOS's /tmp
+    real_root="$(realpath -- "${repo_root}")"
     while read -r app kind script; do
       [ -z "${app}" ] && continue
       if [[ -z "${script}" || "${script}" == /* || "/${script}/" == */../* || "${script}" =~ [[:space:]] ]]; then
         echo "ERROR: ${app} deploy.${kind} ${script} must be a path relative to the cluster repository's top level folder, without .. segments" >&2
         exit 1
       fi
-      # realpath resolves symbolic links, so a link can't point outside the repository either
-      resolved="$(realpath -m -- "${repo_root}/${script}")"
-      if [[ "${resolved}" != "${repo_root}/"* ]]; then
+      # realpath resolves symbolic links, so a link can't point outside the repository either. No options, macOS's BSD
+      # realpath has only -q, not GNU's -m or -e, and it fails for a path that doesn't exist, as GNU's does when a
+      # parent folder doesn't
+      if ! resolved="$(realpath -- "${repo_root}/${script}" 2>/dev/null)"; then
+        echo "ERROR: ${app} deploy.${kind} ${script} not found" >&2
+        exit 1
+      fi
+      if [[ "${resolved}" != "${real_root}/"* ]]; then
         echo "ERROR: ${app} deploy.${kind} ${script} is outside the cluster repository" >&2
         exit 1
       fi
@@ -240,7 +248,7 @@ $(yq '.spec.defaultValues.apps[] | select((.deploy | kind) == "map") | .name + "
         echo "ERROR: ${app} deploy.${kind} ${script} not found" >&2
         exit 1
       fi
-      if ! git -C "${repo_root}" ls-files --error-unmatch -- "${resolved#"${repo_root}/"}" >/dev/null 2>&1; then
+      if ! git -C "${repo_root}" ls-files --error-unmatch -- "${resolved#"${real_root}/"}" >/dev/null 2>&1; then
         echo "ERROR: ${app} deploy.${kind} ${script} isn't tracked by git, commit it first" >&2
         exit 1
       fi

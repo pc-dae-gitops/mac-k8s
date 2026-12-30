@@ -11,7 +11,7 @@
 # An app's deploy.preScript and deploy.postScript run before and after its corporate settings, secrets, policy and
 # role, with the app's settings exported, a failing one stops the run, one that isn't a tracked, executable file in the
 # cluster repository, or is given as an absolute or .. path, is rejected before any app is configured, and
-# --skip-hooks skips them.
+# --skip-hooks skips them. realpath is stubbed to behave as macOS's BSD realpath, so a GNU only option fails the test.
 # It runs check_checkouts_current, see check-checkouts-test.sh, before it writes anything, and stops when it fails,
 # unless --allow-stale is given, and prints what each app's policy grants.
 # usage: bin/test/deploy-apps-test.sh, needs yq and git
@@ -70,6 +70,25 @@ if [[ "$1 $2" == "policy write" ]]; then
 fi
 EOT
 chmod +x "${test_dir}/stubs/vault"
+
+# realpath behaves as macOS's BSD realpath, whose only option is -q and which fails for a path that doesn't exist, so a
+# GNU only option, e.g. -m, fails here as it does on a Mac
+cat > "${test_dir}/stubs/realpath" <<'EOT'
+#!/usr/bin/env bash
+paths=()
+for arg in "$@"; do
+  case "${arg}" in
+    -q|--) ;;
+    -*) echo "realpath: illegal option -- ${arg#-}" >&2; echo "usage: realpath [-q] [path ...]" >&2; exit 1 ;;
+    *) paths+=("${arg}") ;;
+  esac
+done
+for path in "${paths[@]}"; do
+  [[ -e "${path}" ]] || { echo "realpath: ${path}: No such file or directory" >&2; exit 1; }
+done
+exec env PATH="$(getconf PATH)" realpath -- "${paths[@]}"
+EOT
+chmod +x "${test_dir}/stubs/realpath"
 
 # The cluster repository, deploy-apps.sh runs from its top level folder, as envs.sh makes it
 git -C "${test_dir}/cluster" init -q
