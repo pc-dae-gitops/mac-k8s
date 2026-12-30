@@ -88,7 +88,7 @@ jobs:
           echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
       - name: shellcheck
         run: |
-          shellcheck bin/ci-changes.sh bin/test/*.sh bin/registry-gc.sh bin/mac-cleanup.sh bin/runner-prefix.sh
+          shellcheck bin/ci-changes.sh bin/test/*.sh bin/registry-gc.sh bin/mac-cleanup.sh bin/runner-prefix.sh bin/sync.sh
           shellcheck -s bash resources/kind-extras/host-data.sh resources/kind-extras/image-gc.sh
           shellcheck local-cluster/core/charts/k8s/kind-storage/files/kind-storage.sh
           # The older scripts have warnings, so only errors fail them
@@ -101,6 +101,10 @@ jobs:
         run: bin/test/setup-target-test.sh
       - name: Test setup.sh runs the scripts in its own bin, not an older copy on PATH
         run: bin/test/setup-sibling-scripts-test.sh
+      - name: Test lib.sh's add_to_path, with and without --top
+        run: bin/test/add-to-path-test.sh
+      - name: Test sync.sh's loop against scratch git repositories
+        run: bin/test/sync-test.sh
       - name: Test registry-gc.sh against a registry
         run: bin/test/registry-gc-test.sh
       - name: Test mac-cleanup.sh and its launchd agent

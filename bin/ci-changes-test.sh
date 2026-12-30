@@ -74,6 +74,11 @@ head="$(commit bin/setup.sh)"
 expect "${base}" "${head}" "$(outputs false false true false false false false false)"
 
 base="${head}"
+# sync.sh, which runs setup.sh, and its test, issue #220
+head="$(commit bin/sync.sh)"
+expect "${base}" "${head}" "$(outputs false false true false false false false false)"
+
+base="${head}"
 head="$(commit bin/kind-cluster.sh bin/test/kind-cluster-test.sh)"
 expect "${base}" "${head}" "$(outputs false false true false false false false false)"
 
