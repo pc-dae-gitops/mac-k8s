@@ -6,11 +6,37 @@
 
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
 
+# Add a folder to PATH
+# usage: add_to_path [--top] <dir>
+# Without --top, <dir> is put first only when it isn't on PATH yet. With --top, every <dir> entry, with or without a
+# trailing /, is removed and <dir> is put first, so it comes before an older copy of the same scripts elsewhere on PATH,
+# issue #220. --top leaves no empty entry, which would put the current folder on PATH: it drops any it finds, and
+# keeps the other entries in their order
 function add_to_path() {
+    local top=false
+    if [ "${1:-}" == "--top" ]; then
+        top=true
+        shift
+    fi
     new_path="${1:-}"
     if [ -z "${new_path}" ]; then
         echo "no path provided"
         return 1
+    fi
+
+    if [ "${top}" == "true" ]; then
+        local rest="${PATH}" entry new="${new_path}" trimmed="${new_path%/}"
+        # Split on : by hand, read -a drops a trailing empty entry
+        while true; do
+            entry="${rest%%:*}"
+            if [ -n "${entry}" ] && [ "${entry}" != "${new_path}" ] && [ "${entry%/}" != "${trimmed}" ]; then
+                new="${new}:${entry}"
+            fi
+            [ "${rest}" == "${entry}" ] && break
+            rest="${rest#*:}"
+        done
+        PATH="${new}"
+        return
     fi
 
     if { $SCRIPT_DIR/show-path.sh | grep -q "^${new_path}$"; }; then
