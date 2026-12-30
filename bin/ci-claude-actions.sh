@@ -1304,6 +1304,7 @@ got="$(CLAUDE_AGENT_GRAFANA_URL=https://grafana.example.com "${OBS}" "${cfg}")"
 got="$("${OBS}" '')"
 [[ "${got}" == "none, "* ]] || fail "observability-line: without a configuration: ${got}"
 grep -qF -- "observability-line" "${AGENT}/action.yml" || fail "action.yml: doesn't use observability-line"
+# shellcheck disable=SC2016 # the action's text, not expanded
 grep -qF -- '"${GITHUB_ACTION_PATH}/nr-query" "${HOME}/.local/bin/nr-query"' "${AGENT}/action.yml" ||
     fail "action.yml: doesn't install nr-query"
 
@@ -1337,7 +1338,8 @@ PY
 python3 -I "${work}/nerdgraph.py" "${NG}" &
 ng_pid=$!
 for _ in $(seq 50); do [[ -s "${NG}/port" ]] && break; sleep 0.1; done
-export NR_QUERY_ENDPOINT="http://127.0.0.1:$(cat "${NG}/port")/graphql"
+NR_QUERY_ENDPOINT="http://127.0.0.1:$(cat "${NG}/port")/graphql"
+export NR_QUERY_ENDPOINT
 echo 200 > "${NG}/status"
 echo '{"data":{"actor":{"account":{"nrql":{"results":[{"facet":"voters","count":3}],"metadata":{"facets":["namespaceName"]}}}}}}' > "${NG}/response"
 q="SELECT count(*) FROM Log WHERE level = 'error' AND message LIKE '%\"x\"%' SINCE 30 minutes ago FACET namespaceName"
@@ -1362,7 +1364,7 @@ grep -qF "${NRKEY}" "${work}/out" "${work}/err" && fail "nr-query: printed the k
 echo 401 > "${NG}/status"
 echo 'Unauthorized' > "${NG}/response"
 rc=0; "${NRQ}" "SELECT 1" > "${work}/out" 2> "${work}/err" || rc=$?
-[[ "${rc}" -eq 1 ]] && grep -q "HTTP 401" "${work}/err" || fail "nr-query: exit ${rc} on HTTP 401, or didn't say so"
+if [[ "${rc}" -ne 1 ]] || ! grep -q "HTTP 401" "${work}/err"; then fail "nr-query: exit ${rc} on HTTP 401, or didn't say so"; fi
 echo 200 > "${NG}/status"
 # Usage errors: exit 2 and no request
 lines="$(wc -l < "${NG}/log")"
@@ -1376,7 +1378,7 @@ for args in "" "--timeout 500 SELECT" "--account abc SELECT" "--bogus SELECT" "S
     [[ "${rc}" -eq 2 ]] || fail "nr-query: exit ${rc} with '${args}', not 2"
 done
 rc=0; NEW_RELIC_API_KEY='' "${NRQ}" "SELECT 1" > /dev/null 2> "${work}/err" || rc=$?
-[[ "${rc}" -eq 2 ]] && grep -q "NEW_RELIC_API_KEY isn't set" "${work}/err" || fail "nr-query: exit ${rc} without the key"
+if [[ "${rc}" -ne 2 ]] || ! grep -q "NEW_RELIC_API_KEY isn't set" "${work}/err"; then fail "nr-query: exit ${rc} without the key"; fi
 rc=0; CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID='' "${NRQ}" "SELECT 1" > /dev/null 2>&1 || rc=$?
 [[ "${rc}" -eq 2 ]] || fail "nr-query: exit ${rc} without an account"
 rc=0; CLAUDE_AGENT_NEWRELIC_REGION=JP "${NRQ}" "SELECT 1" > /dev/null 2>&1 || rc=$?
@@ -1393,8 +1395,9 @@ unset NR_QUERY_ENDPOINT
 kill "${ng_pid}" 2> /dev/null || true
 rc=0; CLAUDE_AGENT_NEWRELIC_REGION=EU "${NRQ}" --help > /dev/null 2>&1 || rc=$?
 [[ "${rc}" -eq 2 ]] || fail "nr-query: --help exit ${rc}, not 2"
-grep -qF 'https://api.eu.newrelic.com/graphql' "${NRQ}" && grep -qF 'https://api.newrelic.com/graphql' "${NRQ}" ||
-    fail "nr-query: NerdGraph's US or EU endpoint is missing"
+for endpoint in https://api.eu.newrelic.com/graphql https://api.newrelic.com/graphql; do
+    grep -qF "${endpoint}" "${NRQ}" || fail "nr-query: NerdGraph's endpoint ${endpoint} is missing"
+done
 unset CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID NEW_RELIC_API_KEY
 
 echo "--- target-access"
