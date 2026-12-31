@@ -148,14 +148,43 @@ runs:
         prompt: |
           Review pull request #${{ inputs.pr-number }} in ${{ github.repository }}, following the policy in your user
           instructions, and post your review with submit-review.
-        # Read-only: the repository's files. Write(//tmp/review.json): a leading // is an absolute path in Claude Code's
-        # permission rules, a single / is relative to the project, so the review file in /tmp was denied and no review
-        # was ever posted, issue #235, the pull request, and the review file. No cluster, no edits, no gh api
+        # The reviewer only reads, so claude-code-action's deny list for pull requests whose author it can't confirm
+        # can write, bots included, stays on, issue #239: it denies only commands that run the checkout's code, none
+        # of which the reviewer is allowed, and it keeps the pull request's .claude settings and hooks from loading.
+        # Its warning on the agent's pull requests is expected
+        restrict_untrusted_prs: "true"
+        # Read-only: the repository's files, the pull request, and the review file. Edit(//tmp/review.json), not
+        # Write(...): Claude Code checks the Write tool, and output redirects, against Edit rules only, it accepts a
+        # Write(path) rule but never matches it, so the review file was denied and no review posted, issue #239. A
+        # leading // is an absolute path, a single / is relative to the project, issue #235. No cluster, no edits of
+        # the checkout, no gh api
         claude_args: >-
           --max-turns ${{ inputs.max-turns }}
           --model ${{ steps.model.outputs.model }}
-          --allowedTools "Read,Glob,Grep,LS,TodoWrite,Write(//tmp/review.json),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(gh issue view:*),Bash(pr-review-comments:*),Bash(submit-review:*),Bash(git log:*),Bash(git show:*),Bash(git diff:*),Bash(git status:*),Bash(jq:*),Bash(yq:*),Bash(cat:*),Bash(ls:*),Bash(grep:*),Bash(head:*),Bash(tail:*),Bash(wc:*),Bash(helm lint:*),Bash(helm template:*)"
+          --allowedTools "Read,Glob,Grep,LS,TodoWrite,Edit(//tmp/review.json),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(gh issue view:*),Bash(pr-review-comments:*),Bash(submit-review:*),Bash(git log:*),Bash(git show:*),Bash(git diff:*),Bash(git status:*),Bash(jq:*),Bash(yq:*),Bash(cat:*),Bash(ls:*),Bash(grep:*),Bash(head:*),Bash(tail:*),Bash(wc:*),Bash(helm lint:*),Bash(helm template:*)"
           --disallowedTools "Bash(gh api:*),Bash(gh pr review:*),Bash(gh pr merge:*),Bash(gh pr comment:*),Bash(env:*),Bash(printenv:*)"
+
+    # Issue #239: the full output is hidden, so name the calls Claude Code denied, their tool and path or program only
+    - name: Show the reviewer's permission denials
+      id: denials
+      if: inputs.model-error == '' && !cancelled()
+      shell: bash
+      env:
+        EXECUTION_FILE: ${{ steps.claude.outputs.execution_file || format('{0}/claude-execution-output.json', runner.temp) }}
+      run: |
+        denials="$(bash "${GITHUB_ACTION_PATH}/permission-denials" "${EXECUTION_FILE}")"
+        if [[ -z "${denials}" ]]; then
+          echo "Claude Code denied none of the reviewer's tool calls"
+        else
+          while IFS= read -r denial; do
+            echo "::warning::Claude Code denied the reviewer ${denial}"
+          done <<< "${denials}"
+        fi
+        {
+          echo "list<<CLAUDE_DENIALS_EOF"
+          echo "${denials}"
+          echo "CLAUDE_DENIALS_EOF"
+        } >> "${GITHUB_OUTPUT}"
 
     # Issue #235: a run that posts nothing fails, and says so on the pull request, rather than passing unnoticed
     - name: Check the review was posted
@@ -166,13 +195,20 @@ runs:
         PR: ${{ inputs.pr-number }}
         POSTED: ${{ runner.temp }}/claude-review-posted
         RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        DENIALS: ${{ steps.denials.outputs.list }}
       run: |
         if [[ -f "${POSTED}" ]]; then
           echo "The review was posted"
           exit 0
         fi
         echo "::error::The Claude reviewer didn't post a review, see the Run Claude step"
-        printf 'The Claude reviewer ran but didn'"'"'t post a review, see [its run](%s). Comment `/claude-review` to try again.\n' \
-          "${RUN_URL}" | gh pr comment "${PR}" --repo "${GITHUB_REPOSITORY}" --body-file - ||
+        {
+          printf 'The Claude reviewer ran but didn'"'"'t post a review, see [its run](%s). Comment `/claude-review` to try again.\n' \
+            "${RUN_URL}"
+          if [[ -n "${DENIALS}" ]]; then
+            printf '\nClaude Code denied these tool calls:\n\n'
+            sed 's/^/- `/; s/$/`/' <<< "${DENIALS}"
+          fi
+        } | gh pr comment "${PR}" --repo "${GITHUB_REPOSITORY}" --body-file - ||
           echo "::warning::Couldn't comment on #${PR}"
         exit 1

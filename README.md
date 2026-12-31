@@ -647,8 +647,19 @@ doesn't share its blind spots, before a human reviews it.
   wrote it. Commits without the trailer, e.g. a human's, don't count. A `/claude-review <model>` comment's model is
   used whoever wrote the commits.
 - The reviewer writes its review to `/tmp/review.json`, which its Claude Code permissions allow as
-  `Write(//tmp/review.json)`: a rule's leading `//` is an absolute path, a single `/` is relative to the project, which
-  denied every review until issue #235.
+  `Edit(//tmp/review.json)`. Claude Code checks the Write tool, and shell redirects, only against `Edit` rules. It
+  accepts a `Write(path)` rule but never matches it, so `Write(//tmp/review.json)` denied every review until issue
+  #239. A rule's leading `//` is an absolute path, and a single `/` is relative to the project, issue #235.
+- The reviewer's log lists the tool calls Claude Code denied it, with `permission-denials`, issue #239: each call's
+  tool and path, or a command's program and subcommand, but not the rest of its input. When it posts no review, its
+  comment on the pull request lists them too.
+- claude-code-action can't confirm that a bot can write to the repository, so on the agent's pull requests it warns
+  that `commands that run code from the checkout are denied`. The reviewer leaves `restrict_untrusted_prs` on: its deny
+  list covers only build tools and shells, none of which the reviewer is allowed, and it keeps the pull request's
+  `.claude` settings and hooks from loading into the reviewer. The warning is expected.
+- A repository's `claude-review.yaml` needs the `pull_request_review` and `issue_comment` triggers as well as
+  `pull_request`, as this repository's has. Without them an approval doesn't cancel a review and a `/claude-review`
+  comment doesn't start one.
 - The reviews carry the `<!-- claude-reviewer -->` marker, which `claude-agent.yaml` uses to accept the bot's reviews.
 
 To add it to a repository, add `.github/workflows/claude-review.yaml`, as in this repository's, next to its

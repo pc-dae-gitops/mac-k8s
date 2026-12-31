@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+
+# Prints the tool calls Claude Code denied the reviewer, from claude-code-action's execution file, one line each, so a
+# run that posts no review says why, issue #239. claude-code-action hides the full output, which would show the
+# pull request's content, so this prints only each call's tool and what it was for: a file tool's path, a Bash
+# command's program and, when it looks like one, its subcommand, never the rest of its input, which may hold the review's text.
+# usage: permission-denials <execution file>
+# Prints nothing when nothing was denied, "unknown" when the file is missing or isn't the execution log. Exits 0.
+
+set -euo pipefail
+
+if [[ $# -ne 1 ]]; then
+  echo "usage: permission-denials <execution file>" >&2
+  exit 2
+fi
+
+if [[ ! -s "$1" ]] || ! denials="$(jq -r '
+    # Only characters a path or a command name has, at most 80 of them
+    def safe: tostring | gsub("[^A-Za-z0-9._/~:@=+-]"; "?") | .[0:80];
+    [.[] | select(.type == "result") | .permission_denials // [] | .[]] | .[] |
+      (.tool_input // {}) as $in |
+      if (.tool_name // "") == "Bash" then
+        # The program on the first line, and the second word only when it looks like a subcommand or a number
+        ($in.command // "" | tostring | split("\n")[0] | [splits("\\s+")] | map(select(. != ""))) as $words |
+        "Bash: " + ([($words[0] // "" | safe)] +
+          [$words[1] // empty | select(test("^[a-z0-9][a-z0-9-]{0,30}$"))] | join(" "))
+      elif ($in.file_path // $in.notebook_path // $in.path // "") != "" then
+        (.tool_name | safe) + ": " + (($in.file_path // $in.notebook_path // $in.path) | safe)
+      else
+        (.tool_name // "unknown" | safe)
+      end' "$1" 2> /dev/null)"; then
+  echo "unknown"
+  exit 0
+fi
+[[ -z "${denials}" ]] || echo "${denials}"
