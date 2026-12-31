@@ -906,9 +906,9 @@ function tf_backend_env() {
 # tree are not committed, so a rerun with nothing to commit, or with unrelated local changes, doesn't fail
 # Usage: commit_and_push <message> <path>...
 # setup.sh without --target: remove target-deploy.yaml, written to <flux dir> by an earlier setup.sh --target <type>,
-# so Flux doesn't deploy tofu-controller and the target's Terraform objects. setup.sh commits and pushes the removal.
-# The file is kept if the cluster has Terraform objects in flux-system, e.g. the eks object, as Flux pruning one makes
-# tofu-controller destroy the target cluster, use eks-teardown.sh to destroy it first. <type>-config.yaml, e.g.
+# so Flux doesn't deploy the target's Terraform objects, see tofu_controller_deploy for tofu-controller. setup.sh
+# commits and pushes the removal. The file is kept if the cluster has Terraform objects in flux-system, e.g. the eks
+# object, as Flux pruning one makes tofu-controller destroy the target cluster, use eks-teardown.sh to destroy it first. <type>-config.yaml, e.g.
 # eks-config.yaml, only holds the target-config ConfigMap, it is kept so the target's settings, e.g. its pinned node
 # AMI, are used if setup.sh --target <type> is run again
 # Usage: remove_target_deploy <flux dir>
@@ -931,6 +931,61 @@ function remove_target_deploy() {
     return
   fi
   echo "No --target, removing ${deploy}, written by an earlier setup.sh --target, so Flux doesn't deploy a target cluster"
+  rm -f "${deploy}"
+}
+
+# Prints true if the apps ResourceSetInputProvider file, e.g. local-cluster/apps/inputs/apps.yaml, has an app with infra,
+# whose Terraform objects need tofu-controller, otherwise false, also when the file doesn't exist. Fails if yq can't
+# read it
+# Usage: apps_have_infra <apps file>
+function apps_have_infra() {
+  local apps_file="${1:?usage: apps_have_infra <apps file>}" count
+  if [ ! -f "${apps_file}" ]; then
+    echo false
+    return
+  fi
+  count="$(yq '[.spec.defaultValues.apps[]? | select(has("infra"))] | length' "${apps_file}")"
+  if [ "${count}" -gt 0 ]; then echo true; else echo false; fi
+}
+
+# setup.sh on a cluster that isn't EKS, whose core deploys tofu-controller: write or remove tofu-controller.yaml in
+# <flux dir>, the tofu-controller Kustomization rendered from resources/tofu-controller-deploy.yaml. <wanted> is true
+# when the cluster needs tofu-controller, setup.sh --target, TOFU_CONTROLLER=true or apps with infra. A
+# target-deploy.yaml an earlier setup.sh --target rendered before tofu-controller had its own file has its own
+# tofu-controller Kustomization, that one is removed from it, as Flux can't build a folder with the same object twice.
+# When it isn't wanted the file is removed, so Flux uninstalls tofu-controller, unless the cluster has Terraform
+# objects, as without tofu-controller nothing would destroy their resources when they are deleted. setup.sh commits
+# and pushes the change
+# Usage: tofu_controller_deploy <flux dir> <wanted: true|false>
+function tofu_controller_deploy() {
+  local flux_dir="${1:?usage: tofu_controller_deploy <flux dir> <wanted>}" wanted="${2:?usage: tofu_controller_deploy <flux dir> <wanted>}"
+  local deploy="${flux_dir}/tofu-controller.yaml" target_deploy="${flux_dir}/target-deploy.yaml" crds tf_objects=""
+  if [ "${wanted}" == "true" ]; then
+    mkdir -p "${flux_dir}"
+    envsubst < "$(local_or_global resources/tofu-controller-deploy.yaml)" > "${deploy}"
+    if [ -f "${target_deploy}" ] && [ "$(yq ea '[select(.kind == "Kustomization" and .metadata.name == "tofu-controller")] | length' \
+        "${target_deploy}")" -gt 0 ]; then
+      echo "Moving the tofu-controller Kustomization from ${target_deploy} to ${deploy}"
+      yq -i 'select(.kind != "Kustomization" or .metadata.name != "tofu-controller")' "${target_deploy}"
+    fi
+    return
+  fi
+  if [ ! -f "${deploy}" ]; then
+    return
+  fi
+  # Fails, stopping setup.sh, if the cluster can't be reached, rather than assuming it has no Terraform objects
+  crds="$(kubectl get crd -o name)"
+  if grep -qx "customresourcedefinition.apiextensions.k8s.io/terraforms.infra.contrib.fluxcd.io" <<<"${crds}"; then
+    tf_objects="$(kubectl get terraforms.infra.contrib.fluxcd.io -A -o name)"
+  fi
+  if [ -n "${tf_objects}" ]; then
+    echo "WARNING: no --target or apps with infra, but ${deploy} is kept, as the cluster has Terraform objects:" >&2
+    echo "${tf_objects}" | sed 's/^/  /' >&2
+    echo "Without tofu-controller nothing would destroy their resources. Delete them, suspending the Kustomizations that" >&2
+    echo "apply them, e.g. <app>-infra, wait for tofu-controller to destroy their resources, then run setup.sh again" >&2
+    return
+  fi
+  echo "No --target or apps with infra, removing ${deploy}, so Flux doesn't deploy tofu-controller"
   rm -f "${deploy}"
 }
 

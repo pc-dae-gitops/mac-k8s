@@ -8,7 +8,7 @@ set -euo pipefail
 
 function usage()
 {
-    echo "usage ${0} [--debug] [--kind] [--target <type>] [--no-wait] [--allow-stale]" >&2
+    echo "usage ${0} [--debug] [--kind] [--target <type>] [--tofu-controller] [--no-wait] [--allow-stale]" >&2
     echo "This script will initialize the cluster referenced by the current context, or a kind cluster if --kind is specified" >&2
     echo "OpenShift Local (crc) clusters are detected from the current context and set up by crc-setup.sh" >&2
     echo "  --debug: emmit debugging information" >&2
@@ -21,6 +21,10 @@ function usage()
     echo "          eks: tofu-controller creates an EKS cluster, see eks-target.sh. The target cluster's" >&2
     echo "          configuration is in the cluster config repo target-cluster folder. Once its Claude agent runner" >&2
     echo "          scale sets are ready, the RUNNER_PREFIX organisation variables are set to aws, see runner-prefix.sh" >&2
+    echo "  --tofu-controller: deploy tofu-controller, local-cluster/flux/tofu-controller.yaml, without a target, as" >&2
+    echo "          TOFU_CONTROLLER=true does. It is also deployed with --target, or when the cluster's apps.yaml has" >&2
+    echo "          an app with infra, e.g. New Relic's Terraform. Otherwise an earlier tofu-controller.yaml is removed," >&2
+    echo "          unless the cluster has Terraform objects. EKS clusters deploy it from their core" >&2
     echo "  --no-wait: do not wait for flux to be ready" >&2
     echo "  --allow-stale: don't fail when the cluster repository is behind origin/GITHUB_MGMT_BRANCH, or has" >&2
     echo "          uncommitted apps.yaml changes, or the mac-k8s checkout is behind origin/main, e.g. offline" >&2
@@ -42,6 +46,7 @@ function args()
           "--kind") cluster_type="kind";;
         "--target") (( arg_index+=1 )); target="${arg_list[${arg_index}]:-}"
                     if [ -z "$target" ]; then echo "--target needs a type" >&2; usage; exit 1; fi;;
+"--tofu-controller") export TOFU_CONTROLLER=true;;
           "--no-wait") wait=0;;
     "--allow-stale") export ALLOW_STALE=true;;
                "-h") usage; exit;;
@@ -135,6 +140,16 @@ else
   # Without --target no target cluster is deployed, the Flux files an earlier setup.sh --target wrote are removed,
   # unless the cluster already has the target's Terraform objects
   remove_target_deploy "${target_path}/flux"
+fi
+
+# tofu-controller applies the target's Terraform objects and the apps' infra, e.g. New Relic's Terraform, see
+# resources/tofu-controller-deploy.yaml. EKS clusters deploy it from their core, local-cluster/core/charts/eks
+if [ "$CLUSTER_TYPE" != "eks" ]; then
+  tofu_controller="${TOFU_CONTROLLER:-false}"
+  if [ -n "$target" ] || [ "$(apps_have_infra "${target_path}/apps/inputs/apps.yaml")" == "true" ]; then
+    tofu_controller=true
+  fi
+  tofu_controller_deploy "${target_path}/flux" "${tofu_controller}"
 fi
 
 if [ "$CLUSTER_TYPE" != "k8s" ]; then
@@ -268,7 +283,7 @@ if [ "$CLUSTER_TYPE" == "eks" ]; then
   cat $(local_or_global resources/eks-tf-config.yaml) | envsubst > ${target_path}/flux/tf-config.yaml
 fi
 # Includes the target cluster files written by <target>-target.sh, if setup.sh --target was used, or the removal of
-# target-deploy.yaml if it wasn't
+# target-deploy.yaml if it wasn't, and tofu-controller.yaml or its removal
 commit_and_push "update cluster config" ${target_path}/flux
 
 b64w=""

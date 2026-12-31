@@ -197,6 +197,15 @@ base="${head}"
 head="$(commit local-cluster/core/charts/k8s/kind-storage/templates/kind-storage.yaml)"
 expect "${base}" "${head}" "$(outputs false false false false false false false false false false false true)"
 
+# The tofu-controller and target Flux files setup.sh renders, which bin/test/tofu-controller-deploy-test.sh checks,
+# issue #228
+for file in resources/tofu-controller-deploy.yaml resources/target-deploy.yaml \
+    local-cluster/targets/tofu-controller/release.yaml; do
+  base="${head}"
+  head="$(commit "${file}")"
+  expect "${base}" "${head}" "$(outputs false false true false false false false false)"
+done
+
 # The app HelmRelease templates and the FluxInstance's size, issue #91
 for file in local-cluster/templates/helm-release/helm-release.yaml local-cluster/templates/helm-release-oci/helm-release.yaml \
         local-cluster/templates/helm-release-helm/helm-release.yaml resources/flux-instance.yaml; do

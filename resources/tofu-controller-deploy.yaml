@@ -1,0 +1,23 @@
+# The Flux Kustomization that deploys tofu-controller, local-cluster/targets/tofu-controller, rendered to
+# local-cluster/flux/tofu-controller.yaml in the cluster repository by setup.sh when the cluster needs it: setup.sh
+# --target <type>, whose tofu-controller creates the target cluster, or a cluster whose apps have infra, e.g. New
+# Relic's Terraform, see the README's App infrastructure, or TOFU_CONTROLLER=true or setup.sh --tofu-controller. EKS
+# clusters deploy tofu-controller from their core, local-cluster/core/charts/eks, so don't use it. Its own file, not
+# part of target-deploy.yaml, so removing a target doesn't remove the tofu-controller that apps' Terraform objects use
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: tofu-controller
+  namespace: flux-system
+  labels:
+    commit-status: config
+spec:
+  interval: 5m0s
+  retryInterval: 30s
+  timeout: 5m
+  path: ./local-cluster/targets/tofu-controller
+  prune: true
+  wait: true
+  sourceRef:
+    kind: GitRepository
+    name: mac-k8s-config
