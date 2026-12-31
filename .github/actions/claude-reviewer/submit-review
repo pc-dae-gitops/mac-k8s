@@ -30,11 +30,16 @@ actionable="$(jq -r '.actionable // false' "${file}")"
 # The reviewer's model, from reviewer-model, so a human sees it differs from the agent's
 by=""
 [[ "${CLAUDE_REVIEWER_MODEL:-}" =~ ^[A-Za-z0-9._:-]+$ ]] && by=" by \`${CLAUDE_REVIEWER_MODEL}\`"
+# The action checks the file, so a run that posts nothing fails, issue #235
+function posted() {
+  if [[ -n "${CLAUDE_REVIEW_POSTED_FILE:-}" ]]; then touch "${CLAUDE_REVIEW_POSTED_FILE}"; fi
+}
 head_sha="$(gh pr view "${pr}" --repo "${repo}" --json headRefOid --jq .headRefOid)"
 
 if [[ "${count}" -eq 0 && "${actionable}" != "true" ]]; then
   printf '%s\n\n**Claude review of %s%s:** %s\n' "${marker}" "${head_sha:0:7}" "${by}" "${summary}" > "${file}.body"
   gh pr comment "${pr}" --repo "${repo}" --body-file "${file}.body"
+  posted
   exit 0
 fi
 
@@ -51,3 +56,4 @@ if ! gh api --method POST "repos/${repo}/pulls/${pr}/reviews" --input - <<< "${r
     gh api --method POST "repos/${repo}/pulls/${pr}/reviews" --input - > /dev/null
 fi
 echo "Posted the review of ${repo}#${pr}"
+posted

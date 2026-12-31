@@ -14,6 +14,22 @@ inputs:
   pr-number:
     description: The pull request to review
     required: true
+  head-sha:
+    description: The pull request's head commit, the pull_request event's when empty
+    required: false
+    default: ""
+  base-sha:
+    description: The pull request's base commit, the pull_request event's when empty
+    required: false
+    default: ""
+  requested-model:
+    description: The model a /claude-review comment asked for, used whoever wrote the commits, see reviewer-model
+    required: false
+    default: ""
+  model-error:
+    description: Why the model a /claude-review comment asked for can't be used, posted on the pull request instead of a review
+    required: false
+    default: ""
   model:
     description: Claude model, used unless the agent wrote one of the pull request's commits with it, see reviewer-model
     required: false
@@ -67,7 +83,20 @@ runs:
         echo "login=${APP_SLUG}[bot]" >> "${GITHUB_OUTPUT}"
         echo "id=$(gh api "users/${APP_SLUG}%5Bbot%5D" --jq .id)" >> "${GITHUB_OUTPUT}"
 
+    # A /claude-review comment asked for a model the reviewer doesn't know: say so rather than review with another
+    - name: Say the model asked for is unknown
+      if: inputs.model-error != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        PR: ${{ inputs.pr-number }}
+        MODEL_ERROR: ${{ inputs.model-error }}
+      run: |
+        printf 'The Claude reviewer didn'"'"'t review this pull request: %s. Comment `/claude-review [model]` again.\n' \
+          "${MODEL_ERROR}" | gh pr comment "${PR}" --repo "${GITHUB_REPOSITORY}" --body-file -
+
     - name: Install the reviewer's policy and tools
+      if: inputs.model-error == ''
       shell: bash
       run: |
         mkdir -p "${HOME}/.local/bin" "${HOME}/.claude"
@@ -76,22 +105,26 @@ runs:
         cp "${GITHUB_ACTION_PATH}/reviewer-policy.md" "${HOME}/.claude/CLAUDE.md"
 
     - name: Check out the pull request
+      if: inputs.model-error == ''
       uses: actions/checkout@v4
       with:
-        ref: ${{ github.event.pull_request.head.sha }}
+        ref: ${{ inputs.head-sha || github.event.pull_request.head.sha }}
         token: ${{ steps.app-token.outputs.token }}
         fetch-depth: 0
         persist-credentials: false
 
-    # Not a model that wrote the pull request, from the commits' Claude-Agent-Model trailers, see reviewer-model
+    # Not a model that wrote the pull request, from the commits' Claude-Agent-Model trailers, see reviewer-model, unless
+    # a /claude-review comment asked for one
     - name: Choose the reviewer's model
       id: model
+      if: inputs.model-error == ''
       shell: bash
       env:
         MODEL: ${{ inputs.model }}
         FALLBACK_MODELS: ${{ inputs.fallback-models }}
-        BASE: ${{ github.event.pull_request.base.sha }}
-        HEAD: ${{ github.event.pull_request.head.sha }}
+        REQUESTED_MODEL: ${{ inputs.requested-model }}
+        BASE: ${{ inputs.base-sha || github.event.pull_request.base.sha }}
+        HEAD: ${{ inputs.head-sha || github.event.pull_request.head.sha }}
       run: |
         choice="$(bash "${GITHUB_ACTION_PATH}/reviewer-model" "${BASE}" "${HEAD}")"
         echo "${choice}"
@@ -99,10 +132,13 @@ runs:
 
     - name: Run Claude
       id: claude
+      if: inputs.model-error == ''
       uses: anthropics/claude-code-action@v1
       env:
         GH_TOKEN: ${{ steps.app-token.outputs.token }}
         CLAUDE_REVIEWER_MODEL: ${{ steps.model.outputs.model }}
+        # submit-review creates it once the review is posted, the next step checks
+        CLAUDE_REVIEW_POSTED_FILE: ${{ runner.temp }}/claude-review-posted
       with:
         claude_code_oauth_token: ${{ steps.oauth.outputs.token }}
         github_token: ${{ steps.app-token.outputs.token }}
@@ -112,9 +148,31 @@ runs:
         prompt: |
           Review pull request #${{ inputs.pr-number }} in ${{ github.repository }}, following the policy in your user
           instructions, and post your review with submit-review.
-        # Read-only: the repository's files, the pull request, and the review file. No cluster, no edits, no gh api
+        # Read-only: the repository's files. Write(//tmp/review.json): a leading // is an absolute path in Claude Code's
+        # permission rules, a single / is relative to the project, so the review file in /tmp was denied and no review
+        # was ever posted, issue #235, the pull request, and the review file. No cluster, no edits, no gh api
         claude_args: >-
           --max-turns ${{ inputs.max-turns }}
           --model ${{ steps.model.outputs.model }}
-          --allowedTools "Read,Glob,Grep,LS,TodoWrite,Write(/tmp/review.json),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(gh issue view:*),Bash(pr-review-comments:*),Bash(submit-review:*),Bash(git log:*),Bash(git show:*),Bash(git diff:*),Bash(git status:*),Bash(jq:*),Bash(yq:*),Bash(cat:*),Bash(ls:*),Bash(grep:*),Bash(head:*),Bash(tail:*),Bash(wc:*),Bash(helm lint:*),Bash(helm template:*)"
+          --allowedTools "Read,Glob,Grep,LS,TodoWrite,Write(//tmp/review.json),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(gh issue view:*),Bash(pr-review-comments:*),Bash(submit-review:*),Bash(git log:*),Bash(git show:*),Bash(git diff:*),Bash(git status:*),Bash(jq:*),Bash(yq:*),Bash(cat:*),Bash(ls:*),Bash(grep:*),Bash(head:*),Bash(tail:*),Bash(wc:*),Bash(helm lint:*),Bash(helm template:*)"
           --disallowedTools "Bash(gh api:*),Bash(gh pr review:*),Bash(gh pr merge:*),Bash(gh pr comment:*),Bash(env:*),Bash(printenv:*)"
+
+    # Issue #235: a run that posts nothing fails, and says so on the pull request, rather than passing unnoticed
+    - name: Check the review was posted
+      if: inputs.model-error == '' && !cancelled()
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        PR: ${{ inputs.pr-number }}
+        POSTED: ${{ runner.temp }}/claude-review-posted
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        if [[ -f "${POSTED}" ]]; then
+          echo "The review was posted"
+          exit 0
+        fi
+        echo "::error::The Claude reviewer didn't post a review, see the Run Claude step"
+        printf 'The Claude reviewer ran but didn'"'"'t post a review, see [its run](%s). Comment `/claude-review` to try again.\n' \
+          "${RUN_URL}" | gh pr comment "${PR}" --repo "${GITHUB_REPOSITORY}" --body-file - ||
+          echo "::warning::Couldn't comment on #${PR}"
+        exit 1

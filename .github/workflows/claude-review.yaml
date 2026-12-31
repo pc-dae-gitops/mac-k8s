@@ -1,11 +1,18 @@
 # The Claude reviewer, see the Claude reviewer section of pc-dae-gitops/mac-k8s's README. Reviews every commit to a pull
 # request labelled claude, or opened by the Claude agent, with a different model, and its review starts the agent to
-# reassess its own pull request
+# reassess its own pull request. A human's approval cancels a review in progress, and a "/claude-review [model]"
+# comment asks for another review, issue #235
 name: Claude reviewer
 
 on:
   pull_request:
     types: [opened, reopened, synchronize, labeled]
+  # Only approvals, which cancel the review in progress, the cancel job
+  pull_request_review:
+    types: [submitted]
+  # Only /claude-review comments on pull requests, the authorise job's condition
+  issue_comment:
+    types: [created]
 
 permissions:
   contents: read

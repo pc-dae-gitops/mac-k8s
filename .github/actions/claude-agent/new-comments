@@ -32,10 +32,11 @@ checked="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 # Everything after $since not by a bot, as {at, by, kind, url, body}, and the Claude reviewer's reviews and the agents'
 # reports, posted by the agents' App with a marker, which start the agent too, and the orchestration server's requests
-# to pause, issue #204
+# to pause, issue #204. Not /claude-review comments, which ask the Claude reviewer for a review, issue #235
 # shellcheck disable=SC2016 # jq's variables
 filter='.[] | select((.user.login != $bot and .user.type != "Bot") or ((.body // "") | contains("<!-- claude-reviewer -->"))
-  or ((.body // "") | startswith("<!-- claude-agent-report")) or ((.body // "") | startswith("<!-- claude-orchestrator: pause")))'
+  or ((.body // "") | startswith("<!-- claude-agent-report")) or ((.body // "") | startswith("<!-- claude-orchestrator: pause")))
+  | select((.body // "") | startswith("/claude-review") | not)'
 {
   gh api --paginate "repos/${repo}/issues/${number}/comments?since=${since}&per_page=100" |
     jq -c --arg bot "${bot}" "${filter} | {at: .created_at, by: .user.login, kind: \"comment\", url: .html_url, body}"

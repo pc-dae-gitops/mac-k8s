@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+
+# Decides whether the Claude reviewer reviews a pull request, for claude-reviewer.yaml's authorise job, issue #235, and
+# finds the commits and model to review with:
+# - a pull_request event, an automatic review: from someone who can write to the repository or the agent's App, under
+#   MAX_ROUNDS reviews, and not when a human has already approved the head commit, as the review would come too late
+# - an issue_comment event, a review someone asked for with a "/claude-review [model]" first line on the pull request:
+#   from someone who can write or the agent's App, whatever the approvals. A human's request isn't limited by
+#   MAX_ROUNDS, the agent's is, so the agent and reviewer can't loop. The model is one of MODELS' names, e.g. sonnet,
+#   or a claude-* model id, none for the reviewer's usual choice, see reviewer-model
+# Only open pull requests from a branch of the repository itself, a fork's can't use the secrets or the runners.
+# usage: review-request
+# Environment: GITHUB_REPOSITORY, GH_TOKEN, GITHUB_OUTPUT, EVENT (pull_request or issue_comment), ACTOR, AGENT_BOT,
+# PR, the pull request's number, COMMENT_BODY, the comment, MAX_ROUNDS, MODELS, name=model-id pairs separated by spaces.
+# Writes to GITHUB_OUTPUT:
+#   allowed=true|false
+#   head-sha=<the pull request's head commit>, base-sha=<its base commit>
+#   requested-model=<the model asked for, or empty>
+#   model-error=<why the model asked for can't be used, or empty>
+
+set -euo pipefail
+
+repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is not set}"
+out="${GITHUB_OUTPUT:?GITHUB_OUTPUT is not set}"
+pr="${PR:?PR is not set}"
+event="${EVENT:?EVENT is not set}"
+actor="${ACTOR:?ACTOR is not set}"
+max_rounds="${MAX_ROUNDS:-4}"
+
+function result() { # <allowed> <why> [head] [base] [requested model] [model error]
+    echo "${actor}: $2, allowed: $1"
+    {
+        echo "allowed=$1"
+        echo "head-sha=${3:-}"
+        echo "base-sha=${4:-}"
+        echo "requested-model=${5:-}"
+        echo "model-error=${6:-}"
+    } >> "${out}"
+    exit 0
+}
+
+[[ "${pr}" =~ ^[0-9]+$ ]] || result false "${pr} isn't a pull request number"
+
+requested=""
+model_error=""
+if [[ "${event}" == "issue_comment" ]]; then
+    # The first line: /claude-review, then an optional model, nothing else
+    first="$(head -n 1 <<< "${COMMENT_BODY:-}" | tr -d '\r')"
+    read -r command name extra <<< "${first}" || true
+    [[ "${command:-}" == "/claude-review" ]] || result false "the comment isn't a /claude-review request"
+    [[ -z "${extra:-}" ]] || result false "the /claude-review line has more than a model after it"
+    if [[ -n "${name:-}" ]]; then
+        for pair in ${MODELS:-}; do
+            if [[ "${pair%%=*}" == "${name,,}" ]]; then
+                requested="${pair#*=}"
+                break
+            fi
+        done
+        if [[ -z "${requested}" ]]; then
+            if [[ "${name}" =~ ^claude-[a-z0-9][a-z0-9.-]{0,60}$ ]]; then
+                requested="${name}"
+            else
+                shown="that model"
+                [[ "${name}" =~ ^[A-Za-z0-9._:-]{1,64}$ ]] && shown="\`${name}\`"
+                names="$(for pair in ${MODELS:-}; do printf "\`%s\` " "${pair%%=*}"; done)"
+                model_error="${shown} isn't a model the reviewer knows, use one of ${names:-}or a \`claude-\` model id"
+            fi
+        fi
+    fi
+elif [[ "${event}" != "pull_request" ]]; then
+    result false "a ${event} event doesn't start a review"
+fi
+
+if [[ "${actor}" == "${AGENT_BOT:-}" ]]; then
+    who=agent
+elif permission="$(gh api "repos/${repo}/collaborators/${actor}/permission" --jq .permission)"; then
+    case "${permission}" in
+        admin | maintain | write) who=human ;;
+        *) result false "can't write to ${repo}" ;;
+    esac
+else
+    echo "::warning::Could not get ${actor}'s permission on ${repo}"
+    result false "permission unknown"
+fi
+
+if ! pull="$(gh api "repos/${repo}/pulls/${pr}" \
+    --jq '[.state, .head.sha, .base.sha, (.head.repo.full_name // "")] | join(" ")')"; then
+    result false "couldn't read pull request #${pr}"
+fi
+read -r state head base head_repo <<< "${pull}"
+[[ "${state}" == "open" ]] || result false "pull request #${pr} is ${state}"
+[[ "${head_repo,,}" == "${repo,,}" ]] || result false "pull request #${pr} is from ${head_repo:-a deleted repository}"
+
+if [[ "${event}" == "pull_request" ]]; then
+    # Each human's latest review that approves or not, comments don't change it: an approval of the head commit stands
+    approved="$(gh api --paginate "repos/${repo}/pulls/${pr}/reviews" \
+        --jq '.[] | select(.user.type != "Bot" and .state != "COMMENTED") | "\(.user.login) \(.state) \(.commit_id)"' |
+        awk '{latest[$1] = $2 " " $3} END {for (u in latest) print u, latest[u]}' |
+        awk -v head="${head}" '$2 == "APPROVED" && $3 == head {print $1}' | sort | tr '\n' ' ')"
+    [[ -z "${approved}" ]] || result false "${head:0:7} is already approved, by ${approved% }, too late to review"
+fi
+
+if [[ "${event}" == "pull_request" || "${who}" == "agent" ]]; then
+    # The reviews and clean-review comments the reviewer has posted, they carry its marker
+    rounds="$({
+        gh api --paginate "repos/${repo}/pulls/${pr}/reviews" --jq '.[].body // ""'
+        gh api --paginate "repos/${repo}/issues/${pr}/comments" --jq '.[].body // ""'
+    } | grep -c '<!-- claude-reviewer -->' || true)"
+    [[ "${rounds}" -lt "${max_rounds}" ]] || result false "${rounds} of ${max_rounds} reviews already"
+fi
+
+result true "${who}, ${event}" "${head}" "${base}" "${requested}" "${model_error}"

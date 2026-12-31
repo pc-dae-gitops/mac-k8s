@@ -10,7 +10,8 @@
 # resources/target-deploy.yaml and local-cluster/targets/tofu-controller, which bin/test/tofu-controller-deploy-test.sh
 # checks), workflows
 # (.github/workflows, .github/actions, .github/actionlint.yaml and bin/ci-runs-on, the runs-on test), claude_actions (.github/actions and
-# .github/workflows/claude-agent.yaml, whose authorise step it tests) and
+# .github/workflows/claude-agent.yaml, whose authorise step it tests, and claude-review.yaml and claude-reviewer.yaml, the
+# Claude reviewer's, issue #235) and
 # ci_scripts (bin/ci-*.sh and .github/merge-components.json, the orchestration server's components, which
 # bin/ci-merge-components.sh checks are these groups, issue #189) and alert_issues (the alert issues action and workflow,
 # the agent workflow, whose alert queue settings it checks, alerts/, and
@@ -67,7 +68,7 @@ echo "arc_runners_chart=$(check '^(local-cluster/apps/arc-runners/|resources/clu
 echo "arc_runner_image=$(check '^images/arc-runner/')"
 echo "kind=$(check '^(bin/kind-cluster\.sh|bin/setup\.sh|bin/envs\.sh|bin/lib\.sh|bin/registry-gc\.sh|bin/mac-cleanup\.sh|bin/deploy-apps\.sh|bin/aws-creds\.sh|bin/runner-prefix\.sh|bin/eks-teardown\.sh|bin/eks-target\.sh|bin/sync\.sh|bin/test/|resources/kind|resources/(tofu-controller|target)-deploy\.yaml$|local-cluster/targets/tofu-controller/|local-cluster/core/charts/k8s/kind-storage/files/)')"
 echo "workflows=$(check '^(\.github/(workflows/|actions/|actionlint\.yaml$)|bin/ci-runs-on/)')"
-echo "claude_actions=$(check '^(\.github/actions/|\.github/workflows/claude(-agent)?\.yaml$)')"
+echo "claude_actions=$(check '^(\.github/actions/|\.github/workflows/claude(-agent|-review|-reviewer)?\.yaml$)')"
 echo "ci_scripts=${ci}"
 echo "alert_issues=$(check '^(\.github/actions/alert-issues/|local-cluster/templates/namespace/|\.github/workflows/(alert-issues|claude-agent)\.yaml$|alerts/|bin/secrets\.sh$|bin/lib\.sh$|local-cluster/release\.yaml$|resources/cluster-config\.yaml$|resources/flux\.yaml$|resources/[^/]*-ks\.yaml$|local-cluster/resourcesets/apps\.yaml$|local-cluster/core/charts/crc/release\.yaml$)')"
 echo "terraform=$(check '^(terraform/|local-cluster/targets/eks/infra/|resources/eks-config\.yaml$)')"
