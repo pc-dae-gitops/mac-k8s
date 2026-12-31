@@ -99,6 +99,8 @@ jobs:
         run: bin/test/kind-extras-metrics-test.sh
       - name: Test setup.sh without --target
         run: bin/test/setup-target-test.sh
+      - name: Test setup.sh's tofu-controller.yaml, with and without a target or apps with infra
+        run: bin/test/tofu-controller-deploy-test.sh
       - name: Test setup.sh runs the scripts in its own bin, not an older copy on PATH
         run: bin/test/setup-sibling-scripts-test.sh
       - name: Test lib.sh's add_to_path, with and without --top

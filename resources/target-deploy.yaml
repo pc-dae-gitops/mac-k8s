@@ -1,24 +1,9 @@
 # Flux Kustomizations that create a target cluster, rendered to local-cluster/flux/target-deploy.yaml in the cluster
 # repository by setup.sh --target <type>, with TARGET_TYPE set to the target type. tofu-controller creates the target
 # cluster from the Terraform object in local-cluster/targets/<type>/infra, using the settings in the target-config
-# ConfigMap, rendered to local-cluster/flux/<type>-config.yaml from resources/<type>-config.yaml
-apiVersion: kustomize.toolkit.fluxcd.io/v1
-kind: Kustomization
-metadata:
-  name: tofu-controller
-  namespace: flux-system
-  labels:
-    commit-status: config
-spec:
-  interval: 5m0s
-  retryInterval: 30s
-  timeout: 5m
-  path: ./local-cluster/targets/tofu-controller
-  prune: true
-  wait: true
-  sourceRef:
-    kind: GitRepository
-    name: mac-k8s-config
+# ConfigMap, rendered to local-cluster/flux/<type>-config.yaml from resources/<type>-config.yaml. The tofu-controller
+# Kustomization isn't here, setup.sh renders it to local-cluster/flux/tofu-controller.yaml from
+# resources/tofu-controller-deploy.yaml, so a cluster without a target can have it for its apps' infra too
 ---
 # The target's credentials, used by the Terraform runner pods. Ready once External Secrets has created the secret from
 # Vault, i.e. after bin/aws-creds.sh has written them, so the runner pods don't start without them

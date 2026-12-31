@@ -1,5 +1,6 @@
 # tofu-controller, reconciles the Terraform objects that create target clusters, see ../<target type>/infra
-# Deployed by the tofu-controller Kustomization, which setup.sh --target renders from resources/target-deploy.yaml
+# Deployed by the tofu-controller Kustomization, which setup.sh renders from resources/tofu-controller-deploy.yaml when
+# the cluster has a target or apps with infra, and by the EKS core, local-cluster/core/charts/eks
 apiVersion: source.toolkit.fluxcd.io/v1
 kind: HelmRepository
 metadata:

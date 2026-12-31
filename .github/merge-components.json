@@ -3,7 +3,7 @@
     "ci_scripts": "^(bin/ci-[^/]*\\.sh|\\.github/workflows/ci\\.yaml|\\.github/merge-components\\.json)$",
     "arc_runners_chart": "^(local-cluster/apps/arc-runners/|resources/cluster-config\\.yaml$)",
     "arc_runner_image": "^images/arc-runner/",
-    "kind": "^(bin/kind-cluster\\.sh|bin/setup\\.sh|bin/envs\\.sh|bin/lib\\.sh|bin/registry-gc\\.sh|bin/mac-cleanup\\.sh|bin/deploy-apps\\.sh|bin/aws-creds\\.sh|bin/runner-prefix\\.sh|bin/eks-teardown\\.sh|bin/eks-target\\.sh|bin/sync\\.sh|bin/test/|resources/kind|local-cluster/core/charts/k8s/kind-storage/files/)",
+    "kind": "^(bin/kind-cluster\\.sh|bin/setup\\.sh|bin/envs\\.sh|bin/lib\\.sh|bin/registry-gc\\.sh|bin/mac-cleanup\\.sh|bin/deploy-apps\\.sh|bin/aws-creds\\.sh|bin/runner-prefix\\.sh|bin/eks-teardown\\.sh|bin/eks-target\\.sh|bin/sync\\.sh|bin/test/|resources/kind|resources/(tofu-controller|target)-deploy\\.yaml$|local-cluster/targets/tofu-controller/|local-cluster/core/charts/k8s/kind-storage/files/)",
     "workflows": "^(\\.github/(workflows/|actions/|actionlint\\.yaml$)|bin/ci-runs-on/)",
     "claude_actions": "^(\\.github/actions/|\\.github/workflows/claude(-agent)?\\.yaml$)",
     "alert_issues": "^(\\.github/actions/alert-issues/|local-cluster/templates/namespace/|\\.github/workflows/(alert-issues|claude-agent)\\.yaml$|alerts/|bin/secrets\\.sh$|bin/lib\\.sh$|local-cluster/release\\.yaml$|resources/cluster-config\\.yaml$|resources/flux\\.yaml$|resources/[^/]*-ks\\.yaml$|local-cluster/resourcesets/apps\\.yaml$|local-cluster/core/charts/crc/release\\.yaml$)",
