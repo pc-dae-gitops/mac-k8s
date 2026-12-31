@@ -508,6 +508,149 @@ def test_delete_custom_resources_a_refused_delete_is_reported(env):
     assert "victoria-metrics/rules: deleted" in answer["message"]
 
 
+# --- delete-orphaned, issue #242
+
+PUSH = "/apis/external-secrets.io/v1alpha1/namespaces/grafana/pushsecrets/claude-grafana-viewer-token"
+GRAFANA_HR = "/apis/helm.toolkit.fluxcd.io/v2/namespaces/grafana/helmreleases/grafana"
+HELM_LABELS = {"helm.toolkit.fluxcd.io/name": "grafana", "helm.toolkit.fluxcd.io/namespace": "grafana"}
+
+
+def put_push_secret(env, deletion_policy="None", labels=None, owners=None):
+    spec = {"secretStoreRefs": [{"kind": "SecretStore", "name": "vault"}]}
+    if deletion_policy is not None:
+        spec["deletionPolicy"] = deletion_policy
+    env.kube.put(PUSH, obj("PushSecret", "grafana", "claude-grafana-viewer-token",
+                           labels=HELM_LABELS if labels is None else labels, owners=owners, spec=spec))
+
+
+@pytest.mark.parametrize("deletion_policy", ["None", None, ""])
+def test_delete_orphaned_push_secret(env, deletion_policy):
+    put_push_secret(env, deletion_policy)
+    status, answer = env.act("delete-orphaned", "PushSecret", "grafana", "claude-grafana-viewer-token",
+                             reason="Helm left the hook behind when grafana was removed")
+    assert status == 200, answer
+    assert answer["message"] == ("Deleted the orphaned PushSecret grafana/claude-grafana-viewer-token:\n"
+                                 "- HelmRelease grafana/grafana, which applied it, no longer exists")
+    assert patches(env.kube) == [("DELETE", PUSH, {"apiVersion": "v1", "kind": "DeleteOptions",
+                                                   "preconditions": {"uid": "uid-PushSecret-claude-grafana-viewer-token"},
+                                                   "propagationPolicy": "Background"})]
+    assert ("GET", GRAFANA_HR) in [(m, p) for m, p, _, _ in env.kube.requests]
+    notice = env.github.comments()[0]
+    assert "**delete-orphaned** `PushSecret grafana/claude-grafana-viewer-token`" in notice
+    assert "no longer exists" in notice
+
+
+def test_delete_orphaned_whose_helmrelease_still_exists_is_409(env):
+    put_push_secret(env)
+    env.kube.put(GRAFANA_HR, obj("HelmRelease", "grafana", "grafana"))
+    status, answer = env.act("delete-orphaned", "PushSecret", "grafana", "claude-grafana-viewer-token")
+    assert status == 409 and "HelmRelease grafana/grafana, which applied" in answer["message"], answer
+    assert "still exists" in answer["message"]
+    assert patches(env.kube) == [] and env.github.comments() == []
+
+
+@pytest.mark.parametrize("deletion_policy", ["Delete", "Whatever"])
+def test_delete_orphaned_push_secret_that_would_delete_the_value_is_403(env, deletion_policy):
+    put_push_secret(env, deletion_policy)
+    status, answer = env.act("delete-orphaned", "PushSecret", "grafana", "claude-grafana-viewer-token")
+    assert status == 403 and f"spec.deletionPolicy {deletion_policy}" in answer["message"], answer
+    assert patches(env.kube) == [] and env.github.comments() == []
+
+
+def test_delete_orphaned_without_flux_labels_is_403(env):
+    put_push_secret(env, labels={"app": "grafana"})
+    status, answer = env.act("delete-orphaned", "PushSecret", "grafana", "claude-grafana-viewer-token")
+    assert status == 403 and "no Flux" in answer["message"], answer
+    assert patches(env.kube) == []
+
+
+def test_delete_orphaned_with_an_owner_is_403(env):
+    put_push_secret(env, owners=[{"kind": "Thing", "name": "x", "controller": True}])
+    status, answer = env.act("delete-orphaned", "PushSecret", "grafana", "claude-grafana-viewer-token")
+    assert status == 403 and "owner references" in answer["message"], answer
+    assert patches(env.kube) == []
+
+
+def test_delete_orphaned_with_bad_flux_labels_is_403(env):
+    put_push_secret(env, labels={"helm.toolkit.fluxcd.io/name": "../x"})
+    status, answer = env.act("delete-orphaned", "PushSecret", "grafana", "claude-grafana-viewer-token")
+    assert status == 403 and "don't name a HelmRelease" in answer["message"], answer
+    assert [r for r in env.kube.requests if "helmreleases" in r[1]] == []
+
+
+def test_delete_orphaned_job_needs_every_owner_gone(env):
+    # The Job's kustomize.toolkit.fluxcd.io/name label names the voters Kustomization in its own namespace
+    status, answer = env.act("delete-orphaned", "Job", "voters", "migrate")
+    assert status == 409 and "Kustomization voters/voters" in answer["message"], answer
+    del env.kube.objects[KS]
+    env.now[0] += 120
+    status, answer = env.act("delete-orphaned", "Job", "voters", "migrate")
+    assert status == 200, answer
+    assert JOB not in env.kube.objects
+    # Helm and Kustomize labels both: both must be gone
+    labels = {"kustomize.toolkit.fluxcd.io/name": "apps", "kustomize.toolkit.fluxcd.io/namespace": "voters",
+              **HELM_LABELS}
+    path = "/apis/batch/v1/namespaces/voters/jobs/hook"
+    env.kube.put(path, obj("Job", "voters", "hook", labels=labels))
+    env.kube.put(GRAFANA_HR, obj("HelmRelease", "grafana", "grafana"))
+    status, answer = env.act("delete-orphaned", "Job", "voters", "hook")
+    assert status == 409 and "HelmRelease grafana/grafana" in answer["message"], answer
+    assert path in env.kube.objects
+
+
+def test_delete_orphaned_when_the_owner_cant_be_read_is_502(env):
+    put_push_secret(env)
+    env.kube.fail[("GET", GRAFANA_HR)] = 403
+    status, answer = env.act("delete-orphaned", "PushSecret", "grafana", "claude-grafana-viewer-token")
+    assert status == 502 and "couldn't check" in answer["message"], answer
+    assert patches(env.kube) == []
+
+
+def test_delete_orphaned_in_a_dry_run(tmp_path):
+    e = Env(tmp_path, {"dryRun": True})
+    try:
+        put_push_secret(e)
+        status, answer = e.act("delete-orphaned", "PushSecret", "grafana", "claude-grafana-viewer-token")
+        assert status == 200 and answer["dryRun"] is True, answer
+        assert answer["message"].startswith("Dry run: would have deleted the orphaned PushSecret")
+        assert patches(e.kube) == [] and PUSH in e.kube.objects
+    finally:
+        e.server.shutdown()
+
+
+@pytest.mark.parametrize("namespace", ["flux-system", "external-secrets", "claude-orchestrator"])
+def test_delete_orphaned_in_a_denied_namespace_is_403(env, namespace):
+    status, _ = env.act("delete-orphaned", "PushSecret", namespace, "x")
+    assert status == 403
+    assert patches(env.kube) == []
+
+
+def test_delete_orphaned_of_a_live_object_being_deleted_is_409(env):
+    put_push_secret(env)
+    env.kube.objects[PUSH]["metadata"]["deletionTimestamp"] = "2026-12-26T11:00:00Z"
+    assert env.act("delete-orphaned", "PushSecret", "grafana", "claude-grafana-viewer-token")[0] == 409
+
+
+@pytest.mark.parametrize("creation_policy, want", [("Orphan", 200), ("Merge", 200), ("Owner", 403), (None, 403)])
+def test_delete_orphaned_external_secret_only_when_its_secret_stays(tmp_path, creation_policy, want):
+    allowed = {verb: list(kinds) for verb, kinds in DEFAULT_ALLOWED.items()}
+    allowed["delete-orphaned"].append("ExternalSecret")
+    e = Env(tmp_path, {"kinds": {"ExternalSecret": {"api": "/apis/external-secrets.io/v1", "plural": "externalsecrets",
+                                                    "aliases": ["es"]}},
+                       "allowed": allowed})
+    try:
+        target = {"creationPolicy": creation_policy} if creation_policy else {}
+        path = "/apis/external-secrets.io/v1/namespaces/grafana/externalsecrets/creds"
+        e.kube.put(path, obj("ExternalSecret", "grafana", "creds", labels=HELM_LABELS, spec={"target": target}))
+        status, answer = e.act("delete-orphaned", "es", "grafana", "creds")
+        assert status == want, answer
+        assert (path in e.kube.objects) == (want != 200)
+        if want == 403:
+            assert "owns its Secret" in answer["message"]
+    finally:
+        e.server.shutdown()
+
+
 def test_uninstall_without_hooks_of_a_live_helmrelease_is_409(env):
     stuck_hr(env, deleting=False)
     status, answer = env.act("uninstall-without-hooks", "HelmRelease", "victoria-metrics", "upstream")
@@ -542,6 +685,7 @@ def test_other_actions_on_a_helmrelease_being_deleted_are_409(env):
     ("suspend", "GitRepository"), ("reconcile", "Deployment"),
     ("uninstall-without-hooks", "Kustomization"), ("uninstall-without-hooks", "Deployment"),
     ("delete-custom-resources", "Kustomization"), ("delete-custom-resources", "VMSingle"),
+    ("delete-orphaned", "Deployment"), ("delete-orphaned", "HelmRelease"), ("delete-orphaned", "Secret"),
 ])
 def test_refused_kinds_are_400(env, action, kind):
     status, answer = env.act(action, kind, "voters", "x")
@@ -909,6 +1053,8 @@ def test_a_new_flux_kind_can_be_suspended_and_is_reminded_about(tmp_path):
     ({"suspend": ["StatefulSet"]}, "only for a Flux object"),
     ({"delete": ["Kustomization"]}, "delete is never"),
     ({"delete": ["HelmRelease"]}, "delete is never"),
+    ({"delete-orphaned": ["HelmRelease"]}, "delete-orphaned is never"),
+    ({"delete-orphaned": ["Kustomization"]}, "delete-orphaned is never"),
     ({"annotate": ["Deployment"]}, "isn't a built-in verb"),
     ({"patch": ["Deployment"]}, "isn't a built-in verb"),
     ({"delete": ["Widget"]}, "isn't in actions.kinds"),
@@ -928,6 +1074,11 @@ def test_invalid_allowed_fails_at_startup(allowed, message):
      {"delete": ["PersistentVolumeClaim"]}, "delete is never"),
     ({"Role": {"api": "/apis/rbac.authorization.k8s.io/v1", "plural": "roles"}}, {"delete": ["Role"]},
      "delete is never"),
+    ({"Secret": {"api": "/api/v1", "plural": "secrets"}}, {"delete-orphaned": ["Secret"]}, "delete-orphaned is never"),
+    ({"Namespace": {"api": "/api/v1", "plural": "namespaces"}}, {"delete-orphaned": ["Namespace"]},
+     "delete-orphaned is never"),
+    ({"PersistentVolumeClaim": {"api": "/api/v1", "plural": "persistentvolumeclaims"}},
+     {"delete-orphaned": ["PersistentVolumeClaim"]}, "delete-orphaned is never"),
     # Renaming a kind can't widen a verb: the rule is on its group and plural
     ({"Deployment": {"api": "/apis/batch/v1", "plural": "cronjobs"}}, {"restart": ["Deployment"]}, "restart is only for"),
     ({"HelmRelease": {"api": "/apis/apps/v1", "plural": "controllerrevisions"}}, {"force": ["HelmRelease"]},

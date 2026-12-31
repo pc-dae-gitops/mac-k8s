@@ -105,6 +105,7 @@ DEFAULT_KINDS: Dict[str, Kind] = {k.kind: k for k in [
     Kind("OCIRepository", "/apis/source.toolkit.fluxcd.io/v1", "ocirepositories", ("ocirepo",)),
     Kind("HelmRepository", "/apis/source.toolkit.fluxcd.io/v1", "helmrepositories", ("helmrepo",)),
     Kind("HelmChart", "/apis/source.toolkit.fluxcd.io/v1", "helmcharts", ("hc",)),
+    Kind("PushSecret", "/apis/external-secrets.io/v1alpha1", "pushsecrets", ()),
 ]}
 
 # The built-in verbs, and the kinds each is on for by default, today's behaviour. config.actions.allowed chooses which
@@ -118,6 +119,9 @@ DEFAULT_ALLOWED: Dict[str, Tuple[str, ...]] = {
     "resume": ("Kustomization", "HelmRelease"),
     "uninstall-without-hooks": ("HelmRelease",),
     "delete-custom-resources": ("HelmRelease",),
+    # Issue #242: an object a removed HelmRelease or Kustomization left behind, e.g. a Helm hook, which Helm doesn't
+    # delete on uninstall
+    "delete-orphaned": ("PushSecret", "Job"),
 }
 VERBS = tuple(DEFAULT_ALLOWED)
 
@@ -139,9 +143,9 @@ def valid_for(verb: str, kind: Kind) -> Optional[str]:
         if group == "apps" and plural in ("deployments", "statefulsets", "daemonsets"):
             return None
         return "restart is only for a Deployment, StatefulSet or DaemonSet, apps/v1, whose pod template it annotates"
-    if verb == "delete":
+    if verb in ("delete", "delete-orphaned"):
         if kind.resource in UNDELETABLE or group in UNDELETABLE_GROUPS or FLUX_GROUP.match(group):
-            return ("delete is never for a Secret, ConfigMap, PVC, PV, Namespace, ServiceAccount, RBAC, admission, "
+            return (f"{verb} is never for a Secret, ConfigMap, PVC, PV, Namespace, ServiceAccount, RBAC, admission, "
                     "storage or policy object, or a Flux object, whose deletion prunes what it manages")
         return None
     if verb in ("reconcile", "suspend", "resume"):

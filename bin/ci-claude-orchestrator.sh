@@ -7,7 +7,8 @@
 # session store, so the two agree on the API, and the agent's recovery actions client, cluster-action, against its
 # actions API, issue #136. Checks the chart's actions RBAC grants only the actions' verbs, that the chart's
 # config.actions.kinds and allowed defaults are the server's, that the RBAC and admission policy follow a custom
-# allowed, and that the chart and the server both refuse an invalid one, issue #166, that config.json leaves out the
+# allowed, and that the chart and the server both refuse an invalid one, issue #166, that delete-orphaned grants only
+# get and delete on its kinds and its own admission rule, issue #242, that config.json leaves out the
 # default kinds and allowed and that every earlier release from 0.8.0 loads it, bin/ci-claude-orchestrator-compat.sh,
 # and its test, issue #183, and runs
 # bin/test/claude-orchestrator-admission-test.sh, which checks the RBAC and admission policy against a real API server.
@@ -16,7 +17,7 @@
 # and that the chart's default imageTag is latest, which the configuration repositories override, issue #153.
 # Installs hadolint and kubeconform with bin/ci-tools.sh. Needs python3, helm, yq and jq.
 # Usage: bin/ci-claude-orchestrator.sh [<base commit> [<head commit>]]
-# Version: 1.9
+# Version: 1.10
 
 set -euo pipefail
 
@@ -254,14 +255,21 @@ rules="$(yq '[.[] | select(.apiGroups | any_c(test("^\\*$")) | not)]' <<< "${rul
 [[ "$(yq '[.[] | (.apiGroups[], .resources[], .verbs[]) | select(test("\*"))] | length' <<< "${rules}")" == 0 ]] ||
     fail "the actions ClusterRole has a wildcard"
 [[ "$(yq '[.[].resources[]] | sort | join(",")' <<< "${rules}")" == \
-    "daemonsets,deployments,gitrepositories,helmcharts,helmreleases,helmrepositories,jobs,kustomizations,ocirepositories,pods,replicasets,services,statefulsets" ]] ||
+    "daemonsets,deployments,gitrepositories,helmcharts,helmreleases,helmrepositories,jobs,kustomizations,ocirepositories,pods,pushsecrets,replicasets,services,statefulsets" ]] ||
     fail "the actions ClusterRole grants resources other than the actions' kinds"
 [[ "$(yq '[.[] | select(.verbs[] == "patch") | .resources[]] | sort | join(",")' <<< "${rules}")" == \
     "daemonsets,deployments,gitrepositories,helmcharts,helmreleases,helmrepositories,kustomizations,ocirepositories,statefulsets" ]] ||
     fail "the actions ClusterRole can patch something other than workloads and Flux objects"
 [[ "$(yq '[.[] | select(.verbs[] == "delete") | .resources[]] | sort | join(",")' <<< "${rules}")" == \
-    "daemonsets,deployments,jobs,pods,replicasets,services,statefulsets" ]] ||
-    fail "the actions ClusterRole can delete something other than what a controller or Flux recreates"
+    "daemonsets,deployments,jobs,pods,pushsecrets,replicasets,services,statefulsets" ]] ||
+    fail "the actions ClusterRole can delete something other than what a controller or Flux recreates, or delete-orphaned's kinds"
+# delete-orphaned, issue #242: get and delete on a PushSecret, nothing else, and its orphan rule on its kinds only
+[[ "$(yq -o json -I 0 '[.[] | select(.resources[] == "pushsecrets")]' <<< "${rules}")" == \
+    '[{"apiGroups":["external-secrets.io"],"resources":["pushsecrets"],"verbs":["delete","get"]}]' ]] ||
+    fail "the actions ClusterRole doesn't grant delete-orphaned exactly get and delete on PushSecrets"
+[[ "$(yq 'select(.kind == "ValidatingAdmissionPolicy") | .spec.variables[] | select(.name == "orphan") | .expression' "${work}/actions.yaml")" == \
+    "variables.resource in ['batch/jobs', 'external-secrets.io/pushsecrets'] &&"* ]] ||
+    fail "the admission policy's delete-orphaned rule isn't for its default kinds, Job and PushSecret"
 [[ "$(yq 'select(.kind == "ValidatingAdmissionPolicy") | .spec.validations[2].expression' "${work}/actions.yaml")" == \
     *"'claude-orchestrator', 'claude-pc-dae-gitops-mac-k8s', 'claude-pc-dae-voters-voters', 'external-secrets', 'flux-system'"* ]] ||
     fail "the admission policy doesn't deny the server's, the repositories' and the default namespaces"
@@ -316,6 +324,7 @@ config:
       resume: []
       uninstall-without-hooks: null
       delete-custom-resources: null
+      delete-orphaned: null
 VALUES
 helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator -f "${work}/repos.yaml" \
     -f "${work}/custom-actions.yaml" > "${work}/custom.yaml" || fail "helm template with a custom config.actions.allowed"
@@ -336,6 +345,8 @@ policy_vars="$(yq 'select(.kind == "ValidatingAdmissionPolicy") | .spec.variable
     fail "the admission policy's deletes don't follow allowed.delete"
 [[ "$(yq '.releaseCustomResource' <<< "${policy_vars}")" == false ]] ||
     fail "the admission policy allows delete-custom-resources' deletes that are off"
+[[ "$(yq '.orphan' <<< "${policy_vars}")" == "false &&"* ]] ||
+    fail "the admission policy allows delete-orphaned's deletes that are off"
 yq 'select(.kind == "ConfigMap" and .metadata.name == "claude-orchestrator") | .data["config.json"]' "${work}/custom.yaml" > "${work}/custom-config.json"
 (cd "${IMAGE_DIR}" && "${work}/venv/bin/python" -I -c '
 import sys
@@ -349,6 +360,8 @@ assert a.lookup("cert").resource == "cert-manager.io/certificates"
 # An invalid allowed, kinds or deniedNamespaces fails the chart, as it fails the server's startup
 for invalid in 'config.actions.allowed.force[0]=Deployment' 'config.actions.allowed.annotate[0]=Pod' \
     'config.actions.allowed.delete[0]=Widget' 'config.actions.allowed.delete[0]=Kustomization' \
+    'config.actions.allowed.delete-orphaned[0]=HelmRelease' \
+    'config.actions.kinds.Creds.api=/api/v1,config.actions.kinds.Creds.plural=secrets,config.actions.allowed.delete-orphaned[0]=Creds' \
     'config.actions.kinds.Creds.api=/api/v1,config.actions.kinds.Creds.plural=secrets,config.actions.allowed.delete[0]=Creds' \
     'config.actions.kinds.Deployment.api=/api/v1,config.actions.kinds.Deployment.plural=secrets,config.actions.allowed.delete[0]=Deployment' \
     'config.actions.kinds.Widget.api=https://example.com/x,config.actions.kinds.Widget.plural=widgets,config.actions.allowed.delete[0]=Widget' \

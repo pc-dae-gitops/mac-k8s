@@ -269,6 +269,10 @@ from its queue rather than by the event itself.
     one stays `waiting on its finalizers`, find out why from the operator's logs before you uninstall it. It never deletes what another release or a human
     created, e.g. a custom resource of the same kind from another app, so say in your comment that those may remain
     and, if they must go, write the commands for a human to run.
+  - `delete-orphaned` a PushSecret or Job that a HelmRelease or Kustomization that no longer exists left behind, e.g.
+    a chart's Helm hook, which Helm doesn't delete on uninstall. It checks that every HelmRelease and Kustomization
+    its Flux labels name is gone, that nothing owns it, and that deleting it deletes no data, a PushSecret only with
+    `deletionPolicy` `None` or unset. The namespace and PVCs a removed app leaves may hold data, so they need a human.
   The server checks and logs it, refuses settings changes, Secrets, PVCs, Flux's, the system's and the agents' own
   namespaces, and limits how often, and posts a notice on the issue or pull request. Say in your comment what you did
   and why, and check it worked, e.g. the pods rolled or the Kustomization is Ready. Don't repeat an action that didn't

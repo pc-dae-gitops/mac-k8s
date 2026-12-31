@@ -104,11 +104,11 @@ group, plural */ -}}
 {{- if not (and (eq .group "apps") (has .plural (list "deployments" "statefulsets" "daemonsets"))) -}}
 restart is only for a Deployment, StatefulSet or DaemonSet, apps/v1
 {{- end -}}
-{{- else if eq .verb "delete" -}}
+{{- else if has .verb (list "delete" "delete-orphaned") -}}
 {{- $undeletable := list "/secrets" "/configmaps" "/persistentvolumeclaims" "/persistentvolumes" "/namespaces" "/serviceaccounts" "/nodes" "/resourcequotas" "/limitranges" -}}
 {{- $groups := list "rbac.authorization.k8s.io" "admissionregistration.k8s.io" "apiextensions.k8s.io" "apiregistration.k8s.io" "authentication.k8s.io" "authorization.k8s.io" "certificates.k8s.io" "storage.k8s.io" "policy" "kyverno.io" -}}
 {{- if or (has $resource $undeletable) (has .group $groups) $flux -}}
-delete is never for a Secret, ConfigMap, PVC, PV, Namespace, ServiceAccount, RBAC, admission, storage or policy object, or a Flux object
+{{ .verb }} is never for a Secret, ConfigMap, PVC, PV, Namespace, ServiceAccount, RBAC, admission, storage or policy object, or a Flux object
 {{- end -}}
 {{- else if has .verb (list "reconcile" "suspend" "resume") -}}
 {{- if not $flux -}}
@@ -119,7 +119,7 @@ delete is never for a Secret, ConfigMap, PVC, PV, Namespace, ServiceAccount, RBA
 {{ .verb }} is only for a HelmRelease, helm.toolkit.fluxcd.io
 {{- end -}}
 {{- else -}}
-{{ .verb }} isn't a built-in verb, only restart, delete, reconcile, force, suspend, resume, uninstall-without-hooks and delete-custom-resources
+{{ .verb }} isn't a built-in verb, only restart, delete, reconcile, force, suspend, resume, uninstall-without-hooks, delete-custom-resources and delete-orphaned
 {{- end -}}
 {{- end -}}
 
@@ -155,7 +155,7 @@ unknown verb or kind, or a kind a verb isn't valid for, as the server would at s
 {{- $resource := printf "%s/%s" $group $kind.plural -}}
 {{- $resources = append $resources $resource -}}
 {{- $rule := get $rbac $resource | default (dict "group" $group "plural" $kind.plural "verbs" (list "get")) -}}
-{{- if eq $verb "delete" -}}
+{{- if has $verb (list "delete" "delete-orphaned") -}}
 {{- $_ := set $rule "verbs" (append $rule.verbs "delete") -}}
 {{- else if eq $verb "delete-custom-resources" -}}
 {{- /* Only reads the HelmRelease, its state and inventory: the deletes are the wildcard rule rbac-actions.yaml adds,
@@ -171,6 +171,15 @@ issue #163 */ -}}
 {{- end -}}
 {{- if $resources -}}
 {{- $_ := set $verbs $verb ($resources | uniq) -}}
+{{- end -}}
+{{- end -}}
+{{- if hasKey $verbs "delete-orphaned" -}}
+{{- /* delete-orphaned reads the HelmReleases and Kustomizations an object's Flux labels name, to check they are gone,
+issue #242 */ -}}
+{{- range $owner := (list (dict "group" "helm.toolkit.fluxcd.io" "plural" "helmreleases") (dict "group" "kustomize.toolkit.fluxcd.io" "plural" "kustomizations")) -}}
+{{- $resource := printf "%s/%s" $owner.group $owner.plural -}}
+{{- $rule := get $rbac $resource | default (dict "group" $owner.group "plural" $owner.plural "verbs" (list "get")) -}}
+{{- $_ := set $rbac $resource $rule -}}
 {{- end -}}
 {{- end -}}
 {{- $rules := list -}}
@@ -216,6 +225,7 @@ kinds:
   OCIRepository: {api: /apis/source.toolkit.fluxcd.io/v1, plural: ocirepositories, aliases: [ocirepo]}
   HelmRepository: {api: /apis/source.toolkit.fluxcd.io/v1, plural: helmrepositories, aliases: [helmrepo]}
   HelmChart: {api: /apis/source.toolkit.fluxcd.io/v1, plural: helmcharts, aliases: [hc]}
+  PushSecret: {api: /apis/external-secrets.io/v1alpha1, plural: pushsecrets, aliases: []}
 allowed:
   restart: [Deployment, StatefulSet, DaemonSet]
   delete: [Pod, Job, ReplicaSet, Deployment, StatefulSet, DaemonSet, Service]
@@ -225,4 +235,5 @@ allowed:
   resume: [Kustomization, HelmRelease]
   uninstall-without-hooks: [HelmRelease]
   delete-custom-resources: [HelmRelease]
+  delete-orphaned: [PushSecret, Job]
 {{- end -}}
