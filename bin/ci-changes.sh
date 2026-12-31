@@ -23,7 +23,8 @@
 # eks Terraform object and its variables, local-cluster/targets/eks/infra and resources/eks-config.yaml.
 # commit_status is Flux's github commit status Providers and their credentials, bin/ci-commit-status.sh: their manifests,
 # local-cluster/bases/flux/alerts.yaml, local-cluster/templates/namespace and local-cluster/resourcesets/apps.yaml, the
-# script that writes their Vault key, bin/secrets.sh, its Vault policies, bin/lib.sh, and bin/test/eso-template.
+# script that writes their Vault key, bin/secrets.sh, its Vault policies, bin/lib.sh, and bin/test/eso-template. It also
+# checks bin/secrets.sh writes the Flux image automation App's github-image-automation key and Flux's policy reads it.
 # helm_release_wait is the app HelmReleases' disableWait and the FluxInstance's size, bin/ci-helm-release-wait.sh: the
 # apps ResourceSet, local-cluster/resourcesets/apps.yaml, its HelmRelease templates, local-cluster/templates/helm-release*,
 # and resources/flux-instance.yaml.

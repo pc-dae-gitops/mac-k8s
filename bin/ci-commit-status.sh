@@ -17,9 +17,13 @@
 # - builds it again with the app's deploy-apps.sh pre-deploy and post-deploy scripts, deploy, and checks its objects
 #   are unchanged, the ResourceSet ignores them, comparing both builds sorted into a canonical order, as flux-operator
 #   doesn't always output the objects in the same order, and checks the build in reverse order sorts the same way
+# - runs bin/secrets.sh's Flux image automation App block with a stub vault, and checks it writes
+#   github-image-automation, with the App's ID, key and GITHUB_MGMT_ORG as the owner, from stdin and not the command
+#   line, and writes nothing when the App's variables aren't set, and renders bin/lib.sh's flux-system Vault policy with
+#   a stub vault and checks it reads github-image-automation, issue #230
 # Needs Go, kubectl, yq and jq, installs kubeconform, flux-operator and shellcheck with bin/ci-tools.sh.
 # Usage: bin/ci-commit-status.sh
-# Version: 1.3
+# Version: 1.4
 
 set -euo pipefail
 
@@ -226,6 +230,60 @@ for policy in namespace-common flux-system; do
     grep -q 'path "${secrets}github-repo-write-token"' <<<"$(sed -n "/VAULT_POLICY_PREFIX}${policy}\"/,/^EOF/p" "${ROOT_DIR}/bin/lib.sh")" ||
         fail "bin/lib.sh's ${policy} Vault policy can't read github-repo-write-token"
 done
+
+echo "--- bin/secrets.sh writes the Flux image automation App's secret, and Flux's Vault policy reads it"
+# The block that writes github-image-automation, run on its own, as the rest of secrets.sh needs Vault
+# shellcheck disable=SC2016
+sed -n '/^if \[\[ -n "${GITHUB_FLUX_AUTOMATION_APP_ID:-}"/,/^fi$/p' "${ROOT_DIR}/bin/secrets.sh" >"${work}/image-app.sh"
+[[ -s "${work}/image-app.sh" ]] || fail "bin/secrets.sh has no GITHUB_FLUX_AUTOMATION_APP_ID block"
+# run_image_app <dir> [VAR=value]...: runs the block with a stub vault that saves its arguments and stdin in <dir>
+function run_image_app() {
+    local dir="$1"
+    shift
+    mkdir -p "${dir}"
+    env -i PATH="${PATH}" "$@" VAULT_KV_MOUNT=secrets VAULT_SECRETS_PREFIX=test/ STUB_DIR="${dir}" bash -c '
+        set -euo pipefail
+        tls_skip=""
+        function vault() { printf "%s\n" "$@" >"${STUB_DIR}/args"; cat >"${STUB_DIR}/stdin"; }
+        source "$1"' _ "${work}/image-app.sh" >"${dir}/out" 2>&1
+}
+key=$'-----BEGIN PRIVATE KEY-----\nsecret-key\n-----END PRIVATE KEY-----'
+if run_image_app "${work}/image-set" GITHUB_FLUX_AUTOMATION_APP_ID=4242 GITHUB_FLUX_AUTOMATION_APP_PRIVATE_KEY="${key}" \
+    GITHUB_MGMT_ORG=example-org; then
+    [[ "$(jq -c . "${work}/image-set/stdin")" == "$(jq -cn --arg key "${key}" \
+        '{githubAppID: "4242", githubAppPrivateKey: $key, githubAppInstallationOwner: "example-org"}')" ]] ||
+        fail "bin/secrets.sh writes $(jq -c 'with_entries(.value |= if . == "" then . else "<set>" end)' \
+            "${work}/image-set/stdin" 2>/dev/null || echo "no JSON") to github-image-automation, not the App's ID, key and owner"
+    [[ "$(cat "${work}/image-set/args")" == $'kv\nput\n-mount=secrets\ntest/github-image-automation\n-' ]] ||
+        fail "bin/secrets.sh doesn't run vault kv put -mount=secrets test/github-image-automation -, with nothing else on the command line"
+    ! grep -q secret-key "${work}/image-set/args" "${work}/image-set/out" ||
+        fail "bin/secrets.sh puts the image automation App's key on the command line or in its output"
+else
+    fail "bin/secrets.sh's image automation App block failed: $(cat "${work}/image-set/out")"
+fi
+if run_image_app "${work}/image-unset" GITHUB_MGMT_ORG=example-org; then
+    [[ ! -e "${work}/image-unset/args" ]] ||
+        fail "bin/secrets.sh writes github-image-automation without GITHUB_FLUX_AUTOMATION_APP_ID and its key"
+    grep -q "aren't set, not writing test/github-image-automation" "${work}/image-unset/out" ||
+        fail "bin/secrets.sh doesn't say it skips github-image-automation"
+else
+    fail "bin/secrets.sh's image automation App block fails without the App's variables: $(cat "${work}/image-unset/out")"
+fi
+# Render the policies with a stub vault, which saves each policy it is given
+mkdir -p "${work}/policies"
+if env -i PATH="${PATH}" VAULT_KV_MOUNT=secrets VAULT_SECRETS_PREFIX=test/ VAULT_POLICY_PREFIX=p- \
+    STUB_DIR="${work}/policies" bash -c '
+        set -euo pipefail
+        source "$1"
+        function vault() { cat >"${STUB_DIR}/${3}"; }
+        write_vault_common_policies' _ "${ROOT_DIR}/bin/lib.sh"; then
+    grep -q '^path "secrets/data/test/github-image-automation" {$' "${work}/policies/p-flux-system" 2>/dev/null ||
+        fail "bin/lib.sh's flux-system Vault policy can't read github-image-automation"
+    ! grep -q github-image-automation "${work}/policies/p-namespace-common" ||
+        fail "bin/lib.sh's namespace-common Vault policy can read github-image-automation, only Flux needs it"
+else
+    fail "bin/lib.sh's write_vault_common_policies failed"
+fi
 
 if [[ "${failures}" -gt 0 ]]; then
     echo "${failures} check(s) failed" >&2

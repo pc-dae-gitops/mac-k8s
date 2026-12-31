@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # Utility for creating secrets in Vault
-# Version: 1.2
+# Version: 1.3
 # Author: Paul Carlton (mailto:paul.carlton@dae.mn)
 
 set -euo pipefail
@@ -82,6 +82,20 @@ if [[ -n "${GITHUB_CLAUDE_MON_APP_ID:-}" && -n "${GITHUB_CLAUDE_MON_APP_PRIVATE_
   echo "Wrote ${VAULT_SECRETS_PREFIX}github-alerts for the alerts GitHub App ${GITHUB_CLAUDE_MON_APP_ID}"
 else
   echo "GITHUB_CLAUDE_MON_APP_ID and GITHUB_CLAUDE_MON_APP_PRIVATE_KEY aren't set, not writing ${VAULT_SECRETS_PREFIX}github-alerts" >&2
+fi
+
+# The Flux image automation GitHub App, for the github-image-automation GitRepository that image-automation-controller
+# pushes new image versions with, see pc-dae-gitops/aws-eks-voters' local-cluster/flux/image-automation.yaml. Optional,
+# a cluster without it has no image automation. source-controller and image-automation-controller look the App's
+# installation up from the owner, so no installation ID is needed. The key goes to Vault on stdin, not the command line
+if [[ -n "${GITHUB_FLUX_AUTOMATION_APP_ID:-}" && -n "${GITHUB_FLUX_AUTOMATION_APP_PRIVATE_KEY:-}" ]]; then
+  jq -n --arg id "${GITHUB_FLUX_AUTOMATION_APP_ID}" --arg key "${GITHUB_FLUX_AUTOMATION_APP_PRIVATE_KEY}" \
+      --arg owner "${GITHUB_MGMT_ORG:?GITHUB_MGMT_ORG must be set, the account the image automation App is installed on}" \
+      '{githubAppID: $id, githubAppPrivateKey: $key, githubAppInstallationOwner: $owner}' |
+    vault kv put ${tls_skip} -mount="${VAULT_KV_MOUNT}" "${VAULT_SECRETS_PREFIX}github-image-automation" - >/dev/null
+  echo "Wrote ${VAULT_SECRETS_PREFIX}github-image-automation for the Flux image automation GitHub App ${GITHUB_FLUX_AUTOMATION_APP_ID}"
+else
+  echo "GITHUB_FLUX_AUTOMATION_APP_ID and GITHUB_FLUX_AUTOMATION_APP_PRIVATE_KEY aren't set, not writing ${VAULT_SECRETS_PREFIX}github-image-automation" >&2
 fi
 vault kv put ${tls_skip} -mount="${VAULT_KV_MOUNT}" "${VAULT_SECRETS_PREFIX}github-repo-read-credentials" username=git password=${GITHUB_TOKEN_GITOPS_READ}
 
