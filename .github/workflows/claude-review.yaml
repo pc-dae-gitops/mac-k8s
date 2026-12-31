@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   review:
-    uses: pc-dae-gitops/mac-k8s/.github/workflows/claude-reviewer.yaml@main
+    uses: pc-dae-gitops/mac-k8s/.github/workflows/claude-reviewer.yaml@claude/issue-239-test-review
     secrets:
       CLAUDE_AGENT_APP_ID: ${{ secrets.CLAUDE_AGENT_APP_ID }}
       CLAUDE_AGENT_APP_PRIVATE_KEY: ${{ secrets.CLAUDE_AGENT_APP_PRIVATE_KEY }}
