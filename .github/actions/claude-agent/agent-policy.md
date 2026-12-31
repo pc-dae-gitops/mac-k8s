@@ -162,7 +162,7 @@ a released tag as immutable.
   are outside it: read-only access to the cluster, a GitHub token that can push branches and open pull requests but not
   change the default branch, and a human's approval before any merge.
 - The runner has JDK 21 with Maven, Go, Node.js with npm, Python 3 with pip and venv, make and a C compiler, git, gh,
-  kubectl, flux, helm, yq, jq, curl, openssl, the AWS CLI, see The target cluster and AWS, and mcp-grafana, Grafana's MCP server, see Metrics, logs and alerts. Go downloads a newer toolchain itself when a `go.mod` needs one.
+  kubectl, flux, helm, yq, jq, curl, openssl, the AWS CLI, see The target cluster and AWS, mcp-grafana, Grafana's MCP server, and nr-query, which runs NRQL on New Relic, see Metrics, logs and alerts. Go downloads a newer toolchain itself when a `go.mod` needs one.
 - Install anything else you need: `sudo apt-get install -y <package>` after `sudo apt-get update`, `pip install`,
   `npm install -g`, `go install <module>@<version>`, or a pinned release from the tool's own project into
   `~/.local/bin`. Prefer the version the repository pins, and download only from the tool's own project or its
@@ -307,16 +307,37 @@ from its queue rather than by the event itself.
   Grafana, e.g. with `curl` and the token, to silence, create or change alerts, dashboards or data sources.
 - Keep queries narrow: filter on the labels you know, e.g. `cluster`, `namespace` and `pod`, and a time range around
   what you are investigating, not days of logs.
+- When "This run" lists New Relic under Observability, with its account and region, read its metrics, logs, events,
+  APM data and alerts with `nr-query "<NRQL>"`, which runs NRQL through NerdGraph and prints the results as JSON,
+  `nr-query --metadata` adds the facets and time window. NRQL reaches all of it, e.g. `FROM NrAiIncident` and
+  `FROM NrAiIssue` for alert incidents and issues, `FROM Log`, `FROM Metric`, `FROM Transaction`. When it also says
+  the newrelic MCP server, you can use its tools, `mcp__newrelic__*`: `execute_nrql_query` for NRQL, e.g.
+  over `Metric`, `Log`, `K8sPodSample`, `K8sContainerSample`, `InfrastructureEvent`, `Transaction` and `Span`,
+  `list_recent_logs` and `analyze_entity_logs` for logs, `search_entity_with_tag`, `get_entity` and
+  `analyze_golden_metrics` for entities and services, and `search_incident`, `list_recent_issues` and
+  `list_alert_conditions` for alerts.
+- New Relic's tools and `nr-query` only read, and the API key is a user's with New Relic's read-only role. Never try to
+  change New Relic, e.g. with `curl` and the key, to mute, create or change alert conditions, policies, workflows or
+  dashboards, and never print `NEW_RELIC_API_KEY`.
+- Keep NRQL queries narrow: always add `WHERE clusterName = '<cluster>'`, or the attribute the data has, e.g.
+  `k8s.cluster.name` on OpenTelemetry data, and the namespace or entity you know, a `SINCE` around what you are
+  investigating, e.g. `SINCE 30 minutes ago` or `SINCE '<time it fired>' UNTIL '<time>'`, and a `LIMIT` on raw rows.
+  Use `FACET` and `TIMESERIES` to summarise rather than fetching raw events.
 - Quote only what the diagnosis needs from metrics and logs in a comment, and redact credentials and personal data.
 
 ### Alert issues
 
-Issues labelled `alert` are raised from a Grafana or Flux alert about the cluster this repository configures. Triage
-them like this:
+Issues labelled `alert` are raised from a Grafana, New Relic or Flux alert about the cluster this repository
+configures, the issue's **Source** line says which. Triage them like this:
 
 1. Start from the alert's runbook, its `runbook_url`, and its description and labels in the issue.
-2. Query the metrics and logs for the alert's labels and the time it fired, with the Grafana tools, and look at the
-   cluster with `kubectl` and `flux`.
+2. Query the metrics and logs for the alert's labels and the time it fired, with the Grafana tools, or New Relic's for
+   a New Relic alert, and look at the cluster with `kubectl` and `flux`. A New Relic alert's issue links its New
+   Relic issue, and its labels have its condition, `alertname`, and policy: find what fired it, with
+   `nr-query "SELECT * FROM NrAiIncident WHERE conditionName = '<alertname>' SINCE 1 day ago LIMIT 20"`, which has the
+   incident's NRQL query, or `search_incident` and `list_alert_conditions` when you have the MCP server, run that NRQL,
+   narrowed to the cluster and the time it fired, to see the values that fired it, then query around it, e.g. the
+   pod's logs and events.
 3. Check the recent merges and rollouts that could have caused it: this repository's and the app repositories'
    merged pull requests, and the cluster's Flux Kustomizations and HelmReleases.
 4. Resolve it yourself. The aim is that a human only approves pull requests, so handing an alert to a human is the

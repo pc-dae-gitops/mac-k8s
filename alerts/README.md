@@ -1,5 +1,5 @@
 **Classification:** Public
-**Document Status:** Draft v0.4
+**Document Status:** Draft v0.5
 **Review Status:** Unreviewed AI output
 
 # Alerts to issues
@@ -68,6 +68,18 @@ and `alerts`, each with Alertmanager's webhook fields, `status`, `fingerprint`, 
 `endsAt` and `generatorURL`. The issue's Source says Alertmanager and the receiver, and the alert's `runbook_url`
 annotation, which the kubernetes-mixin rules set, is linked as its runbook, for Grafana's alerts too.
 
+## New Relic
+
+New Relic's workflows, whose webhook destination and payload template pc-dae/observability's `newrelic/terraform`
+provisions, `templates/github-payload.hbs`, send `event_type: grafana-alert`, or the configured event type, and a
+`client_payload` with the same fields as Grafana's and `source: newrelic`, issue #226. Each New Relic issue is one
+alert: its `fingerprint` is the issue's ID, a UUID, its `labels` are the condition, `alertname`, the policy, the
+severity and priority, and the issue's tags, with `cluster`, `namespace` and `pod` from the `k8s.*.name` tags, its
+`generatorURL` is the issue's page, and `startsAt` and `endsAt` are epoch milliseconds. The issue's Source says New
+Relic, it links the New Relic issue, and shows the times as RFC 3339. `testdata/newrelic-*.json` were rendered from
+the template with Handlebars and New Relic's helpers, for the samples in the template's payload test: firing, resolved,
+and an issue without tags. Update them together.
+
 ## Files
 
 | File | Purpose |
@@ -78,7 +90,7 @@ annotation, which the kubernetes-mixin rules set, is linked as its runbook, for 
 | [`../local-cluster/templates/namespace/flux-alerts.yaml`](../local-cluster/templates/namespace/flux-alerts.yaml) | An `Alert` in `flux-system` for each namespace's own sources, Kustomizations and HelmReleases, e.g. an app's `app-source-<app>` and `release-<release>` Kustomizations and HelmReleases, sending to the same `Provider`, see Every namespace's objects |
 | [`config-repo-workflow.yaml`](config-repo-workflow.yaml) | A configuration repository's alerts workflow, `.github/workflows/alerts.yaml` there |
 | [`../.github/workflows/alert-issues.yaml`](../.github/workflows/alert-issues.yaml) | The reusable workflow a configuration repository's alerts workflow calls |
-| [`../.github/actions/alert-issues`](../.github/actions/alert-issues) | Its action, `alert_issues.py`, the script's tests and the Grafana payloads in `testdata` |
+| [`../.github/actions/alert-issues`](../.github/actions/alert-issues) | Its action, `alert_issues.py`, the script's tests and the Grafana and New Relic payloads in `testdata` |
 
 ## Every namespace's objects
 
@@ -350,12 +362,12 @@ at the path the script writes it to. CI runs it when any of these files change, 
 
 | Field | Value |
 | --- | --- |
-| AI Involvement | Co-authored, issue #143 edited "The issue asks the agent" under What happens to an alert, issue #173 added One alert at a time, issue #208 added Recovery after alert dispatches |
+| AI Involvement | Co-authored, issue #143 edited "The issue asks the agent" under What happens to an alert, issue #173 added One alert at a time, issue #208 added Recovery after alert dispatches, issue #226 added New Relic |
 | AI Model | Claude Opus 5.5 (`claude-opus-5-5`) |
 | AI Platform | Claude Code, in the Claude agent's GitHub Actions workflow |
 | Human Accountable | Paul Carlton |
-| Date of Generation | 29 December 2026 |
-| Document Status | Draft v0.4 |
+| Date of Generation | 30 December 2026 |
+| Document Status | Draft v0.5 |
 | Review Status | Unreviewed AI output |
 | Classification | Public |
 | Intended Audience and Distribution Scope | Maintainers of this repository and the configuration repositories it serves |
@@ -372,3 +384,5 @@ at the path the script writes it to. CI runs it when any of these files change, 
 | IDR-004 | AI Training Data / General Knowledge | AI Training Data / General Knowledge | Anthropic | June 2026 | Public | Flux HelmRelease and Kustomization fields, GitHub Actions concurrency groups |
 | IDR-005 | Run alert-triggered Claude agent runs one at a time per cluster, issue #173, raised for pc-dae-gitops/aws-eks-voters#328 | Conversation | Claude agent in pc-dae-gitops/aws-eks-voters | 28 December 2026 | Internal | The requirement for One alert at a time |
 | IDR-006 | Run flux-recovery and alert-queue on alert dispatches, issue #208, raised for pc-dae-gitops/aws-eks-voters#379 | Conversation | Claude agent in pc-dae-gitops/aws-eks-voters | 29 December 2026 | Internal | The requirement for Recovery after alert dispatches, and the evidence of GitHub's delayed schedule |
+| IDR-007 | Claude agents: read New Relic with an API key, issue #226, raised for pc-dae-gitops/aws-eks-voters#405 | Conversation | Claude agent in pc-dae-gitops/aws-eks-voters | 30 December 2026 | Internal | The requirement for New Relic |
+| IDR-008 | `newrelic/terraform/templates/github-payload.hbs` and `tests/payload/payload.test.mjs` | Repository document | pc-dae/observability | 30 December 2026 | Internal | New Relic's payload, and the samples the testdata was rendered from |

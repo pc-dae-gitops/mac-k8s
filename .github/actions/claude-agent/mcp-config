@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 
-# Writes the Claude agent's MCP configuration, for claude --mcp-config, and prints its path. Grafana's MCP server,
-# mcp-grafana, is the agent's one way into the observability stack: metrics and logs through Grafana's data sources,
-# whichever backends they are, e.g. VictoriaMetrics or Mimir, and Loki, and Grafana's alerts and dashboards.
+# Writes the Claude agent's MCP configuration, for claude --mcp-config, and prints its path. The agent's ways into the
+# observability stack, either or both:
+# - Grafana's MCP server, mcp-grafana: metrics and logs through Grafana's data sources, whichever backends they are,
+#   e.g. VictoriaMetrics or Mimir, and Loki, and Grafana's alerts and dashboards
+# - New Relic's MCP server, remote, https://mcp.newrelic.com/mcp/ or https://mcp.eu.newrelic.com/mcp/: NRQL over
+#   metrics, logs, events and APM data, entities, alert conditions and issues, issue #226. Only when turned on with
+#   CLAUDE_AGENT_NEWRELIC_MCP=true, as the organisation must allow it; without it the agent has nr-query
+# Neither configured, no MCP servers, nothing is written or printed.
 # usage: mcp-config <output file>
 #
-# The runner scale set's environment, set in the configuration repository's apps.yaml, says which stack:
-#   CLAUDE_AGENT_GRAFANA_URL       Grafana's ingress URL, e.g. https://grafana.<dnsSuffix>. Unset, no MCP servers,
-#                                  nothing is written or printed
+# The runner scale set's environment, set in the configuration repository's apps.yaml, says which stack. Grafana:
+#   CLAUDE_AGENT_GRAFANA_URL       Grafana's ingress URL, e.g. https://grafana.<dnsSuffix>. Unset, no Grafana server
 #   GRAFANA_SERVICE_ACCOUNT_TOKEN  A Viewer service account's token, from the runner's envFromSecrets. mcp-grafana
 #                                  inherits it from Claude Code's environment, it is never written to the file
 #   CLAUDE_AGENT_GRAFANA_CA_FILE   Optional, the CA certificate file that issued the ingress's certificate, when the
@@ -16,6 +20,20 @@
 # Read only: --disable-write removes every tool that creates, changes or deletes something in Grafana, and
 # --disable-api removes grafana_api_request, the raw API and data source proxy, which could get round that. The Viewer
 # token is the real guard rail, Grafana refuses a Viewer's writes whatever the client.
+#
+# New Relic:
+#   CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID  The account's ID, digits. Unset, no New Relic server
+#   CLAUDE_AGENT_NEWRELIC_REGION      US or EU, US when unset
+#   CLAUDE_AGENT_NEWRELIC_MCP         true adds New Relic's MCP server. Unset or anything else, no New Relic server,
+#                                     the agent reads New Relic with nr-query alone
+#   NEW_RELIC_API_KEY                 A User key, NRAK-..., of a user with the read-only standard role, from the
+#                                     runner's envFromSecrets. Required, the server needs it. It is never written to
+#                                     the file: the server's headersHelper, newrelic-mcp-headers, beside this script,
+#                                     reads it from Claude Code's environment when Claude Code connects
+# The include-tags header limits the server to its read tools' tags, NEWRELIC_TOOL_TAGS below; none of New Relic's
+# tools change anything. The user's read-only role is the real guard rail: a User key can't be made read only by the
+# client, as a Grafana Viewer token is, so the key must be a read-only user's.
+#
 # Problems are warnings, so the agent still runs, without the server, when the stack is misconfigured.
 
 set -euo pipefail
@@ -27,46 +45,96 @@ fi
 out="$1"
 rm -f "${out}"
 
-url="${CLAUDE_AGENT_GRAFANA_URL:-}"
-[[ -n "${url}" ]] || exit 0
+# New Relic's tool tags with only read tools, see https://docs.newrelic.com/docs/agentic-ai/mcp/tool-reference/.
+# Left out: advanced-analysis, whose tools need OAuth, not an API key, and gap-analysis, which compares GitHub
+# repositories with New Relic's instrumentation
+NEWRELIC_TOOL_TAGS="discovery,data-access,alerting,incident-response,performance-analytics"
 
 function warn() {
     echo "::warning::$*" >&2
 }
 
-if [[ ! "${url}" =~ ^https?://[^[:space:]/]+(/[^[:space:]]*)?$ ]]; then
-    warn "CLAUDE_AGENT_GRAFANA_URL, ${url}, isn't an http(s) URL, the agent has no Grafana MCP server"
-    exit 0
-fi
-bin="${MCP_GRAFANA:-mcp-grafana}"
-if ! command -v "${bin}" > /dev/null; then
-    warn "${bin} isn't installed, the runner image is older than 0.6.0, the agent has no Grafana MCP server"
-    exit 0
-fi
-[[ -n "${GRAFANA_SERVICE_ACCOUNT_TOKEN:-}" ]] ||
-    warn "GRAFANA_SERVICE_ACCOUNT_TOKEN isn't set, the Grafana MCP server only gets what Grafana shows anonymous users"
+servers='{}'
 
-args=(--disable-write --disable-api)
-ca="${CLAUDE_AGENT_GRAFANA_CA_FILE:-}"
-if [[ -n "${ca}" ]]; then
-    if [[ -r "${ca}" ]]; then
-        args+=(--tls-ca-file "${ca}")
-    else
-        warn "CLAUDE_AGENT_GRAFANA_CA_FILE, ${ca}, isn't readable, the Grafana MCP server uses the system's CAs"
+# grafana: the Grafana server's configuration, or nothing when it isn't configured
+function grafana() {
+    local url="${CLAUDE_AGENT_GRAFANA_URL:-}"
+    [[ -n "${url}" ]] || return 0
+    if [[ ! "${url}" =~ ^https?://[^[:space:]/]+(/[^[:space:]]*)?$ ]]; then
+        warn "CLAUDE_AGENT_GRAFANA_URL, ${url}, isn't an http(s) URL, the agent has no Grafana MCP server"
+        return 0
     fi
-fi
+    local bin="${MCP_GRAFANA:-mcp-grafana}"
+    if ! command -v "${bin}" > /dev/null; then
+        warn "${bin} isn't installed, the runner image is older than 0.6.0, the agent has no Grafana MCP server"
+        return 0
+    fi
+    [[ -n "${GRAFANA_SERVICE_ACCOUNT_TOKEN:-}" ]] ||
+        warn "GRAFANA_SERVICE_ACCOUNT_TOKEN isn't set, the Grafana MCP server only gets what Grafana shows anonymous users"
+
+    local -a args=(--disable-write --disable-api)
+    local ca="${CLAUDE_AGENT_GRAFANA_CA_FILE:-}"
+    if [[ -n "${ca}" ]]; then
+        if [[ -r "${ca}" ]]; then
+            args+=(--tls-ca-file "${ca}")
+        else
+            warn "CLAUDE_AGENT_GRAFANA_CA_FILE, ${ca}, isn't readable, the Grafana MCP server uses the system's CAs"
+        fi
+    fi
+    # jq's --args would read the arguments as its own options
+    local args_json
+    args_json="$(printf '%s\n' "${args[@]}" | jq -R . | jq -sc .)"
+    jq -n --arg command "$(command -v "${bin}")" --arg url "${url%/}" --argjson args "${args_json}" '{
+        type: "stdio",
+        command: $command,
+        args: $args,
+        env: {GRAFANA_URL: $url}
+    }'
+}
+
+# newrelic: the New Relic server's configuration, or nothing when it isn't configured
+function newrelic() {
+    local account="${CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID:-}"
+    [[ -n "${account}" && "${CLAUDE_AGENT_NEWRELIC_MCP:-}" == true ]] || return 0
+    if [[ ! "${account}" =~ ^[0-9]+$ ]]; then
+        warn "CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID, ${account}, isn't an account ID, the agent has no New Relic MCP server"
+        return 0
+    fi
+    local url
+    case "${CLAUDE_AGENT_NEWRELIC_REGION:-US}" in
+        US | us) url="https://mcp.newrelic.com/mcp/" ;;
+        EU | eu) url="https://mcp.eu.newrelic.com/mcp/" ;;
+        *)
+            warn "CLAUDE_AGENT_NEWRELIC_REGION, ${CLAUDE_AGENT_NEWRELIC_REGION}, isn't US or EU, the agent has no New Relic MCP server"
+            return 0
+            ;;
+    esac
+    if [[ -z "${NEW_RELIC_API_KEY:-}" ]]; then
+        warn "NEW_RELIC_API_KEY isn't set, the agent has no New Relic MCP server"
+        return 0
+    fi
+    local helper
+    helper="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/newrelic-mcp-headers"
+    if [[ ! -r "${helper}" ]]; then
+        warn "${helper} is missing, the agent has no New Relic MCP server"
+        return 0
+    fi
+    # Claude Code runs headersHelper in a shell, so the path is quoted for it
+    jq -n --arg url "${url}" --arg helper "bash $(printf '%q' "${helper}")" --arg tags "${NEWRELIC_TOOL_TAGS}" '{
+        type: "http",
+        url: $url,
+        headers: {"include-tags": $tags},
+        headersHelper: $helper
+    }'
+}
+
+for name in grafana newrelic; do
+    server="$("${name}")"
+    [[ -n "${server}" ]] || continue
+    servers="$(jq -c --arg name "${name}" --argjson server "${server}" '. + {($name): $server}' <<< "${servers}")"
+done
+[[ "${servers}" != '{}' ]] || exit 0
 
 mkdir -p "$(dirname -- "${out}")"
-# jq's --args would read the arguments as its own options
-args_json="$(printf '%s\n' "${args[@]}" | jq -R . | jq -sc .)"
-jq -n --arg command "$(command -v "${bin}")" --arg url "${url%/}" --argjson args "${args_json}" '{
-    mcpServers: {
-        grafana: {
-            type: "stdio",
-            command: $command,
-            args: $args,
-            env: {GRAFANA_URL: $url}
-        }
-    }
-}' > "${out}"
+jq -n --argjson servers "${servers}" '{mcpServers: $servers}' > "${out}"
 echo "${out}"

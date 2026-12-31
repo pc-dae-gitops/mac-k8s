@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+
+# Runs an NRQL query on the runner scale set's New Relic account through NerdGraph, New Relic's GraphQL API, and prints
+# its results as JSON, issue #226. For when New Relic's MCP server isn't available, e.g. its API key access is turned
+# off, or for output to pipe to jq.
+# usage: nr-query [--account <id>] [--timeout <seconds>] [--metadata] <NRQL>|-
+#   e.g. nr-query "SELECT count(*) FROM Log WHERE level = 'error' SINCE 30 minutes ago FACET namespaceName"
+#   -               reads the query from standard input
+#   --account       another account the key's user can read, instead of CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID
+#   --timeout       NerdGraph's query timeout, 5 to 120 seconds, 30 when unset
+#   --metadata      prints {results, metadata}, with the facets and time window, rather than the results alone
+#
+# Needs, from the runner scale set's environment, see mcp-config:
+#   NEW_RELIC_API_KEY                 a read-only user's User key, sent in the API-Key header, never printed
+#   CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID  the account's ID
+#   CLAUDE_AGENT_NEWRELIC_REGION      US or EU, US when unset
+# Exits 0 with the results, 1 when NerdGraph returns errors, which it prints to standard error, 2 for usage errors.
+# NR_QUERY_ENDPOINT overrides NerdGraph's URL, for tests.
+
+set -euo pipefail
+
+function usage() {
+    echo "usage: nr-query [--account <id>] [--timeout <seconds>] [--metadata] <NRQL>|-" >&2
+    exit 2
+}
+
+account="${CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID:-}"
+timeout=30
+metadata=false
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --account) [[ $# -ge 2 ]] || usage; account="$2"; shift 2 ;;
+        --timeout) [[ $# -ge 2 ]] || usage; timeout="$2"; shift 2 ;;
+        --metadata) metadata=true; shift ;;
+        -h | --help) usage ;;
+        --) shift; break ;;
+        -?*) usage ;;
+        *) break ;;
+    esac
+done
+[[ $# -eq 1 ]] || usage
+nrql="$1"
+[[ "${nrql}" == "-" ]] && nrql="$(cat)"
+[[ -n "${nrql//[[:space:]]/}" ]] || { echo "nr-query: the query is empty" >&2; exit 2; }
+
+if [[ ! "${account}" =~ ^[0-9]+$ ]]; then
+    echo "nr-query: no account ID, set CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID or pass --account <id>" >&2
+    exit 2
+fi
+if [[ ! "${timeout}" =~ ^[0-9]+$ ]] || ((timeout < 5 || timeout > 120)); then
+    echo "nr-query: --timeout ${timeout} isn't 5 to 120 seconds" >&2
+    exit 2
+fi
+key="${NEW_RELIC_API_KEY:-}"
+if [[ -z "${key}" ]]; then
+    echo "nr-query: NEW_RELIC_API_KEY isn't set, this runner scale set has no New Relic access" >&2
+    exit 2
+fi
+case "${CLAUDE_AGENT_NEWRELIC_REGION:-US}" in
+    US | us) endpoint="https://api.newrelic.com/graphql" ;;
+    EU | eu) endpoint="https://api.eu.newrelic.com/graphql" ;;
+    *) echo "nr-query: CLAUDE_AGENT_NEWRELIC_REGION, ${CLAUDE_AGENT_NEWRELIC_REGION}, isn't US or EU" >&2; exit 2 ;;
+esac
+endpoint="${NR_QUERY_ENDPOINT:-${endpoint}}"
+
+# The query and account are GraphQL variables, so the NRQL needs no escaping
+request="$(jq -nc --arg nrql "${nrql}" --argjson account "${account}" --argjson timeout "${timeout}" '{
+    query: "query($account: Int!, $nrql: Nrql!, $timeout: Seconds) { actor { account(id: $account) { nrql(query: $nrql, timeout: $timeout) { results metadata { facets timeWindow { begin end since until } messages } } } } }",
+    variables: {account: $account, nrql: $nrql, timeout: $timeout}
+}')"
+
+# The key goes in a header file from a process substitution, printf being a builtin, so it isn't on curl's command line
+status=0
+response="$(curl -sS --max-time $((timeout + 30)) -X POST "${endpoint}" \
+    -H @<(printf 'API-Key: %s\n' "${key}") \
+    -H 'Content-Type: application/json' \
+    --data-binary @- -w '\n%{http_code}' <<< "${request}")" || status=$?
+# Never print the key, even if a response were to echo it
+response="${response//"${key}"/[redacted]}"
+if [[ "${status}" -ne 0 ]]; then
+    echo "nr-query: the request to ${endpoint} failed, curl exit ${status}" >&2
+    exit 1
+fi
+code="${response##*$'\n'}"
+body="${response%$'\n'*}"
+if ! jq -e . > /dev/null 2>&1 <<< "${body}"; then
+    echo "nr-query: NerdGraph answered HTTP ${code}, not JSON: ${body:0:500}" >&2
+    exit 1
+fi
+if [[ "${code}" != 2* ]] || jq -e '(.errors // []) | length > 0' > /dev/null <<< "${body}"; then
+    echo "nr-query: NerdGraph answered HTTP ${code} with errors:" >&2
+    jq '.errors // .' <<< "${body}" >&2
+    exit 1
+fi
+if [[ "${metadata}" == true ]]; then
+    jq '.data.actor.account.nrql | {results, metadata}' <<< "${body}"
+else
+    jq '.data.actor.account.nrql.results' <<< "${body}"
+fi

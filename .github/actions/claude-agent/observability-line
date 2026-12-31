@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+
+# Prints "This run"'s Observability line, after "- Observability: ", from the MCP configuration mcp-config wrote: which
+# of Grafana and New Relic the agent can read, and how, or none.
+# usage: observability-line <MCP configuration file, or empty when mcp-config wrote none>
+
+set -euo pipefail
+
+if [[ $# -ne 1 ]]; then
+    echo "usage: observability-line <MCP configuration file>" >&2
+    exit 2
+fi
+config="$1"
+
+function has() {
+    [[ -n "${config}" && -r "${config}" ]] && jq -e --arg name "$1" '.mcpServers[$name]' "${config}" > /dev/null
+}
+
+lines=()
+if has grafana; then
+    lines+=("Grafana at ${CLAUDE_AGENT_GRAFANA_URL}, through the grafana MCP server's read-only tools")
+fi
+# nr-query only needs the account and key, the MCP server must also be turned on, see mcp-config
+if [[ "${CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID:-}" =~ ^[0-9]+$ && -n "${NEW_RELIC_API_KEY:-}" ]] &&
+    [[ "${CLAUDE_AGENT_NEWRELIC_REGION:-US}" =~ ^(US|us|EU|eu)$ ]]; then
+    region="${CLAUDE_AGENT_NEWRELIC_REGION:-US}"
+    if has newrelic; then
+        how="through the newrelic MCP server's tools and nr-query"
+    else
+        how="through nr-query, New Relic's MCP server isn't turned on"
+    fi
+    lines+=("New Relic account ${CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID}, region ${region^^}, ${how}, with a read-only user's API key")
+fi
+if [[ ${#lines[@]} -eq 0 ]]; then
+    echo "none, neither CLAUDE_AGENT_GRAFANA_URL nor CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID and NEW_RELIC_API_KEY are set for this runner scale set"
+else
+    sep="; "
+    out="${lines[0]}"
+    for line in "${lines[@]:1}"; do out+="${sep}${line}"; done
+    echo "${out}"
+fi

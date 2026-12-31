@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tests alert_issues.py against a stub GitHub API, an HTTP server holding issues, comments, labels and pull requests in
-memory, and on the Grafana payloads in testdata. Run: python3 -I .github/actions/alert-issues/test_alert_issues.py"""
+memory, and on the Grafana and New Relic payloads in testdata. Run: python3 -I .github/actions/alert-issues/test_alert_issues.py"""
 
 import glob
 import io
@@ -469,6 +469,40 @@ class AlertIssuesTest(unittest.TestCase):
         self.handle(grafana(a))
         self.assertIn("**Source:** Grafana, receiver", self.stub.issues[0]["body"])
         self.assertIn("[Runbook](https://example.com/runbook)", self.stub.issues[0]["body"])
+
+    def newrelic(self, name):
+        with open(os.path.join(HERE, "testdata", name), encoding="utf-8") as f:
+            request = json.load(f)
+        return {"action": request["event_type"], "client_payload": request["client_payload"]}
+
+    def test_newrelic_firing_then_resolved(self):
+        fp = "4c2f8e7a-1b3d-4e5f-9a8b-7c6d5e4f3a2b"
+        self.assertEqual(self.handle(self.newrelic("newrelic-firing.json")), [("opened", fp, 100)])
+        issue = self.stub.issues[0]
+        self.assertEqual({l["name"] for l in issue["labels"]}, {"alert", "claude"})
+        self.assertIn("**Source:** New Relic, receiver `github-aws-eks-voters`", issue["body"])
+        self.assertIn("**Status:** firing, since 2025-12-23T23:00:00Z", issue["body"])
+        self.assertIn("[New Relic issue](https://radar-api.service.eu.newrelic.com/accounts/1/issues/4c2f8e7a)",
+                      issue["body"])
+        self.assertNotIn("[Alert rule]", issue["body"])
+        self.assertIn("[Runbook](https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubepodcrashlooping)",
+                      issue["body"])
+        self.assertIn("| `k8s.container.name` | api |", issue["body"])
+        self.assertIn("Alert KubePodCrashLooping (cluster=voters namespace=voters pod=voters-api-0)", issue["title"])
+        self.assertEqual(self.handle(self.newrelic("newrelic-firing.json")), [("commented", fp, 100)])
+        self.assertEqual(self.handle(self.newrelic("newrelic-resolved.json")), [("closed", fp, 100)])
+        self.assertIn("ended 2025-12-24T00:00:00Z", self.stub.comments[100][-1])
+
+    def test_newrelic_without_tags_has_no_where(self):
+        self.handle(self.newrelic("newrelic-no-tags.json"))
+        self.assertEqual(self.stub.issues[0]["title"], "Alert KubernetesMetricsAbsent: Kubernetes metrics are absent")
+
+    def test_when(self):
+        self.assertEqual(ai.when(1766530800000), "2025-12-23T23:00:00Z")
+        self.assertEqual(ai.when("2026-12-16T12:00:00Z"), "2026-12-16T12:00:00Z")
+        self.assertEqual(ai.when(""), "")
+        self.assertEqual(ai.when(True), "True")
+        self.assertEqual(ai.when(10 ** 30), "1" + "0" * 30)
 
     def test_flux_error_then_recovery(self):
         self.assertEqual(self.handle(flux("error", "BuildFailed"))[0][0], "opened")
@@ -944,12 +978,17 @@ class CliTest(unittest.TestCase):
 class RenderedPayloadTest(unittest.TestCase):
     """Dispatch requests that Grafana's alerting library rendered from the contact point's custom payload, as GitHub
     turns them into events. testdata/grafana-*.json is the contract with the contact point in pc-dae/observability's
-    grafana chart: firing, a grouped resolve, and an alert without a cluster label. Update them together."""
+    grafana chart: firing, a grouped resolve, and an alert without a cluster label. testdata/newrelic-*.json is the
+    contract with pc-dae/observability's newrelic/terraform/templates/github-payload.hbs, rendered with Handlebars and
+    New Relic's helpers for the samples in its tests/payload/payload.test.mjs. Update them together."""
 
     def test_rendered_payloads(self):
         directory = os.path.join(HERE, "testdata")
         files = sorted(glob.glob(os.path.join(directory, "grafana-*.json")))
         self.assertEqual(len(files), 3, files)
+        newrelic = sorted(glob.glob(os.path.join(directory, "newrelic-*.json")))
+        self.assertEqual(len(newrelic), 3, newrelic)
+        files += newrelic
         self.assertTrue(files, f"no payloads in {directory}")
         for path in files:
             with open(path, encoding="utf-8") as f:
@@ -958,7 +997,8 @@ class RenderedPayloadTest(unittest.TestCase):
             alerts = ai.parse(event)
             self.assertTrue(alerts, path)
             for a in alerts:
-                self.assertRegex(a.fingerprint, r"^[0-9a-f]{16}$")
+                # Grafana's fingerprints are 16 hex digits, New Relic's its issue's UUID
+                self.assertRegex(a.fingerprint, r"^([0-9a-f]{16}|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$")
                 self.assertIn(a.status, ("firing", "resolved"))
                 self.assertTrue(a.title.startswith("Alert "), a.title)
 
