@@ -344,6 +344,23 @@ the same name, made by an ExternalSecret from `github-repo-write-token` in Vault
 To check, `kubectl -n flux-system logs deploy/notification-controller --since=10m | grep '"level":"error"'` should show
 no `could not create commit status` errors, and the commits Flux applies show the Kustomizations' statuses on GitHub.
 
+## Flux image automation
+
+pc-dae-gitops/aws-eks-voters' `local-cluster/flux/image-automation.yaml` turns on Flux image automation on the kind
+cluster: image-automation-controller pushes new image versions to the configuration repository's `main` branch as a
+GitHub App of its own, which the default branch ruleset's bypass list lets through. Its GitRepository, with
+`provider: github`, gets the App's credentials from the `github-image-automation` secret in `flux-system`, made by an
+ExternalSecret from `github-image-automation` in Vault, which `bin/secrets.sh` writes when `GITHUB_FLUX_IMAGE_APP_ID`
+and `GITHUB_FLUX_IMAGE_APP_PRIVATE_KEY` are set: the App's ID, its private key and, as `githubAppInstallationOwner`,
+`GITHUB_MGMT_ORG`. source-controller and image-automation-controller look the App's installation up from the owner, so
+no installation ID is needed. The `flux-system` Vault policy, `write_vault_common_policies` in `bin/lib.sh`, lets the
+ExternalSecret read it.
+
+Set both in your bash profile, with the key's PEM contents in `GITHUB_FLUX_IMAGE_APP_PRIVATE_KEY`, and run
+`bin/setup.sh`, or `bin/secrets.sh` and, on a cluster set up before the policy could read the key,
+`bin/vault-secrets-config.sh`. Without them `bin/secrets.sh` says so and writes nothing, and the cluster has no image
+automation. To check, `kubectl get externalsecret github-image-automation -n flux-system` should be `SecretSynced`.
+
 ## GitHub Actions runners
 
 `local-cluster/apps/arc-runners-controller` and `local-cluster/apps/arc-runners` deploy GitHub Actions Runner
@@ -417,7 +434,7 @@ what a change touches and CI runs the checks for it:
 | `.github/actions`, `.github/workflows/claude-agent.yaml` | `bin/ci-claude-actions.sh`: `shellcheck` on the actions' scripts, and tests of the Claude agent's `raise-issue`, `report-origin`, `wait-pr-checks`, `wait-agent-runs`, `wait-checks`, `watch-merge-runs`, `agent-status`, `new-comments`, `activity-log` and `agent-session` with a stub `gh`, of its prompts and of `claude-agent.yaml`'s `authorise` step, `target-access` with stub `kubectl` and `aws`, `mcp-config`'s Grafana and New Relic servers, never writing a key, `observability-line`, `nr-query` against a stub NerdGraph, and a check that a covered run skips the action's later steps |
 | `terraform`, `local-cluster/targets/eks/infra`, `resources/eks-config.yaml` | `bin/ci-terraform.sh`: `tofu fmt -check`, `tofu init -backend=false` and `tofu validate` on each module, and checks the Claude agent's role in `terraform/aws/eks/claude-agent.tf` only describes, lists and gets, denies the Terraform state and secret values, and has EKS's view policy, and that `terraform/aws/eks/main.tf` installs the `snapshot-controller` add-on, not `before_compute`, with the EBS CSI driver |
 | `.github/actions/alert-issues`, `.github/workflows/alert-issues.yaml`, `.github/workflows/claude-agent.yaml`, `alerts`, `local-cluster/templates/namespace` | `bin/ci-alert-issues.sh`: tests `alert_issues.py` against a stub GitHub API and on Grafana's and New Relic's rendered payloads in its `testdata`, `kubeconform` on the Flux `Provider` and `Alert` and a check that its address comes from `cluster-config`, checks the namespace template's per-namespace `Alert` matches flux-system's and every app namespace gets one, `actionlint` on the configuration repositories' alerts workflow, and tests the alert queue, `alert_queue.py`, and checks its jobs and settings in `alert-issues.yaml` and `claude-agent.yaml` |
-| `local-cluster/bases/flux/alerts.yaml`, `local-cluster/templates/namespace`, `local-cluster/resourcesets/apps.yaml`, `bin/secrets.sh`, `bin/lib.sh`, `bin/test/eso-template` | `bin/ci-commit-status.sh`: builds Flux's `github` commit status Providers and their ExternalSecrets, the apps ResourceSet with `flux-operator build rset`, `kubeconform` on them, checks each Provider's secret comes from an ExternalSecret of its own, and renders its template, as External Secrets Operator does, with only the token, and with the commit status App, checking it gives the token or the App with the Provider's repository's owner, never both, see Flux commit statuses |
+| `local-cluster/bases/flux/alerts.yaml`, `local-cluster/templates/namespace`, `local-cluster/resourcesets/apps.yaml`, `bin/secrets.sh`, `bin/lib.sh`, `bin/test/eso-template` | `bin/ci-commit-status.sh`: builds Flux's `github` commit status Providers and their ExternalSecrets, the apps ResourceSet with `flux-operator build rset`, `kubeconform` on them, checks each Provider's secret comes from an ExternalSecret of its own, and renders its template, as External Secrets Operator does, with only the token, and with the commit status App, checking it gives the token or the App with the Provider's repository's owner, never both, see Flux commit statuses, and runs `bin/secrets.sh`'s Flux image automation App block and `bin/lib.sh`'s policies with a stub `vault`, checking the App goes to `github-image-automation` on stdin and Flux's policy reads it, see Flux image automation |
 | `images/claude-orchestrator`, `local-cluster/apps/claude-orchestrator`, `.github/actions/claude-agent/agent-session` | `bin/ci-claude-orchestrator.sh`: the orchestration server's pytest tests, `hadolint`, `helm lint`, `helm template` and `kubeconform` on its chart, checks the `config.json` the chart renders loads, its NetworkPolicy, image and RBAC, runs the agent's `agent-session` against its session store, and `bin/ci-arc-runner-version.sh` checks `images/claude-orchestrator/VERSION` is the chart's `appVersion` and raised when the image changes, and that the chart's default `imageTag` is `latest`, which the configuration repositories pin |
 | `bin/ci-*.sh`, `ci.yaml` | all of the above, `shellcheck`, `bin/ci-changes-test.sh` and `bin/ci-arc-runner-version-test.sh` |
 

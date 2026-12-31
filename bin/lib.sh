@@ -246,6 +246,11 @@ path "${secrets}receiver-token" {
 path "${secrets}github-alerts" {
   capabilities = ["read"]
 }
+# The Flux image automation GitHub App's credentials, for the GitRepository image-automation-controller pushes with,
+# see bin/secrets.sh
+path "${secrets}github-image-automation" {
+  capabilities = ["read"]
+}
 # Target cluster credentials, see aws-creds.sh
 path "${secrets}aws-credentials" {
   capabilities = ["read"]
