@@ -24,7 +24,9 @@
 # - checks the flux-recovery job, which closes the issues of Flux objects that recovered without a recovery event, runs
 #   recover on schedule and workflow_dispatch, and after alert dispatches at most once every
 #   recovery-interval-minutes, issue #208, on the Claude agent's scale set, which can read the clusters, and that the
-#   configuration repositories' workflow is scheduled and lets those events through
+#   configuration repositories' workflow is scheduled and lets those events through. It also runs when there are open
+#   Grafana issues, which recover closes when Grafana no longer lists their alerts as active, issue #237, reading
+#   Grafana with the runner's URL and Viewer token, never one passed to the action
 # - renders resources/cluster-config.yaml with a8m envsubst, as setup.sh does, and checks it puts the pc-dae-claude-mon
 #   App's IDs, GITHUB_CLAUDE_MON_APP_ID and GITHUB_CLAUDE_MON_APP_INSTALL_ID, in claudeMonAppId and
 #   claudeMonAppInstallId, empty when they aren't set, for the configuration repositories' grafana app
@@ -34,7 +36,7 @@
 #   the alerts workflow's alert-queue job starts queued issues and counts the open Flux issues on the general runners,
 #   flux-recovery only runs when there are some, and the queue's settings match the agent workflow's
 # Usage: bin/ci-alert-issues.sh
-# Version: 1.13
+# Version: 1.14
 
 set -euo pipefail
 
@@ -300,9 +302,9 @@ config_workflow="${ROOT_DIR}/alerts/config-repo-workflow.yaml"
 recovery_if="$(yq '.jobs.flux-recovery.if' "${reusable}")"
 [[ "$(yq '.jobs.flux-recovery.needs' "${reusable}")" == alert-queue &&
     "${recovery_if}" == *"!cancelled() && ("* &&
-    "${recovery_if}" == *"(needs.alert-queue.result == 'success' && needs.alert-queue.outputs.flux-issues != '0' && needs.alert-queue.outputs.recovery-due != 'false')"* &&
+    "${recovery_if}" == *"(needs.alert-queue.result == 'success' && (needs.alert-queue.outputs.flux-issues != '0' || needs.alert-queue.outputs.grafana-issues != '0') && needs.alert-queue.outputs.recovery-due != 'false')"* &&
     "${recovery_if}" == *"(needs.alert-queue.result == 'failure' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'))"* ]] ||
-    fail ".github/workflows/alert-issues.yaml's flux-recovery job doesn't run when there are open Flux issues and it is due, or, on schedule and workflow_dispatch, they couldn't be counted"
+    fail ".github/workflows/alert-issues.yaml's flux-recovery job doesn't run when there are open Flux or Grafana issues and it is due, or, on schedule and workflow_dispatch, they couldn't be counted"
 # shellcheck disable=SC2016
 interval='${{ github.event_name == '"'"'repository_dispatch'"'"' && inputs.recovery-interval-minutes || 0 }}'
 [[ "$(yq '.jobs.flux-recovery.steps[0].with.recovery-interval-minutes' "${reusable}")" == "${interval}" &&
@@ -323,7 +325,7 @@ step='.jobs.flux-recovery.steps[0]'
     "$(yq "${step}.with.command" "${reusable}")" == recover ]] ||
     fail ".github/workflows/alert-issues.yaml's flux-recovery job doesn't run the action's recover command"
 # shellcheck disable=SC2016
-for input in alert-label agent-label close-on-resolve flux-recovered-minutes; do
+for input in alert-label agent-label close-on-resolve flux-recovered-minutes grafana-resolved-minutes; do
     [[ "$(yq "${step}.with.${input}" "${reusable}")" == "\${{ inputs.${input} }}" ]] ||
         fail ".github/workflows/alert-issues.yaml's flux-recovery job doesn't pass its ${input} input to the action"
 done
@@ -333,8 +335,22 @@ expected="\${{ inputs.recovery-runner != '' && inputs.recovery-runner || vars.CL
 [[ "$(yq '.jobs.flux-recovery.runs-on' "${reusable}")" == "${expected}" ]] ||
     fail ".github/workflows/alert-issues.yaml's flux-recovery job doesn't run on the recovery-runner input or the Claude agent's scale set"
 action="${ROOT_DIR}/.github/actions/alert-issues/action.yml"
-[[ "$(yq '.runs.steps[] | select(.if == "inputs.command == '"'"'recover'"'"'") | .run' "${action}")" == *"alert_issues.py\" recover"* ]] ||
-    fail "${action#"${ROOT_DIR}/"} doesn't run alert_issues.py recover for the recover command"
+# shellcheck disable=SC2016
+[[ "$(yq '.runs.steps[] | select(.id == "recover") | .if' "${action}")" == "inputs.command == 'recover' || inputs.command == 'reconcile-grafana'" &&
+    "$(yq '.runs.steps[] | select(.id == "recover") | .run' "${action}")" == *'alert_issues.py" "${COMMAND}"'* &&
+    "$(yq '.runs.steps[] | select(.id == "recover") | .env.COMMAND' "${action}")" == '${{ inputs.command }}' ]] ||
+    fail "${action#"${ROOT_DIR}/"} doesn't run alert_issues.py recover and reconcile-grafana for those commands"
+# The Grafana issues whose resolved notification was lost, issue #237: recover reads Grafana's active alerts with the
+# runner's Grafana URL and Viewer token, which the action must never take as an input, so no secret passes through it
+# shellcheck disable=SC2016
+[[ "$(yq '.runs.steps[] | select(.id == "recover") | .env.GRAFANA_URL' "${action}")" == '${{ inputs.grafana-url }}' &&
+    "$(yq '.runs.steps[] | select(.id == "recover") | .env.GRAFANA_RESOLVED_MINUTES' "${action}")" == '${{ inputs.grafana-resolved-minutes }}' &&
+    "$(yq '.runs.steps[] | select(.id == "recover") | .env | has("GRAFANA_SERVICE_ACCOUNT_TOKEN")' "${action}")" == false &&
+    "$(yq '.inputs | keys | map(select(test("token"))) | length' "${action}")" == 0 ]] ||
+    fail "${action#"${ROOT_DIR}/"}'s recover step doesn't read Grafana at grafana-url, or the runner's, with the runner's token"
+[[ "$(yq '.on.workflow_call.inputs.grafana-resolved-minutes.default' "${reusable}")" == \
+    "$(yq '.inputs.grafana-resolved-minutes.default' "${action}")" ]] ||
+    fail "alert-issues.yaml's and the action's grafana-resolved-minutes defaults differ"
 [[ "$(yq '[.runs.steps[] | select(.id == "state" or .id == "handle") | .if] | join(",")' "${action}")" == \
     "inputs.command == 'handle',inputs.command == 'handle'" ]] ||
     fail "${action#"${ROOT_DIR}/"} runs handle's steps for another command"
@@ -350,8 +366,10 @@ expected="\${{ inputs.runner != '' && inputs.runner || format('{0}{1}-{2}-runner
 # shellcheck disable=SC2016
 [[ "$(yq '.jobs.alert-queue.outputs.flux-issues' "${reusable}")" == '${{ steps.flux-open.outputs.flux-issues }}' &&
     "$(yq '.outputs.flux-issues.value' "${action}")" == '${{ steps.flux-open.outputs.count }}' &&
+    "$(yq '.jobs.alert-queue.outputs.grafana-issues' "${reusable}")" == '${{ steps.flux-open.outputs.grafana-issues }}' &&
+    "$(yq '.outputs.grafana-issues.value' "${action}")" == '${{ steps.flux-open.outputs.grafana }}' &&
     "$(yq '.outputs.run.value' "${action}")" == '${{ steps.queue.outputs.run }}' ]] ||
-    fail "the alert-issues action's flux-issues and run outputs, or alert-queue's flux-issues, aren't wired to their steps"
+    fail "the alert-issues action's flux-issues, grafana-issues and run outputs, or alert-queue's, aren't wired to their steps"
 # The agent workflow and the alerts workflow must agree on the queue's settings
 agent_workflow="${ROOT_DIR}/.github/workflows/claude-agent.yaml"
 for input in alert-concurrency alert-start-label alert-label; do

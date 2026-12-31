@@ -41,6 +41,17 @@ Flux issue's object with kubectl, from the cluster named in its metadata, and cl
 resolved alert, when the object has been Ready, with its latest generation, for FLUX_RECOVERED_MINUTES, and no error
 event has fired for it for as long. Issues for clusters it can't read are left alone.
 
+Grafana's Alertmanager puts a resolved alert in only the first notification after it resolves, and drops it from its
+group once that is delivered, which is as soon as GitHub accepts the repository_dispatch. GitHub keeps only one pending
+run per concurrency group, so when the runners are busy a newer notification can cancel the pending run that carried the
+resolve, and nothing else would close the issue, issue #237. So recover, and reconcile-grafana on its own, also read
+Grafana's active alerts from its Alertmanager API, firing, silenced and inhibited, and close each open Grafana issue
+whose fingerprint isn't among them, with the same rules as a resolved alert, when it last fired at least
+GRAFANA_RESOLVED_MINUTES ago, so an alert that has only just started firing is never closed. It only reads the issues
+whose alert rule link is on that Grafana, its appUrl, the URL it is reached at or its active alerts' generatorURLs, so
+another Grafana's issues on the same repository are left alone. When Grafana can't be read, or its answer doesn't parse,
+it warns and closes nothing.
+
 Alert dispatches arrive in bursts, so the workflow only runs recover after one when RECOVERY_INTERVAL_MINUTES have passed
 since it last ran: recover records when it ran in RECOVERY_STATE_FILE, which the action keeps in the Actions cache, and
 flux-open prints due=false, and recover itself does nothing, while that record is more recent than that, issue #208.
@@ -53,11 +64,14 @@ there diagnoses the alert, and raises issues on other repositories, e.g. an appl
 
 Usage:
   alert_issues.py handle      raises, updates and closes the issues on TARGET_REPO
-  alert_issues.py recover     closes the open Flux issues on TARGET_REPO whose objects have recovered
-  alert_issues.py flux-open   prints count=<the number of open Flux issues> and due=<true or false, whether
-                              recover is due>, for $GITHUB_OUTPUT, so the workflow runs recover, on a runner that can
-                              read the clusters, only when there are some and it hasn't run in the last
-                              RECOVERY_INTERVAL_MINUTES
+  alert_issues.py recover     closes the open Flux issues on TARGET_REPO whose objects have recovered, then the open
+                              Grafana issues whose alerts Grafana no longer lists as active, when GRAFANA_URL is set
+  alert_issues.py reconcile-grafana
+                              only the Grafana part of recover, without its record of when it ran
+  alert_issues.py flux-open   prints count=<the number of open Flux issues>, grafana=<the number of open Grafana
+                              issues> and due=<true or false, whether recover is due>, for $GITHUB_OUTPUT, so the
+                              workflow runs recover, on a runner that can read the clusters and Grafana, only when there
+                              are some and it hasn't run in the last RECOVERY_INTERVAL_MINUTES
   alert_issues.py state-key   prints key=<the Actions cache key of the event's grace period record>, for
                               $GITHUB_OUTPUT, key= when the event is not from Flux or FLUX_GRACE_MINUTES is 0
 
@@ -81,6 +95,13 @@ Environment:
                      many minutes ago, by RECOVERY_STATE_FILE, 0 for always due
   RECOVERY_STATE_FILE  flux-open's and recover's, JSON, when recover last ran: read when it exists, and written by
                      recover when it runs, which then appends recorded=true to GITHUB_OUTPUT, when set
+  GRAFANA_URL        recover's and reconcile-grafana's, the URL Grafana is reached at, default
+                     CLAUDE_AGENT_GRAFANA_URL, the Claude agent's runner's. Unset, the Grafana issues are left alone
+  GRAFANA_SERVICE_ACCOUNT_TOKEN  a Grafana token that can read its alerts, a Viewer's is enough, the agent runner's
+  GRAFANA_CA_FILE    the CA certificate file for Grafana's certificate, default CLAUDE_AGENT_GRAFANA_CA_FILE
+  GRAFANA_RESOLVED_MINUTES  default 10: how long since a Grafana issue's alert last fired, it opened or its still firing
+                     comment was updated, before it can be closed for not being active
+  DRY_RUN            reconcile-grafana's, true to only print the issues it would close
 """
 
 import datetime
@@ -88,13 +109,14 @@ import hashlib
 import json
 import os
 import re
+import ssl
 import subprocess
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.6"
+VERSION = "2.7"
 
 MARKER = "<!-- alert-fingerprint: {} -->"
 MARKER_RE = re.compile(r"<!-- alert-fingerprint: ([A-Za-z0-9_.:-]{1,128}) -->")
@@ -127,6 +149,11 @@ FLUX_RESOURCES = {
 WEBHOOK_SOURCES = {"grafana": "Grafana", "alertmanager": "Alertmanager", "newrelic": "New Relic"}
 # What a webhook alert's generatorURL links to, by source: New Relic's payload puts its issue's page there
 GENERATOR_LINKS = {"newrelic": "New Relic issue"}
+# A Grafana issue, as webhook_alerts writes its body: its source line, and its alert rule link, the alert's generatorURL
+GRAFANA_SOURCE_RE = re.compile(r"^\*\*Source:\*\* Grafana, ", re.M)
+GRAFANA_RULE_RE = re.compile(r"\[Alert rule\]\((https?://[^\s()<>]+)\)")
+# Grafana's Alertmanager's alerts that are still active, whether or not they are silenced or inhibited
+GRAFANA_ALERTS_PATH = "/api/alertmanager/grafana/api/v2/alerts?active=true&silenced=true&inhibited=true&unprocessed=true"
 MAX_TITLE = 200
 MAX_BODY = 60000
 
@@ -633,6 +660,143 @@ def clusters(target_kubeconfig=None, run=subprocess.run):
     return found
 
 
+def origin(url):
+    """A URL's scheme, host and port, in lower case, None when it isn't an http(s) URL."""
+    try:
+        parsed = urllib.parse.urlsplit(str(url or ""))
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    default = {"http": 80, "https": 443}[parsed.scheme]
+    return f"{parsed.scheme}://{parsed.hostname.lower()}" + (f":{port}" if port and port != default else "")
+
+
+class Grafana:
+    """Reads Grafana's active alerts, with a token that can read them, a Viewer's is enough."""
+
+    def __init__(self, url, token=None, ca_file=None):
+        self.url = url.rstrip("/")
+        self.token = token
+        self.context = ssl.create_default_context(cafile=ca_file) if ca_file else None
+
+    def get(self, path):
+        req = urllib.request.Request(self.url + path)
+        if self.token:
+            req.add_header("Authorization", f"Bearer {self.token}")
+        req.add_header("Accept", "application/json")
+        req.add_header("User-Agent", "alert-issues")
+        try:
+            with urllib.request.urlopen(req, timeout=30, context=self.context) as resp:
+                return json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"GET {path}: HTTP {e.code}") from None
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            raise RuntimeError(f"GET {path}: {e}") from None
+
+    def active(self):
+        """(fingerprints, origins): the fingerprints of the alerts Grafana has active, firing, silenced or inhibited,
+        and the origins its alert rule links have: its appUrl's, the URL it is reached at, and its alerts'
+        generatorURLs'. Raises RuntimeError when it can't read them, or they don't parse."""
+        alerts = self.get(GRAFANA_ALERTS_PATH)
+        if not isinstance(alerts, list):
+            raise RuntimeError(f"GET {GRAFANA_ALERTS_PATH}: not a list of alerts")
+        fingerprints, origins = set(), {origin(self.url)}
+        for a in alerts:
+            fingerprint = a.get("fingerprint") if isinstance(a, dict) else None
+            if not isinstance(fingerprint, str) or not FINGERPRINT_RE.match(fingerprint):
+                raise RuntimeError(f"GET {GRAFANA_ALERTS_PATH}: an alert without a valid fingerprint")
+            fingerprints.add(fingerprint)
+            origins.add(origin(a.get("generatorURL")))
+        try:
+            settings = self.get("/api/frontend/settings")
+            origins.add(origin(settings.get("appUrl") if isinstance(settings, dict) else None))
+        except RuntimeError as e:
+            print(f"::notice::Can't read Grafana's appUrl, matching issues on the URL it is reached at: {e}")
+        origins.discard(None)
+        return fingerprints, origins
+
+
+def grafana_issue(issue):
+    """The fingerprint and alert rule link of an open Grafana issue, (None, None) for any other issue."""
+    body = issue.get("body") or ""
+    marker = MARKER_RE.search(body)
+    if not marker or marker.group(1).startswith("flux-") or not GRAFANA_SOURCE_RE.search(body):
+        return None, None
+    rule = GRAFANA_RULE_RE.search(body)
+    return marker.group(1), (rule.group(1) if rule else None)
+
+
+def reconcile_grafana(gh, grafana, alert_label, agent_label, close_on_resolve, minutes, now=None, dry_run=False):
+    """Closes the open Grafana issues whose alerts Grafana no longer lists as active, as the notification that said
+    they resolved may never have reached the workflow, see the module's docstring. Returns the actions, as handle does,
+    none when Grafana can't be read."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    try:
+        active, origins = grafana.active()
+    except RuntimeError as e:
+        print(f"::warning::Can't read Grafana's active alerts, leaving the Grafana issues open: {e}")
+        return []
+    print(f"Grafana has {len(active)} active alerts, at {', '.join(sorted(origins))}")
+    actions = []
+    for issue in gh.issues("open", alert_label):
+        fingerprint, rule = grafana_issue(issue)
+        if fingerprint is None:
+            continue
+        n = issue["number"]
+        if origin(rule) not in origins:
+            print(f"::notice::#{n}: its alert rule, {rule or 'not linked'}, isn't on this Grafana, skipping it")
+            actions.append(("skipped", fingerprint, n))
+            continue
+        if fingerprint in active:
+            print(f"#{n}: {fingerprint} is still active")
+            actions.append(("firing", fingerprint, n))
+            continue
+        fired = last_error(gh, issue)
+        if now - fired < datetime.timedelta(minutes=minutes):
+            print(f"#{n}: {fingerprint} isn't active, but it last fired at {fired.isoformat()}, less than {minutes} "
+                  "minutes ago")
+            actions.append(("recent", fingerprint, n))
+            continue
+        if dry_run:
+            print(f"#{n}: {fingerprint} isn't active, it last fired at {fired.isoformat()}, it would be closed")
+            actions.append(("would-close", fingerprint, n))
+            continue
+        details = (f"Grafana no longer lists alert `{fingerprint}` as active, firing, silenced or inhibited, and it last "
+                   f"fired at {fired.isoformat()}. The notification that said it had resolved didn't reach the alert "
+                   "workflow, e.g. its run was cancelled while it waited for a runner, so the scheduled check read "
+                   "Grafana's active alerts.")
+        action = resolve_issue(gh, issue, agent_label, close_on_resolve, "Resolved", details, comment_open=False)
+        actions.append(("closed" if action == "closed" else "resolved", fingerprint, n))
+    for action, fingerprint, number in actions:
+        print(f"{action} {fingerprint} #{number}")
+    return actions
+
+
+def grafana_from_env():
+    """The Grafana recover and reconcile-grafana read, by GRAFANA_URL, or the agent runner's settings, None when it
+    isn't set."""
+    url = os.environ.get("GRAFANA_URL") or os.environ.get("CLAUDE_AGENT_GRAFANA_URL") or ""
+    if not url:
+        return None
+    if not origin(url):
+        raise ValueError(f"GRAFANA_URL, {url!r}, isn't an http(s) URL")
+    ca = os.environ.get("GRAFANA_CA_FILE") or os.environ.get("CLAUDE_AGENT_GRAFANA_CA_FILE") or None
+    if ca and not os.path.isfile(ca):
+        print(f"::warning::GRAFANA_CA_FILE, {ca}, isn't a file, using the system's CAs")
+        ca = None
+    return Grafana(url, os.environ.get("GRAFANA_SERVICE_ACCOUNT_TOKEN") or None, ca)
+
+
+def grafana_minutes():
+    value = os.environ.get("GRAFANA_RESOLVED_MINUTES") or "10"
+    try:
+        return int(value)
+    except ValueError:
+        raise ValueError(f"GRAFANA_RESOLVED_MINUTES, {value!r}, isn't a number")
+
+
 def flux_ready(obj, now, minutes):
     """(True, since) when the Flux object has been Ready, with its latest generation and not suspended, for minutes,
     otherwise (False, why)."""
@@ -667,7 +831,8 @@ def last_error(gh, issue):
 
 def recover(gh, alert_label, agent_label, close_on_resolve, minutes, readable, now=None):
     """Closes the open Flux issues whose objects have recovered without a recovery event reaching the workflow, see the
-    module's docstring. readable is clusters()'s result. Returns the actions, as handle does."""
+    module's docstring. readable is clusters()'s result, or a function returning it, called when there is a Flux issue to
+    read. Returns the actions, as handle does."""
     now = now or datetime.datetime.now(datetime.timezone.utc)
     actions = []
     for issue in gh.issues("open", alert_label):
@@ -686,6 +851,8 @@ def recover(gh, alert_label, agent_label, close_on_resolve, minutes, readable, n
             print(f"::notice::#{n}: {kind} isn't a Flux kind it reads, skipping it")
             actions.append(("skipped", fingerprint, n))
             continue
+        if callable(readable):
+            readable = readable()
         if not cluster or cluster.group(1) not in readable:
             where = f"cluster {cluster.group(1)}" if cluster else "no cluster in its metadata"
             print(f"::notice::#{n}: {kind} {namespace}/{name}, {where}, isn't a cluster it can read, skipping it")
@@ -764,14 +931,16 @@ def recovery_settings():
 
 
 def flux_open(gh, alert_label):
-    """How many open alert issues are Flux's, the issues recover reads, so the workflow can skip recover's runner when
-    there are none."""
-    count = 0
+    """(flux, grafana): how many open alert issues are Flux's and Grafana's, the issues recover reads, so the workflow
+    can skip recover's runner when there are none."""
+    flux = grafana = 0
     for issue in gh.issues("open", alert_label):
         marker = MARKER_RE.search(issue.get("body") or "")
         if marker and marker.group(1).startswith("flux-"):
-            count += 1
-    return count
+            flux += 1
+        elif grafana_issue(issue)[0]:
+            grafana += 1
+    return flux, grafana
 
 
 def load_state(path):
@@ -804,14 +973,14 @@ def target_repo():
 
 
 def main(argv):
-    if len(argv) != 2 or argv[1] not in ("handle", "state-key", "recover", "flux-open"):
+    if len(argv) != 2 or argv[1] not in ("handle", "state-key", "recover", "flux-open", "reconcile-grafana"):
         print(__doc__, file=sys.stderr)
         return 2
     now = datetime.datetime.now(datetime.timezone.utc)
     if argv[1] == "flux-open":
         try:
             interval, record = recovery_settings()
-            count = flux_open(target_repo(), os.environ.get("ALERT_LABEL") or "alert")
+            count, grafana = flux_open(target_repo(), os.environ.get("ALERT_LABEL") or "alert")
         except (ValueError, RuntimeError) as e:
             print(f"::error::{e}", file=sys.stderr)
             return 1
@@ -821,6 +990,7 @@ def main(argv):
             print(f"::notice::recover last ran at {last.isoformat()}, less than {interval} minutes ago, so it isn't "
                   "due", file=sys.stderr)
         print(f"count={count}")
+        print(f"grafana={grafana}")
         print(f"due={str(due).lower()}")
         return 0
     if argv[1] == "recover":
@@ -835,15 +1005,45 @@ def main(argv):
             if record:
                 record_recovery(record, now)
             minutes = int(os.environ.get("FLUX_RECOVERED_MINUTES") or "15")
+            resolved_minutes = grafana_minutes()
+            grafana = grafana_from_env()
             gh = target_repo()
-            recover(
-                gh,
+            alert_label = os.environ.get("ALERT_LABEL") or "alert"
+            agent_label = os.environ.get("AGENT_LABEL") or "claude"
+            close = (os.environ.get("CLOSE_ON_RESOLVE") or "true").lower() == "true"
+            failed = None
+            try:
+                recover(gh, alert_label, agent_label, close, minutes,
+                        lambda: clusters(os.environ.get("TARGET_KUBECONFIG")), now)
+            except RuntimeError as e:
+                # The Grafana issues are still read
+                failed = e
+            if grafana is None:
+                print("::notice::Neither GRAFANA_URL nor CLAUDE_AGENT_GRAFANA_URL is set, leaving the Grafana issues")
+            else:
+                reconcile_grafana(gh, grafana, alert_label, agent_label, close, resolved_minutes, now)
+            if failed:
+                raise failed
+        except (ValueError, RuntimeError) as e:
+            print(f"::error::{e}", file=sys.stderr)
+            return 1
+        return 0
+    if argv[1] == "reconcile-grafana":
+        try:
+            resolved_minutes = grafana_minutes()
+            grafana = grafana_from_env()
+            if grafana is None:
+                print("::error::Neither GRAFANA_URL nor CLAUDE_AGENT_GRAFANA_URL is set", file=sys.stderr)
+                return 1
+            reconcile_grafana(
+                target_repo(),
+                grafana,
                 os.environ.get("ALERT_LABEL") or "alert",
                 os.environ.get("AGENT_LABEL") or "claude",
                 (os.environ.get("CLOSE_ON_RESOLVE") or "true").lower() == "true",
-                minutes,
-                clusters(os.environ.get("TARGET_KUBECONFIG")),
+                resolved_minutes,
                 now,
+                (os.environ.get("DRY_RUN") or "false").lower() == "true",
             )
         except (ValueError, RuntimeError) as e:
             print(f"::error::{e}", file=sys.stderr)

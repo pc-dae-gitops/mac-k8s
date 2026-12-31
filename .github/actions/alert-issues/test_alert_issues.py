@@ -262,14 +262,14 @@ class AlertIssuesTest(unittest.TestCase):
         self.assertEqual(len(self.stub.issues), 1)
         self.assertTrue(self.stub.comments[100][0].startswith("Still firing."))
 
-    def test_flux_open_counts_only_open_flux_issues(self):
-        self.assertEqual(ai.flux_open(self.gh, "alert"), 0)
+    def test_flux_open_counts_only_open_flux_and_grafana_issues(self):
+        self.assertEqual(ai.flux_open(self.gh, "alert"), (0, 0))
         self.handle(grafana(galert("aaaa000000000001")))
         self.handle(flux("error", "BuildFailed", name="apps"))
         self.handle(flux("error", "BuildFailed", name="infra"))
-        self.assertEqual(ai.flux_open(self.gh, "alert"), 2)
+        self.assertEqual(ai.flux_open(self.gh, "alert"), (2, 1))
         self.handle(flux("info", "ReconciliationSucceeded", name="infra"))
-        self.assertEqual(ai.flux_open(self.gh, "alert"), 1)
+        self.assertEqual(ai.flux_open(self.gh, "alert"), (1, 1))
 
     def test_issue_asks_the_agent_to_heal_before_handing_over(self):
         # Issue #143: humans only approve pull requests, so the issue asks the agent to recover the cluster itself and
@@ -806,6 +806,10 @@ class CliTest(unittest.TestCase):
         self.env = dict(os.environ, GITHUB_EVENT_PATH=f.name, GH_TOKEN="test-token", GITHUB_REPOSITORY=REPO,
                         GITHUB_API_URL=f"http://127.0.0.1:{self.server.server_port}")
         self.env.pop("TARGET_REPO", None)
+        # The agent's runner has these, the tests must never read its Grafana
+        for name in ("GRAFANA_URL", "CLAUDE_AGENT_GRAFANA_URL", "GRAFANA_SERVICE_ACCOUNT_TOKEN", "GRAFANA_CA_FILE",
+                     "CLAUDE_AGENT_GRAFANA_CA_FILE", "GRAFANA_RESOLVED_MINUTES", "DRY_RUN"):
+            self.env.pop(name, None)
 
     def tearDown(self):
         self.server.shutdown()
@@ -825,7 +829,7 @@ class CliTest(unittest.TestCase):
     def test_flux_open_prints_the_count(self):
         out = self.run_cli("flux-open")
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertEqual(out.stdout, "count=0\ndue=true\n")
+        self.assertEqual(out.stdout, "count=0\ngrafana=0\ndue=true\n")
 
     def test_recovery_is_due_once_the_interval_has_passed(self):
         now = ai.timestamp("2026-12-29T13:00:00Z")
@@ -854,17 +858,17 @@ class CliTest(unittest.TestCase):
         self.env["RECOVERY_INTERVAL_MINUTES"] = "10"
         out = self.run_cli("flux-open")
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertEqual(out.stdout, "count=0\ndue=false\n")
+        self.assertEqual(out.stdout, "count=0\ngrafana=0\ndue=false\n")
         self.assertIn("isn't due", out.stderr)
         self.env["RECOVERY_INTERVAL_MINUTES"] = "0"  # schedule and workflow_dispatch
-        self.assertEqual(self.run_cli("flux-open").stdout, "count=0\ndue=true\n")
+        self.assertEqual(self.run_cli("flux-open").stdout, "count=0\ngrafana=0\ndue=true\n")
         record, _ = self.recovery_record(11)
         self.env["RECOVERY_INTERVAL_MINUTES"] = "10"
-        self.assertEqual(self.run_cli("flux-open").stdout, "count=0\ndue=true\n")
+        self.assertEqual(self.run_cli("flux-open").stdout, "count=0\ngrafana=0\ndue=true\n")
         with open(record, "w") as f:
             f.write("not json")
         out = self.run_cli("flux-open")
-        self.assertEqual(out.stdout, "count=0\ndue=true\n")
+        self.assertEqual(out.stdout, "count=0\ngrafana=0\ndue=true\n")
         self.assertIn("::warning::Ignoring the recovery record", out.stderr)
         self.env["RECOVERY_INTERVAL_MINUTES"] = "ten"
         self.assertEqual(self.run_cli("flux-open").returncode, 1)
@@ -902,7 +906,7 @@ class CliTest(unittest.TestCase):
             last = ai.timestamp(json.load(f)["last"])
         self.assertLess(ai.datetime.datetime.now(ai.datetime.timezone.utc) - last, ai.datetime.timedelta(minutes=1))
         # The next dispatch's flux-open finds it isn't due
-        self.assertEqual(self.run_cli("flux-open").stdout, "count=0\ndue=false\n")
+        self.assertEqual(self.run_cli("flux-open").stdout, "count=0\ngrafana=0\ndue=false\n")
 
     def test_invalid_repository_fails(self):
         self.env["GITHUB_REPOSITORY"] = "not a repo"
@@ -935,7 +939,7 @@ class CliTest(unittest.TestCase):
         self.env["TARGET_KUBECONFIG"] = "/nonexistent"
         out = self.run_cli("recover")
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertEqual(out.stdout.strip().splitlines()[-1], f"closed {alert.fingerprint} #100")
+        self.assertIn(f"closed {alert.fingerprint} #100", out.stdout.strip().splitlines())
         self.assertEqual(self.stub.issues[0]["state"], "closed")
         self.env["FLUX_RECOVERED_MINUTES"] = "soon"
         self.assertEqual(self.run_cli("recover").returncode, 1)
@@ -973,6 +977,232 @@ class CliTest(unittest.TestCase):
         self.assertEqual(self.run_cli("state-key").stdout, "key=\n")
         self.env["FLUX_GRACE_MINUTES"] = "five"
         self.assertEqual(self.run_cli("state-key").returncode, 1)
+
+
+class GrafanaStub:
+    """Grafana's Alertmanager API and frontend settings, as a Viewer's token reads them."""
+
+    def __init__(self):
+        self.alerts = []
+        self.app_url = "http://grafana.kubernetes.local.internal:3000/"
+        self.status = 200
+        self.raw = None  # a body to send instead of the alerts, e.g. one that doesn't parse
+        self.calls = []
+
+    def serve(self):
+        stub = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                stub.calls.append((self.path, self.headers.get("Authorization")))
+                if self.path == ai.GRAFANA_ALERTS_PATH:
+                    data = stub.raw if stub.raw is not None else json.dumps(stub.alerts).encode()
+                    code = stub.status
+                elif self.path == "/api/frontend/settings" and stub.app_url is not None:
+                    data, code = json.dumps({"appUrl": stub.app_url}).encode(), 200
+                else:
+                    data, code = b'{"message": "Not found"}', 404
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return f"http://127.0.0.1:{self.server.server_port}"
+
+    def active(self, fingerprint, rule="k8s-kubepodnotready"):
+        self.alerts.append({"fingerprint": fingerprint, "status": {"state": "active", "silencedBy": [], "inhibitedBy": []},
+                            "labels": {"alertname": "KubePodNotReady"},
+                            "generatorURL": f"http://grafana.kubernetes.local.internal:3000/alerting/grafana/{rule}/view"})
+
+
+class ReconcileGrafanaTest(unittest.TestCase):
+    """reconcile-grafana closes the open Grafana issues whose alerts Grafana no longer lists as active, whose resolved
+    notification was lost when a newer one cancelled its pending run, issue #237, e.g. pc-dae-gitops/aws-eks-voters#449."""
+
+    def setUp(self):
+        self.stub = Stub()
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(self.stub))
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.gh = ai.GitHub(f"http://127.0.0.1:{self.server.server_port}", "test-token", REPO)
+        self.grafana_stub = GrafanaStub()
+        self.grafana = ai.Grafana(self.grafana_stub.serve() + "/", "viewer-token")
+
+    def tearDown(self):
+        for s in (self.server, self.grafana_stub.server):
+            s.shutdown()
+            s.server_close()
+
+    def open_issue(self, fingerprint, created="2026-12-31T15:42:00Z", labels=("alert", "claude"),
+                   generator="http://grafana.kubernetes.local.internal:3000/alerting/grafana/k8s-kubepodnotready/view?orgId=1",
+                   event=None):
+        """An open issue as handle raises it for a Grafana alert."""
+        if event is None:
+            alert = galert(fingerprint, cluster=CLUSTER, namespace="voters", pod="sim-manager-6db976c7cc-blbsf")
+            alert["generatorURL"] = generator
+            event = grafana(alert)
+        with redirect_stdout(io.StringIO()):
+            alert = ai.parse(event)[0]
+        number = 100 + len(self.stub.issues)
+        self.stub.issues.append({"number": number, "title": alert.title, "body": ai.issue_body(alert, None),
+                                 "state": "open", "created_at": created, "labels": [{"name": l} for l in labels]})
+        return number
+
+    def reconcile(self, close=True, minutes=10, now="2026-12-31T17:00:00Z", dry_run=False):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            actions = ai.reconcile_grafana(self.gh, self.grafana, "alert", "claude", close, minutes,
+                                           ai.timestamp(now), dry_run)
+        self.output = out.getvalue()
+        return actions
+
+    def test_inactive_alert_closes_its_issue(self):
+        self.grafana_stub.active("da2a84794f2c7106", rule="k8s-kubenodecpuhigh")
+        n = self.open_issue("c6b4def44946c491")
+        self.assertEqual(self.reconcile(), [("closed", "c6b4def44946c491", n)])
+        self.assertEqual(self.stub.issues[0]["state"], "closed")
+        self.assertEqual(self.stub.issues[0]["state_reason"], "completed")
+        self.assertTrue(self.stub.comments[n][0].startswith("Resolved, closing."))
+        self.assertIn("Grafana no longer lists alert `c6b4def44946c491` as active", self.stub.comments[n][0])
+        self.assertEqual({c[1] for c in self.grafana_stub.calls}, {"Bearer viewer-token"})
+
+    def test_active_alert_stays_open(self):
+        self.grafana_stub.active("c6b4def44946c491")
+        n = self.open_issue("c6b4def44946c491")
+        self.assertEqual(self.reconcile(), [("firing", "c6b4def44946c491", n)])
+        self.assertEqual(self.stub.issues[0]["state"], "open")
+        self.assertNotIn(n, self.stub.comments)
+
+    def test_new_issue_stays_open(self):
+        n = self.open_issue("c6b4def44946c491", created="2026-12-31T16:55:00Z")
+        self.assertEqual(self.reconcile(), [("recent", "c6b4def44946c491", n)])
+        self.assertEqual(self.reconcile(minutes=5)[0][0], "closed")
+
+    def test_recent_still_firing_comment_keeps_it_open(self):
+        n = self.open_issue("c6b4def44946c491", created="2026-12-31T12:00:00Z")
+        comment = self.stub.add_comment(n, ai.still_firing_body(
+            ai.Alert("grafana", "x", "firing", "t", "d"), ai.timestamp("2026-12-31T12:00:00Z"), 2,
+            ai.timestamp("2026-12-31T16:55:00Z")), created_at="2026-12-31T13:00:00Z")
+        comment["updated_at"] = "2026-12-31T16:55:00Z"
+        self.assertEqual(self.reconcile()[0][0], "recent")
+
+    def test_open_pull_request_keeps_it_open_without_commenting(self):
+        """Every scheduled run would comment again, so it only notes it in its log, as recover does."""
+        n = self.open_issue("c6b4def44946c491")
+        self.stub.pulls.append({"number": 7, "body": f"Fixes #{n}"})
+        self.assertEqual(self.reconcile(), [("resolved", "c6b4def44946c491", n)])
+        self.assertEqual(self.stub.issues[0]["state"], "open")
+        self.assertNotIn(n, self.stub.comments)
+
+    def test_human_took_it_stays_open(self):
+        n = self.open_issue("c6b4def44946c491")
+        self.stub.remove_label(n, "claude", "someone")
+        self.assertEqual(self.reconcile()[0][0], "resolved")
+        self.assertEqual(self.stub.issues[0]["state"], "open")
+
+    def test_agent_handed_over_closes(self):
+        n = self.open_issue("c6b4def44946c491")
+        self.stub.remove_label(n, "claude", "pc-dae-claude-agent[bot]")
+        self.assertEqual(self.reconcile()[0][0], "closed")
+
+    def test_close_on_resolve_off(self):
+        self.open_issue("c6b4def44946c491")
+        self.assertEqual(self.reconcile(close=False)[0][0], "resolved")
+        self.assertEqual(self.stub.issues[0]["state"], "open")
+
+    def test_dry_run_closes_nothing(self):
+        n = self.open_issue("c6b4def44946c491")
+        self.assertEqual(self.reconcile(dry_run=True), [("would-close", "c6b4def44946c491", n)])
+        self.assertEqual(self.stub.issues[0]["state"], "open")
+        self.assertNotIn(n, self.stub.comments)
+
+    def test_flux_newrelic_and_alertmanager_issues_are_untouched(self):
+        self.open_issue("x", event=flux("error", "BuildFailed", cluster=CLUSTER))
+        with open(os.path.join(HERE, "testdata", "newrelic-firing.json")) as f:
+            request = json.load(f)
+        self.open_issue("x", event={"action": request["event_type"], "client_payload": request["client_payload"]})
+        self.open_issue("x", event=alertmanager(amalert("aaaa000000000002")))
+        self.assertEqual(self.reconcile(), [])
+        self.assertEqual({i["state"] for i in self.stub.issues}, {"open"})
+        self.assertFalse([c for c in self.stub.calls if c[0] != "GET"])
+
+    def test_another_grafanas_issue_is_skipped(self):
+        n = self.open_issue("c6b4def44946c491", generator="https://grafana.eks.example.com/alerting/grafana/x/view")
+        self.assertEqual(self.reconcile(), [("skipped", "c6b4def44946c491", n)])
+        self.assertEqual(self.stub.issues[0]["state"], "open")
+
+    def test_issue_on_the_url_it_is_reached_at_is_read_without_app_url(self):
+        self.grafana_stub.app_url = None
+        n = self.open_issue("c6b4def44946c491", generator=self.grafana.url + "/alerting/grafana/x/view")
+        other = self.open_issue("ffff000000000009")
+        self.assertEqual(self.reconcile(), [("closed", "c6b4def44946c491", n), ("skipped", "ffff000000000009", other)])
+        self.assertIn("Can't read Grafana's appUrl", self.output)
+        # An active alert's generatorURL shows Grafana's own URL
+        self.grafana_stub.active("aaaa000000000003")
+        self.assertEqual(self.reconcile(), [("closed", "ffff000000000009", other)])
+
+    def test_unreachable_or_malformed_grafana_closes_nothing(self):
+        self.open_issue("c6b4def44946c491")
+        for status, raw in ((500, b"{}"), (200, b"not json"), (200, b'{"alerts": []}'),
+                            (200, b'[{"fingerprint": "bad fingerprint!"}]'), (200, b'["x"]')):
+            self.grafana_stub.status, self.grafana_stub.raw = status, raw
+            self.assertEqual(self.reconcile(), [], raw)
+            self.assertIn("::warning::Can't read Grafana's active alerts", self.output)
+        self.grafana = ai.Grafana("http://127.0.0.1:1", "viewer-token")
+        self.assertEqual(self.reconcile(), [])
+        self.assertIn("::warning::Can't read Grafana's active alerts", self.output)
+        self.assertEqual(self.stub.issues[0]["state"], "open")
+        self.assertFalse([c for c in self.stub.calls if c[0] != "GET"])
+
+    def test_origin(self):
+        self.assertEqual(ai.origin("HTTP://Grafana.Example.com:80/x"), "http://grafana.example.com")
+        self.assertEqual(ai.origin("https://grafana.example.com:3000/"), "https://grafana.example.com:3000")
+        self.assertIsNone(ai.origin("javascript:alert(1)"))
+        self.assertIsNone(ai.origin(None))
+        self.assertIsNone(ai.origin("http://host:notaport/"))
+
+    def test_flux_open_counts_grafana_issues(self):
+        self.open_issue("c6b4def44946c491")
+        self.open_issue("x", event=flux("error", "BuildFailed", cluster=CLUSTER))
+        self.open_issue("x", event=alertmanager(amalert("aaaa000000000002")))
+        self.assertEqual(ai.flux_open(self.gh, "alert"), (1, 1))
+
+    def run_cli(self, command, **env):
+        env = dict({k: v for k, v in os.environ.items() if "GRAFANA" not in k}, GH_TOKEN="test-token",
+                   GITHUB_REPOSITORY=REPO, GITHUB_API_URL=self.gh.api, PATH=tempfile.mkdtemp(), **env)
+        env.pop("TARGET_REPO", None)
+        env.pop("GITHUB_EVENT_PATH", None)
+        return subprocess.run([sys.executable, "-I", os.path.join(HERE, "alert_issues.py"), command],
+                              env=env, capture_output=True, text=True)
+
+    def test_cli(self):
+        n = self.open_issue("c6b4def44946c491", created="2000-01-01T00:00:00Z")
+        url = self.grafana.url
+        out = self.run_cli("reconcile-grafana", GRAFANA_URL=url, DRY_RUN="true")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.strip().splitlines()[-1], f"would-close c6b4def44946c491 #{n}")
+        self.assertEqual(self.stub.issues[0]["state"], "open")
+        self.assertEqual(self.run_cli("reconcile-grafana").returncode, 1)  # no Grafana
+        self.assertEqual(self.run_cli("reconcile-grafana", GRAFANA_URL="ftp://x").returncode, 1)
+        self.assertEqual(self.run_cli("reconcile-grafana", GRAFANA_URL=url, GRAFANA_RESOLVED_MINUTES="ten").returncode, 1)
+        # recover, as the scheduled job runs it on the agent's runner, with no kubectl and no Flux issue, reads the
+        # agent's Grafana settings and closes it
+        out = self.run_cli("recover", CLAUDE_AGENT_GRAFANA_URL=url, GRAFANA_SERVICE_ACCOUNT_TOKEN="viewer-token")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.strip().splitlines()[-1], f"closed c6b4def44946c491 #{n}")
+        self.assertNotIn("cluster-config", out.stdout + out.stderr)  # no Flux issue, so no cluster read
+        self.assertEqual(self.stub.issues[0]["state"], "closed")
+        # Without a Grafana it leaves the Grafana issues alone
+        self.open_issue("ffff000000000009", created="2000-01-01T00:00:00Z")
+        out = self.run_cli("recover")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("leaving the Grafana issues", out.stdout)
+        self.assertEqual(self.stub.issues[1]["state"], "open")
 
 
 class RenderedPayloadTest(unittest.TestCase):
