@@ -601,16 +601,50 @@ class AlertIssuesTest(unittest.TestCase):
     def test_alert_key(self):
         labels = {"alertname": "KubeNodeMemoryHigh", "cluster": "c", "nodeName": "n", "severity": "warning",
                   "priority": "HIGH", "pod": ""}
-        key = ai.alert_key("newrelic", labels)
+        key = ai.alert_key("newrelic", labels, "fp-1")
         self.assertRegex(key, r"^key-[0-9a-f]{16}$")
         # Labels that change between incidents, and empty ones, don't change it
         self.assertEqual(key, ai.alert_key("newrelic", {**labels, "severity": "critical", "priority": "CRITICAL",
-                                                        "id": "2"}))
-        self.assertEqual(key, ai.alert_key("newrelic", {k: v for k, v in labels.items() if k != "pod"}))
+                                                        "id": "2", "nr.alerts.incidentId": "3", "issueId": "4"},
+                                           "fp-2"))
+        self.assertEqual(key, ai.alert_key("newrelic", {k: v for k, v in labels.items() if k != "pod"}, "fp-3"))
+        # Any other label tells alerts apart, not only a fixed list
         for change in ({"nodeName": "m"}, {"cluster": "d"}, {"alertname": "X"}, {"pod": "p"}, {"container": "c"},
-                       {"k8s.container.name": "c"}, {"namespace": "x"}):
-            self.assertNotEqual(key, ai.alert_key("newrelic", {**labels, **change}), change)
-        self.assertNotEqual(key, ai.alert_key("grafana", labels))
+                       {"k8s.container.name": "c"}, {"namespace": "x"}, {"deployment": "api"}, {"service": "web"},
+                       {"persistentvolumeclaim": "data"}, {"mountpoint": "/var"}, {"device": "sda"}):
+            self.assertNotEqual(key, ai.alert_key("newrelic", {**labels, **change}, "fp-1"), change)
+        # Grafana's and Alertmanager's fingerprints are stable, their key is the fingerprint
+        self.assertEqual(ai.alert_key("grafana", labels, "aaaa000000000001"), "aaaa000000000001")
+        self.assertEqual(ai.alert_key("alertmanager", labels, "1a2b3c4d5e6f7a8b"), "1a2b3c4d5e6f7a8b")
+
+    def test_alerts_differing_in_an_unlisted_label_dont_share_an_issue(self):
+        self.reopening(self.newrelic("newrelic-node-firing.json"))
+        self.stub.add_status(100)
+        self.reopening(self.newrelic("newrelic-node-resolved.json"))
+        other = self.newrelic("newrelic-node-refiring.json")
+        other["client_payload"]["alerts"][0]["labels"]["deployment"] = "voters-api"
+        self.assertEqual([a[0] for a in self.reopening(other)], ["opened"])
+        self.assertNotIn("raised before", self.stub.issues[1]["body"])
+        # Grafana alerts with the same name and different labels have different fingerprints, so different keys
+        self.reopening(grafana(galert("aaaa00000000000d", pod="a")))
+        self.stub.add_status(102)
+        self.reopening(grafana(galert("aaaa00000000000d", "resolved", pod="a")))
+        self.assertEqual([a[0] for a in self.reopening(grafana(galert("aaaa00000000000c", pod="b")))], ["opened"])
+
+    def test_reopen_is_not_capped(self):
+        self.reopening(self.newrelic("newrelic-node-firing.json"))
+        self.stub.add_status(100)
+        self.reopening(self.newrelic("newrelic-node-resolved.json"))
+        with redirect_stdout(io.StringIO()):
+            ai.handle(grafana(galert("dddd000000000011"), galert("dddd000000000012")), self.gh, "alert", "claude",
+                      True, 2)
+            # Two issues are open, the limit: the flapping alert's issue is reopened all the same
+            actions = ai.handle(self.newrelic("newrelic-node-refiring.json"), self.gh, "alert", "claude", True, 2,
+                                0, None, 30, "pc-dae-claude-agent[bot]", ai.timestamp("2026-12-31T21:05:00Z"))
+            self.assertEqual([a[0] for a in actions], ["reopened"])
+            # Three are open now, above the limit, so a new alert waits
+            actions = ai.handle(grafana(galert("dddd000000000013")), self.gh, "alert", "claude", True, 2)
+            self.assertEqual([a[0] for a in actions], ["capped"])
 
     def test_grafana_flapping_reopens_too(self):
         self.reopening(grafana(galert("aaaa00000000000f")))
@@ -627,7 +661,7 @@ class AlertIssuesTest(unittest.TestCase):
         issue = self.stub.issues[0]
         issue["body"] = re.sub(r"\n<!-- alert-key: \S+ -->", "", issue["body"])
         self.assertEqual([a[0] for a in self.reopening(grafana(galert("aaaa00000000000e")))], ["reopened"])
-        self.assertRegex(issue["body"], r"<!-- alert-key: key-[0-9a-f]{16} -->")
+        self.assertIn("<!-- alert-key: aaaa00000000000e -->", issue["body"])
 
     def test_newrelic_without_tags_has_no_where(self):
         self.handle(self.newrelic("newrelic-no-tags.json"))

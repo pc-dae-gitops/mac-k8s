@@ -118,11 +118,11 @@ name, in an HTML comment. The workflow finds an alert's issue among the open iss
 the search API, which lags.
 
 The body also holds the alert's key, which is the same for every notification of the same alert even when its
-fingerprint changes: New Relic's fingerprint is its issue's ID, which is new for every incident. The key is a hash of the
-source, `alertname` and the identifying labels that are set, `cluster`, `namespace`, `pod`, `container`, `node`,
-`nodeName`, `instance`, `job`, `policy`, `k8s.container.name` and `k8s.node.name`, so alerts with the same name on
-different nodes or pods have different keys. Labels that change between incidents, e.g. `severity` or `priority`, aren't
-in it. A Flux alert's key is its fingerprint. The workflow finds a closed issue for the same alert by its key, or by its
+fingerprint changes: New Relic's fingerprint is its issue's ID, which is new for every incident. A New Relic alert's key
+is a hash of the source and every label that is set, except those that change between incidents, `severity`,
+`priority`, `id`, `state`, `status` and any whose name contains `incident` or `issue`, so alerts with the same name that
+differ in any other label, e.g. their node, pod, deployment or mountpoint, have different keys. A Grafana, Alertmanager
+or Flux alert's key is its fingerprint, which is already the same for every notification of the same alert. The workflow finds a closed issue for the same alert by its key, or by its
 fingerprint for an issue opened before keys were recorded.
 
 | Alert | Open issue | Action |
@@ -137,7 +137,8 @@ fingerprint for an issue opened before keys were recorded.
 | a Grafana alert no longer active, on schedule or after an alert dispatch | yes | The `flux-recovery` job closes it, with the same rules as a resolved alert, when Grafana no longer lists the alert as active and it last fired at least `grafana-resolved-minutes` ago, 10 by default, see Grafana alerts whose resolve is lost. When it leaves the issue open it doesn't comment |
 
 No new issue is opened while `max-open-issues`, 10 by default, alert issues are open, so an alert storm can't flood
-the agent. The workflow logs a warning for each alert it skips, and raises it on its next notification once there is
+the agent. Reopening a flapping alert's issue isn't capped, as it doesn't start the agent and the alert would otherwise
+have no issue, so a reopen can take the count above `max-open-issues`; new issues then wait until it is below it again. The workflow logs a warning for each alert it skips, and raises it on its next notification once there is
 room.
 
 ## One alert at a time

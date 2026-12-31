@@ -24,13 +24,15 @@ githubdispatch Provider, send the events. For each alert in an event:
   ran, it opens a new issue, as the agent only starts on an issue being opened.
 
 The same alert is found by its key, not only its fingerprint: New Relic's fingerprint is its issue's ID, which changes
-with every incident, so a resolve followed by a new incident a minute later has a new fingerprint. The key is a hash of
-the source, the alertname and the identifying labels that are set, KEY_LABELS, e.g. cluster, namespace, pod, nodeName and
-container, so alerts with the same name on different nodes or pods have different keys. A Flux alert's key is its
-fingerprint, already stable. The "raised before in #N" link uses the key too, and the fingerprint for issues opened
+with every incident, so a resolve followed by a new incident a minute later has a new fingerprint. A New Relic alert's
+key is a hash of the source and every label that is set except the VOLATILE_LABELS, e.g. severity, priority and incident
+IDs, so alerts with the same name that differ in any other label, e.g. their node, pod or deployment, have different
+keys. A Grafana, Alertmanager or Flux alert's key is its fingerprint, already stable. The "raised before in #N" link uses the key too, and the fingerprint for issues opened
 before keys were recorded.
 
-It opens no new issue while MAX_OPEN_ISSUES alert issues are open, so an alert storm can't flood the agent.
+It opens no new issue while MAX_OPEN_ISSUES alert issues are open, so an alert storm can't flood the agent. Reopening
+an issue isn't capped, as it doesn't start the agent, and the alert would otherwise get no issue at all, so a reopen can
+take the count of open issues above MAX_OPEN_ISSUES, and new issues wait until it is below it again.
 
 Flux alerts have no pending period of their own: notification-controller sends each event as it happens, and a
 Kustomization whose health check times out while its sources are still starting sends an error event at once. So a Flux
@@ -146,10 +148,14 @@ FINGERPRINT_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 # The alert's key, the same for every notification of the same alert, even when its fingerprint changes, issue #245
 KEY_MARKER = "<!-- alert-key: {} -->"
 KEY_MARKER_RE = re.compile(r"<!-- alert-key: ([A-Za-z0-9_.:-]{1,128}) -->")
-# The labels that tell apart alerts with the same name, in a key when they are set. Not the ones that change between
-# incidents of the same alert, e.g. severity or priority, or New Relic's incident's IDs
-KEY_LABELS = ("cluster", "namespace", "pod", "container", "node", "nodeName", "instance", "job", "policy",
-              "k8s.container.name", "k8s.node.name")
+# The sources whose fingerprint changes between incidents of the same alert, whose key is a hash of their labels.
+# Grafana's and Alertmanager's fingerprints are a hash of the alert's labels already, so are their keys
+KEYED_SOURCES = ("newrelic",)
+# The labels left out of a key, as they change between incidents of the same alert: its severity or priority, and New
+# Relic's incident's and issue's IDs. Every other label that is set is in it, so alerts differing in any other label,
+# e.g. deployment, service or mountpoint, have different keys
+VOLATILE_LABELS = ("severity", "priority", "id", "state", "status")
+VOLATILE_LABEL_RE = re.compile(r"incident|issue", re.I)
 # The firing again comment's record of when the issue was first reopened and how many times it has been
 REOPEN_MARKER = "<!-- alert-firing-again: first={} count={} -->"
 REOPEN_MARKER_RE = re.compile(r"<!-- alert-firing-again: first=(\S+) count=(\d+) -->")
@@ -298,15 +304,21 @@ def webhook_alerts(payload):
         other = {k: v for k, v in annotations.items() if k not in ("summary", "description") and not (k == "runbook_url" and runbook)}
         if other:
             details += ["", "**Annotations**", "", table(other)]
-        alerts.append(Alert(source, fingerprint, status, title, "\n".join(details), key=alert_key(source, labels)))
+        alerts.append(Alert(source, fingerprint, status, title, "\n".join(details), key=alert_key(source, labels, fingerprint)))
     return alerts
 
 
-def alert_key(source, labels):
-    """A webhook alert's key: a hash of its source, alertname and the KEY_LABELS that are set, the same for each
-    incident of the same alert, unlike New Relic's fingerprint, its issue's ID."""
+def alert_key(source, labels, fingerprint):
+    """A webhook alert's key, the same for each incident of the same alert. Its fingerprint, for sources whose
+    fingerprint is stable, Grafana and Alertmanager. For New Relic, whose fingerprint is its issue's ID, a hash of its
+    source and every label that is set except the VOLATILE_LABELS."""
+    if source not in KEYED_SOURCES:
+        return fingerprint
     labels = labels if isinstance(labels, dict) else {}
-    ident = {k: str(labels[k]) for k in KEY_LABELS if labels.get(k) not in (None, "")}
+    ident = {
+        str(k): str(v) for k, v in labels.items()
+        if v not in (None, "") and k not in VOLATILE_LABELS and not VOLATILE_LABEL_RE.search(str(k))
+    }
     ident["alertname"] = str(labels.get("alertname") or "")
     data = json.dumps([source, ident], sort_keys=True)
     return "key-" + hashlib.sha256(data.encode()).hexdigest()[:16]
@@ -670,7 +682,7 @@ def handle(event, gh, alert_label, agent_label, close_on_resolve, max_open=10, g
            reopen_minutes=0, agent_bot="pc-dae-claude-agent[bot]", now=None):
     """Raises, updates and closes the event's alerts' issues. state holds the Flux grace period records, it is
     changed in place. An issue for the same alert that closed less than reopen_minutes ago, which the agent is on, is
-    reopened rather than a new one opened."""
+    reopened rather than a new one opened, even when max_open issues are open, as reopening doesn't start the agent."""
     now = now or datetime.datetime.now(datetime.timezone.utc)
     alerts = parse(event)
     if not alerts:
