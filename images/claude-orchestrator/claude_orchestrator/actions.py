@@ -25,6 +25,13 @@ builds every patch itself from the action, never from the request, and only thes
              uninstall without hooks removes the operator. Only those in its status.inventory, in the release's
              namespace, of a kind whose CRD is in the inventory too, i.e. the release installed it, never another
              group's. The agent repeats it until every one has gone, then asks for uninstall-without-hooks
+  delete-orphaned
+             PushSecret, Job: an object a HelmRelease or Kustomization that no longer exists left behind, issue #242,
+             e.g. a Helm hook, which Helm doesn't delete on uninstall. Only one with Flux's helm.toolkit.fluxcd.io or
+             kustomize.toolkit.fluxcd.io name label, whose every such HelmRelease and Kustomization is gone, with no
+             owner references, and that keeps its data: a PushSecret only with spec.deletionPolicy None or unset, so the
+             provider, e.g. Vault, keeps the value, and an ExternalSecret, when configured, only with a
+             spec.target.creationPolicy other than Owner, so its Secret isn't deleted with it
 
 Those are the defaults. Which of these verbs are on, and for which kinds, comes from config.actions.allowed and kinds,
 issue #166, within what each verb is valid for, config.valid_for: the configuration can narrow or widen them, but can't
@@ -59,6 +66,8 @@ FORCE_AT = "reconcile.fluxcd.io/forceAt"
 SUSPENDED_BY = "claude-orchestrator/suspended-by"
 SUSPENDED_AT = "claude-orchestrator/suspended-at"
 FLUX_LABELS = ("kustomize.toolkit.fluxcd.io/name", "helm.toolkit.fluxcd.io/name")
+# The Flux objects whose labels name what applied an object, issue #242: label prefix and the kind it names
+FLUX_OWNERS = (("helm.toolkit.fluxcd.io", "HelmRelease"), ("kustomize.toolkit.fluxcd.io", "Kustomization"))
 SUSPENDER = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([0-9]+)$")
 FIELDS = {"action", "kind", "namespace", "name", "reason"}
 MAX_REASON = 1000
@@ -71,7 +80,8 @@ __all__ = ["Actions", "Kind", "RateLimiter", "Refused", "VERBS"]
 PAST = {"restart": "restarted", "delete": "deleted", "reconcile": "asked Flux to reconcile",
         "force": "asked Flux to force a reinstall of", "suspend": "suspended", "resume": "resumed",
         "uninstall-without-hooks": "set spec.uninstall.disableHooks and asked Flux to retry the uninstall of",
-        "delete-custom-resources": "deleted the custom resources of"}
+        "delete-custom-resources": "deleted the custom resources of",
+        "delete-orphaned": "deleted the orphaned"}
 # The Ready condition's reason helm-controller sets when an uninstall fails
 UNINSTALL_FAILED = "UninstallFailed"
 CRD_GROUP = "apiextensions.k8s.io"
@@ -245,6 +255,8 @@ class Actions:
         if action == "uninstall-without-hooks":
             self.check_no_custom_resources_left(obj, current)
         details: List[str] = []
+        if action == "delete-orphaned":
+            details = self.check_orphaned(obj, kind, current)
         if action == "delete-custom-resources":
             resources, skipped = self.release_custom_resources(obj, current)
             if not resources:
@@ -267,6 +279,9 @@ class Actions:
             try:
                 if action == "delete":
                     self.kube.delete(path, current["metadata"]["uid"])
+                elif action == "delete-orphaned":
+                    # Background, so a Job's pods go too: the API's default for a Job orphans them
+                    self.kube.delete(path, current["metadata"]["uid"], propagation="Background")
                 else:
                     self.kube.merge_patch(path, patch)
             except KubeError as e:
@@ -328,6 +343,10 @@ class Actions:
             if not meta.get("uid"):
                 raise Refused(502, f"{obj} has no uid")
             return {}
+        if action == "delete-orphaned":
+            if not meta.get("uid"):
+                raise Refused(502, f"{obj} has no uid")
+            return {}
         if action == "reconcile":
             return {"metadata": {"annotations": {REQUESTED_AT: now}}}
         if action == "force":
@@ -372,6 +391,64 @@ class Actions:
         if reason != UNINSTALL_FAILED:
             raise Refused(409, f"{obj}'s Ready condition's reason is {reason or 'not set'}, not {UNINSTALL_FAILED}: "
                                f"{action} is only for an uninstall that failed")
+
+    def check_orphaned(self, obj: str, kind: Kind, current: dict) -> List[str]:
+        """Issue #242: refuses unless the object was applied by Flux, by a HelmRelease or Kustomization its labels name,
+        every one of which is gone, it has no owner references, which the garbage collector follows, and deleting it
+        deletes no data. Returns what it checked, for the notice."""
+        meta = current.get("metadata") or {}
+        labels = meta.get("labels") or {}
+        if meta.get("ownerReferences"):
+            raise Refused(403, f"{obj} has owner references, so the garbage collector removes it when its owner goes: "
+                               "delete-orphaned is only for an object Flux applied, whose HelmRelease or "
+                               "Kustomization is gone")
+        owners = []
+        for prefix, owner_kind in FLUX_OWNERS:
+            name = labels.get(f"{prefix}/name")
+            if name is None:
+                continue
+            namespace = labels.get(f"{prefix}/namespace") or meta.get("namespace") or ""
+            if not NAME.match(str(name)) or not NAMESPACE.match(str(namespace)):
+                raise Refused(403, f"{obj}'s {prefix} labels don't name a {owner_kind}, so the server can't tell it "
+                                   "is gone")
+            owners.append((self.settings.kinds[owner_kind], namespace, name))
+        if not owners:
+            raise Refused(403, f"{obj} has no Flux helm.toolkit.fluxcd.io/name or kustomize.toolkit.fluxcd.io/name "
+                               "label, so the server can't tell what created it or that it is gone: write the "
+                               "commands for a human to run")
+        checked = []
+        for owner_kind, namespace, name in owners:
+            owner = f"{owner_kind.kind} {namespace}/{name}"
+            try:
+                self.kube.get(owner_kind.path(namespace, name))
+            except KubeError as e:
+                if e.status == 404:
+                    checked.append(f"{owner}, which applied it, no longer exists")
+                    continue
+                raise Refused(502, f"couldn't check whether {owner}, which applied {obj}, still exists: {e}")
+            raise Refused(409, f"{owner}, which applied {obj}, still exists, so it isn't orphaned: change it by pull "
+                               "request, or use delete if Flux recreates it")
+        why = self.loses_data(kind, current)
+        if why:
+            raise Refused(403, f"{obj} {why}: delete-orphaned never deletes data, write the commands for a human to run "
+                               "if it must go")
+        return checked
+
+    @staticmethod
+    def loses_data(kind: Kind, current: dict) -> Optional[str]:
+        """Why deleting the object would delete data elsewhere, None when it wouldn't, issue #242. The admission
+        policy holds the server to the same."""
+        spec = current.get("spec") or {}
+        if kind.resource == "external-secrets.io/pushsecrets":
+            policy = spec.get("deletionPolicy") or "None"
+            if policy != "None":
+                return (f"has spec.deletionPolicy {policy}, so deleting it would delete the value it pushed from the "
+                        "provider, e.g. Vault")
+        if kind.resource == "external-secrets.io/externalsecrets":
+            policy = (spec.get("target") or {}).get("creationPolicy") or "Owner"
+            if policy == "Owner":
+                return "owns its Secret, spec.target.creationPolicy Owner, so deleting it would delete the Secret"
+        return None
 
     def release_custom_resources(self, obj: str, current: dict) -> Tuple[List[CustomResource], List[str]]:
         """Issue #163: the custom resources in the HelmRelease's status.inventory, in the release's namespace, of a

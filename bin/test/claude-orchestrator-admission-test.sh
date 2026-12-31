@@ -7,17 +7,20 @@
 #   API server lets each through: restart, delete, reconcile, force, suspend, resume and uninstall-without-hooks, on a
 #   HelmRelease being deleted whose uninstall failed, issue #161, also one without spec.uninstall, to which the API
 #   server adds the HelmRelease CRD's deletionPropagation default, issue #198, refused while dry runs of deletes show
-#   its custom resources are still there, issue #164, and delete-custom-resources, its own custom resources, issue #163
+#   its custom resources are still there, issue #164, and delete-custom-resources, its own custom resources, issue #163,
+#   and delete-orphaned, a PushSecret and a Job a removed HelmRelease left behind, issue #242, refused for one whose
+#   HelmRelease still exists or whose deletionPolicy would delete the value it pushed
 # - the same ServiceAccount, with kubectl, is refused everything else: a patch of a setting, a label or another
 #   annotation, a scale, a create, a delete of something nothing recreates, of a Secret, a PVC, a Kustomization or a
-#   Namespace, of a custom resource that isn't a Helm release's, and anything in a denied namespace, so the policy holds
+#   Namespace, of a custom resource that isn't a Helm release's, of a PushSecret without Flux's labels or whose
+#   deletionPolicy is Delete, and anything in a denied namespace, so the policy holds
 #   even if the server's code gets it wrong
 # - with a config.actions.allowed of its own, issue #166, that adds a kind, a cert-manager Certificate, to delete, and
 #   turns suspend, resume and uninstall-without-hooks off, the RBAC and policy the chart renders from it let the new
-#   kind's delete through, and refuse what it turned off, delete-custom-resources' deletes too
+#   kind's delete through, and refuse what it turned off, delete-custom-resources' and delete-orphaned's deletes too
 # Installs envtest with bin/ci-tools.sh. Needs helm, yq, openssl and python3 with the server's code.
 # Usage: bin/test/claude-orchestrator-admission-test.sh
-# Version: 1.5
+# Version: 1.6
 
 set -euo pipefail
 
@@ -133,6 +136,7 @@ CRD
     crd source.toolkit.fluxcd.io v1 GitRepository gitrepositories
     crd cert-manager.io v1 Certificate certificates
     crd operator.victoriametrics.com v1beta1 VMSingle vmsingles
+    crd external-secrets.io v1alpha1 PushSecret pushsecrets
 } > "${work}/crds.yaml"
 k apply -f "${work}/crds.yaml" > /dev/null
 k wait --for condition=Established crd --all --timeout 60s > /dev/null
@@ -316,6 +320,44 @@ metadata: {name: report, namespace: voters, labels: {kustomize.toolkit.fluxcd.io
 spec:
   template:
     spec: {restartPolicy: Never, containers: [{name: r, image: "busybox:1.37"}]}
+---
+# Issue #242: what the removed HelmRelease voters/grafana left behind, a hook PushSecret and Job
+apiVersion: external-secrets.io/v1alpha1
+kind: PushSecret
+metadata: {name: orphan, namespace: voters, labels: {helm.toolkit.fluxcd.io/name: grafana, helm.toolkit.fluxcd.io/namespace: voters}}
+spec: {deletionPolicy: None, secretStoreRefs: [{kind: SecretStore, name: vault}]}
+---
+apiVersion: external-secrets.io/v1alpha1
+kind: PushSecret
+metadata: {name: spare-orphan, namespace: voters, labels: {helm.toolkit.fluxcd.io/name: grafana}}
+spec: {secretStoreRefs: [{kind: SecretStore, name: vault}]}
+---
+apiVersion: external-secrets.io/v1alpha1
+kind: PushSecret
+metadata: {name: pushed, namespace: voters, labels: {helm.toolkit.fluxcd.io/name: grafana}}
+spec: {deletionPolicy: Delete, secretStoreRefs: [{kind: SecretStore, name: vault}]}
+---
+apiVersion: external-secrets.io/v1alpha1
+kind: PushSecret
+metadata: {name: live, namespace: voters, labels: {helm.toolkit.fluxcd.io/name: otel}}
+spec: {deletionPolicy: None}
+---
+apiVersion: external-secrets.io/v1alpha1
+kind: PushSecret
+metadata: {name: unlabelled, namespace: voters}
+spec: {deletionPolicy: None}
+---
+apiVersion: external-secrets.io/v1alpha1
+kind: PushSecret
+metadata: {name: owned, namespace: voters, labels: {helm.toolkit.fluxcd.io/name: grafana}, ownerReferences: ${owner}}
+spec: {deletionPolicy: None}
+---
+apiVersion: batch/v1
+kind: Job
+metadata: {name: hook, namespace: voters, labels: {helm.toolkit.fluxcd.io/name: grafana}}
+spec:
+  template:
+    spec: {restartPolicy: Never, containers: [{name: h, image: "busybox:1.37"}]}
 OBJECTS
 # Being deleted, held by Flux's finalizer, as a HelmRelease whose uninstall fails is
 k delete helmrelease stuck bare leaving operator -n voters --wait=false > /dev/null
@@ -391,6 +433,14 @@ for action, kind, namespace, name, want in [
     ("uninstall-without-hooks", "HelmRelease", "voters", "operator", 409),
     ("delete-custom-resources", "HelmRelease", "voters", "operator", 200),
     ("uninstall-without-hooks", "HelmRelease", "voters", "operator", 409),
+    # Issue #242
+    ("delete-orphaned", "PushSecret", "voters", "orphan", 200),
+    ("delete-orphaned", "Job", "voters", "hook", 200),
+    ("delete-orphaned", "PushSecret", "voters", "live", 409),
+    ("delete-orphaned", "PushSecret", "voters", "pushed", 403),
+    ("delete-orphaned", "PushSecret", "voters", "unlabelled", 403),
+    ("delete-orphaned", "PushSecret", "voters", "owned", 403),
+    ("delete-orphaned", "PushSecret", "flux-system", "orphan", 403),
 ]:
     status, answer = actions.handle(repository, "12", json.dumps(
         {"action": action, "kind": kind, "namespace": namespace, "name": name, "reason": "the admission test"}
@@ -427,6 +477,11 @@ k get vmsingle vm -n voters > /dev/null 2>&1 && fail "delete-custom-resources di
     fail "delete-custom-resources didn't delete the release's VMSingle its finalizer holds"
 k get deployment web -n voters > /dev/null 2>&1 || fail "delete-custom-resources deleted a Deployment in the inventory"
 k get vmsingle unlabelled -n voters > /dev/null 2>&1 || fail "delete-custom-resources deleted a VMSingle not in the inventory"
+k get pushsecret orphan -n voters > /dev/null 2>&1 && fail "delete-orphaned didn't delete the orphaned PushSecret"
+k get job hook -n voters > /dev/null 2>&1 && fail "delete-orphaned didn't delete the orphaned Job"
+k get pushsecret live -n voters > /dev/null 2>&1 || fail "delete-orphaned deleted a PushSecret whose HelmRelease exists"
+k get pushsecret pushed -n voters > /dev/null 2>&1 || fail "delete-orphaned deleted a PushSecret with deletionPolicy Delete"
+k get pushsecret owned -n voters > /dev/null 2>&1 || fail "delete-orphaned deleted a PushSecret with an owner"
 
 echo "--- everything else, as its ServiceAccount, is refused"
 # refused <description> <kubectl arguments>: the ServiceAccount's request must fail, by RBAC or by one of the policy's
@@ -504,6 +559,9 @@ refused "deleting every release custom resource" delete vmsingles --all -n voter
 refused "deleting a CRD" delete crd vmsingles.operator.victoriametrics.com --wait=false
 refused "reading a custom resource" get vmsingle unlabelled -n voters
 refused "deleting a Namespace" delete namespace voters --wait=false
+refused "deleting a PushSecret whose deletionPolicy deletes the value" delete pushsecret pushed -n voters --wait=false
+refused "deleting a PushSecret without Flux's labels" delete pushsecret unlabelled -n voters --wait=false
+refused "reading a Secret through a PushSecret's RBAC" get secrets -n voters
 # The scheduler's read-only RBAC lists pods, issue #204, so kubectl can list them and delete each in turn: the policy
 # still refuses those nothing would recreate. A server dry run, so the owned pod it allows is still there for the
 # checks below
@@ -517,6 +575,8 @@ k get pvc data -n voters > /dev/null 2>&1 || fail "the PVC is gone"
 k get vmsingle unlabelled -n voters > /dev/null 2>&1 || fail "the custom resource that isn't a release's is gone"
 k get vmsingle system -n flux-system > /dev/null 2>&1 || fail "the custom resource in flux-system is gone"
 k get helmrelease labelled -n voters > /dev/null 2>&1 || fail "the Helm-labelled HelmRelease is gone"
+k get pushsecret pushed -n voters > /dev/null 2>&1 || fail "the PushSecret with deletionPolicy Delete is gone"
+k get pushsecret unlabelled -n voters > /dev/null 2>&1 || fail "the PushSecret without Flux's labels is gone"
 refused "deleting a Certificate, which the default config doesn't allow" delete certificate web -n voters --dry-run=server
 
 echo "--- a config.actions.allowed of its own, issue #166"
@@ -533,6 +593,7 @@ config:
       resume: []
       uninstall-without-hooks: null
       delete-custom-resources: null
+      delete-orphaned: null
   repositories:
     - repo: example/repository
       namespace: claude-example-repository
@@ -573,6 +634,8 @@ refused "uninstall-without-hooks, turned off" patch helmrelease leaving -n voter
     -p '{"spec":{"uninstall":{"disableHooks":true}}}'
 refused "deleting a Job, no longer in delete" delete job report -n voters --wait=false
 refused "deleting a release's custom resource, delete-custom-resources turned off" delete vmsingle spare -n voters \
+    --dry-run=server
+refused "deleting an orphaned PushSecret, delete-orphaned turned off" delete pushsecret spare-orphan -n voters \
     --dry-run=server
 refused "deleting a Flux-labelled Secret" delete secret creds -n voters --wait=false
 k get certificate web -n voters > /dev/null 2>&1 || fail "the Certificate is gone after a dry run"

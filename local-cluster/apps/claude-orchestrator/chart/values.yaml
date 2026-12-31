@@ -162,6 +162,7 @@ config:
       OCIRepository: {api: /apis/source.toolkit.fluxcd.io/v1, plural: ocirepositories, aliases: [ocirepo]}
       HelmRepository: {api: /apis/source.toolkit.fluxcd.io/v1, plural: helmrepositories, aliases: [helmrepo]}
       HelmChart: {api: /apis/source.toolkit.fluxcd.io/v1, plural: helmcharts, aliases: [hc]}
+      PushSecret: {api: /apis/external-secrets.io/v1alpha1, plural: pushsecrets, aliases: []}
     # Which of the server's built-in verbs are on, and for which kinds, issue #166. The actions RBAC and admission
     # policy are rendered from this, so they grant exactly what it allows. Set a verb to [] or null to turn it off. It
     # can't add a verb, and each verb is only valid for some kinds, which the chart and the server check:
@@ -174,6 +175,12 @@ config:
     #                            a HelmRelease. delete-custom-resources, issue #163, deletes a HelmRelease's own
     #                            custom resources, of any API group, so it adds delete on every group to the RBAC,
     #                            and only with admissionPolicy.enabled, which narrows it to them
+    #   delete-orphaned          the kinds delete is valid for. Issue #242: deletes an object a removed HelmRelease or
+    #                            Kustomization left behind, e.g. a Helm hook, only when every HelmRelease and
+    #                            Kustomization its Flux labels name is gone, it has no owner references, and it keeps
+    #                            its data: a PushSecret only with spec.deletionPolicy None or unset, an ExternalSecret,
+    #                            if you add it to kinds, only with a spec.target.creationPolicy other than Owner. It
+    #                            adds get on HelmReleases and Kustomizations to the RBAC, to check they are gone
     allowed:
       restart: [Deployment, StatefulSet, DaemonSet]
       delete: [Pod, Job, ReplicaSet, Deployment, StatefulSet, DaemonSet, Service]
@@ -183,6 +190,7 @@ config:
       resume: [Kustomization, HelmRelease]
       uninstall-without-hooks: [HelmRelease]
       delete-custom-resources: [HelmRelease]
+      delete-orphaned: [PushSecret, Job]
 
 # The scheduler, issue #204, which starts the agent's runs for the events the notify job sends, in priority order, when
 # the cluster has room, after CI/CD. Rendered into its own ConfigMap, claude-orchestrator-scheduler, which the server

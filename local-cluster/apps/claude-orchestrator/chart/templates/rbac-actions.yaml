@@ -10,6 +10,8 @@
 # with the admission policy, which refuses every delete but allowed.delete's and those of a custom resource, a group
 # with a dot outside *.k8s.io and *.fluxcd.io, labelled by helm-controller as a release's, in a namespace that isn't
 # denied. Delete only: no get, list or watch, so it can't read Secrets or anything else
+# delete-orphaned, issue #242, adds get and delete on its kinds, and get on HelmReleases and Kustomizations, to check
+# the ones an object's Flux labels name are gone
 {{- $plan := include "claude-orchestrator.actionsPlan" . | fromJson }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole

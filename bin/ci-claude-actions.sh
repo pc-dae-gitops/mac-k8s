@@ -33,7 +33,7 @@
 # wait-pr-checks, new-comments and the agent's authorise leave the reviewer's runs and requests alone. Checks
 # agent-policy.md lets the agent close and reopen issues and pull requests, but never merge or approve.
 # Usage: bin/ci-claude-actions.sh
-# Version: 2.16
+# Version: 2.17
 
 set -euo pipefail
 
@@ -771,6 +771,7 @@ for rule in \
     "Before you ask a human to change the cluster, look for a way to make the same change through Git" \
     "raise an issue, with \`raise-issue\`, on the repository that could automate that kind of step" \
     "with \`delete-custom-resources\` first" \
+    "\`delete-orphaned\` a PushSecret or Job that a HelmRelease or Kustomization that no longer exists left behind" \
     "until each one is \`already gone\`, then run \`uninstall-without-hooks\`" \
     "\`push-branch --rebased\` then requests a review again from each human who reviewed it"; do
     grep -qF -- "${rule}" <<< "${policy}" || fail "agent-policy.md no longer says: ${rule}"

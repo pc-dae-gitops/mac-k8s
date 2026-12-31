@@ -336,6 +336,7 @@ which are on and for which kinds, see "Choosing the verbs and kinds".
 | `resume` | Kustomization, HelmRelease | Sets `spec.suspend: false`, removes those annotations and requests a reconcile, **only** when `suspended-by` is there: what a human suspended stays suspended |
 | `uninstall-without-hooks` | HelmRelease | Sets `spec.uninstall.disableHooks: true` and requests a reconcile, **only** when the HelmRelease is already being deleted, it has a `metadata.deletionTimestamp`, and its `Ready` condition's reason is `UninstallFailed`, issue #161. For a release Git no longer has, so a pull request can't set it, whose uninstall fails on a hook, e.g. a chart's invalid pre-delete hook Job. It changes only how an object already being deleted is removed. The notice warns that what the skipped hooks would have cleaned up, e.g. an operator's custom resources with its finalizer, is left behind. With `delete-custom-resources` on, it refuses while any of the custom resources that action deletes are still there, issue #164, so the uninstall can't remove their operator from under them. The server can't read custom resources, so it asks the API server for a dry run of each one's delete, `dryRun: [All]`, with the `delete` it already has, which changes nothing: a 404 means it has gone |
 | `delete-custom-resources` | HelmRelease | Deletes the custom resources the release itself created, issue #163, under the same conditions as `uninstall-without-hooks`, so the operator still running removes their finalizers, and what they own, e.g. a VMSingle's Deployment and PVC, before `uninstall-without-hooks` removes the operator. Only those in the HelmRelease's `status.inventory`, in the release's namespace, `spec.targetNamespace` or its own, of a kind whose CRD is in the inventory too, so the release installed it, never Kubernetes' own or Flux's groups, `*.k8s.io` and `*.fluxcd.io`. Each kind's plural comes from the API's discovery document. Deletes are in the background, without a uid, as the server can't read custom resources. The answer lists each one: deleted, being deleted, waiting on its finalizers, already gone, or refused, and what it skipped and why. The agent asks again until every one has gone, then for `uninstall-without-hooks` |
+| `delete-orphaned` | PushSecret, Job | Deletes an object a removed HelmRelease or Kustomization left behind, issue #242, e.g. a chart's Helm hook, which Helm doesn't delete on uninstall, such as observability's `claude-grafana-viewer-token` PushSecret, whose namespace's SecretStore has gone, so external-secrets logs errors on every retry. **Only** when it has Flux's `helm.toolkit.fluxcd.io/name` or `kustomize.toolkit.fluxcd.io/name` label, and every HelmRelease and Kustomization those labels name, with their `.../namespace` labels or the object's own namespace, no longer exists, when it has no owner references, which the garbage collector follows, and when deleting it deletes no data: a PushSecret only with `spec.deletionPolicy` `None` or unset, so the provider, e.g. Vault, keeps the value, and an ExternalSecret, when added to `kinds`, only with a `spec.target.creationPolicy` other than `Owner`, so its Secret isn't deleted with it. The delete is conditional on the uid it checked, with `propagationPolicy: Background`, so a Job's pods go too. The answer says which HelmReleases and Kustomizations it found gone. Namespaces and PVCs a removed app leaves are out of its reach, as they may hold data |
 
 Everything else is refused:
 
@@ -357,9 +358,9 @@ Its responses:
 | --- | --- |
 | `200` | Done, or in a dry run what it would have done, `{"message", "dryRun", "action", "kind", "namespace", "name"}` |
 | `400` | An action, kind or field not on the allowlist, or a bad name, namespace or reason |
-| `401`, `403` | No token, or a token that isn't the repository's runner's, as for the session store. `403` too for a denied namespace, a delete nothing would undo, an issue that isn't open, a repository whose `RUNNER_PREFIX` is the other cluster's, or a change the cluster's RBAC or admission policy refused |
+| `401`, `403` | No token, or a token that isn't the repository's runner's, as for the session store. `403` too for a denied namespace, a delete nothing would undo, a `delete-orphaned` of an object without Flux's labels, with owner references, or whose delete would delete data, an issue that isn't open, a repository whose `RUNNER_PREFIX` is the other cluster's, or a change the cluster's RBAC or admission policy refused |
 | `404` | Actions are off, or there's no such object, or, for `delete-custom-resources`, the inventory has no custom resources the release created in its namespace |
-| `409` | The object's state doesn't allow it: already suspended, not suspended, suspended by a human, paused, or being deleted, or, for `uninstall-without-hooks` and `delete-custom-resources`, not being deleted or its uninstall not failed, for `uninstall-without-hooks` its hooks already off or the release's custom resources still there, issue #164, and for `delete-custom-resources` no `status.inventory` |
+| `409` | The object's state doesn't allow it: already suspended, not suspended, suspended by a human, paused, or being deleted, or, for `uninstall-without-hooks` and `delete-custom-resources`, not being deleted or its uninstall not failed, for `uninstall-without-hooks` its hooks already off or the release's custom resources still there, issue #164, and for `delete-custom-resources` no `status.inventory`, and for `delete-orphaned` a HelmRelease or Kustomization its labels name still exists |
 | `429` | More than `maxPerHour` actions for the repository in the last hour, or `maxPerObject` on one object in the last `perObjectWindowMinutes`. The message says when to try again |
 | `502`, `503` | The Kubernetes or GitHub API failed, or `RUNNER_PREFIX` couldn't be read: it fails safe and doesn't act |
 
@@ -386,7 +387,8 @@ Its responses:
   again every 24 hours until it is resumed. The reminders it has posted are kept in `/data/state.json`.
 - **Least-privilege RBAC**, only with `actions.enabled`, rendered from `config.actions.allowed`: `get` on each kind
   it names, `list` on the kinds `suspend` and `resume` name, for the reminders, `patch` on the kinds the other verbs
-  name, and `delete` on the kinds `delete` names. No Secrets, no `create` or `update`, no wildcards but one: with
+  name, `delete` on the kinds `delete` and `delete-orphaned` name, and, with `delete-orphaned` on, `get` on
+  HelmReleases and Kustomizations, to check they are gone. No Secrets, no `create` or `update`, no wildcards but one: with
   `delete-custom-resources` on, `delete` on every group, as RBAC can't name the groups a chart's CRDs will have. It is
   delete only, no `get` or `list`, so it reads nothing, and only granted with the admission policy, which narrows it to
   a release's custom resources.
@@ -397,7 +399,12 @@ Its responses:
   subresource, cluster-scoped request and request in a denied namespace. It allows a delete only of the kinds
   `allowed.delete` names, never a Secret, ConfigMap, PVC, PV, Namespace or ServiceAccount, with a controller owner or
   Flux's labels, or, with `delete-custom-resources` on, of a custom resource, an API group with a dot outside
-  `*.k8s.io` and `*.fluxcd.io`, with helm-controller's `helm.toolkit.fluxcd.io/name` label, and an update only when it changes nothing but the restart, reconcile and
+  `*.k8s.io` and `*.fluxcd.io`, with helm-controller's `helm.toolkit.fluxcd.io/name` label, or, with
+  `delete-orphaned` on, of the kinds it names with Flux's labels, no owner references, and, for a PushSecret,
+  `spec.deletionPolicy` `None` or unset, for an ExternalSecret a `spec.target.creationPolicy` other than `Owner`. A
+  policy can't read other objects, so that the HelmRelease or Kustomization is gone only the server checks. It never
+  allows a delete of a PushSecret whose `spec.deletionPolicy` isn't `None`, by any verb, as it would delete the value
+  it pushed from the provider. And an update only when it changes nothing but the restart, reconcile and
   suspend fields above, for the kinds `allowed` names for each, or a HelmRelease's `spec.uninstall.disableHooks` to `true` when it is already being deleted,
   never labels, finalizers or owner references. It is a native Kubernetes policy, not a Kyverno
   one, so it holds even when Kyverno's webhook is down, and it needs Kubernetes 1.30 or later.
@@ -412,7 +419,7 @@ its `checksum/config` annotation, and the chart renders the actions RBAC and adm
 
 - `actions.kinds` maps each kind the actions may name to its API path, plural and short names, e.g.
   `Certificate: {api: /apis/cert-manager.io/v1, plural: certificates, aliases: [cert]}`. The chart's defaults are the
-  13 kinds above, an entry adds a kind or replaces one.
+  14 kinds above, an entry adds a kind or replaces one.
 - `actions.allowed` maps each built-in verb to the kinds it is on for. A verb that is left out, `[]` or `null`, is off.
   It can't add a verb, and each verb is only valid for some kinds, judged on the kind's API group and plural, never its
   name, so renaming a kind can't widen a verb:
@@ -420,7 +427,7 @@ its `checksum/config` annotation, and the chart renders the actions RBAC and adm
   | Verb | Valid for |
   | --- | --- |
   | `restart` | Deployments, StatefulSets and DaemonSets, `apps/v1` |
-  | `delete` | Any namespaced kind but Secrets, ConfigMaps, PVCs, PVs, Namespaces, ServiceAccounts, nodes, resource quotas, limit ranges, the RBAC, admission, API extension, certificate, storage, `policy` and `kyverno.io` groups, and Flux objects |
+  | `delete`, `delete-orphaned` | Any namespaced kind but Secrets, ConfigMaps, PVCs, PVs, Namespaces, ServiceAccounts, nodes, resource quotas, limit ranges, the RBAC, admission, API extension, certificate, storage, `policy` and `kyverno.io` groups, and Flux objects |
   | `reconcile`, `suspend`, `resume` | Flux objects, a `*.toolkit.fluxcd.io` group |
   | `force`, `uninstall-without-hooks`, `delete-custom-resources` | HelmReleases, `helm.toolkit.fluxcd.io` |
 
@@ -474,7 +481,7 @@ The chart's `config` values become `/etc/claude-orchestrator/config.json`. The m
 | `alertLabel`, `alertRenudgeMinutes`, `alertRenudgeMax` | `alert`, `60`, `3` | Alert issues still firing this long after the agent answered are nudged, up to this many times per issue, then a notice asks a human to look. `alertRenudgeMax: 0` turns it off |
 | `actions.enabled`, `actions.dryRun` | `false`, `true` | The recovery actions API, and whether it only says what it would do |
 | `actions.deniedNamespaces` | the system's, Flux's, Vault's, External Secrets' and Kyverno's | Namespaces it never acts in, as well as its own and the runners'. A list of your own must still name the seven defaults |
-| `actions.kinds` | the 13 kinds above | Each kind the actions may name: `{api, plural, aliases}` |
+| `actions.kinds` | the 14 kinds above | Each kind the actions may name: `{api, plural, aliases}` |
 | `actions.allowed` | the table above | Each built-in verb that is on, and the kinds it is on for |
 | `actions.maxPerHour` | `10` | Its rate limit per repository, actions an hour |
 | `actions.maxPerObject`, `actions.perObjectWindowMinutes` | `1`, `1` | Its rate limit per object: this many actions in this many minutes, once a minute by default |

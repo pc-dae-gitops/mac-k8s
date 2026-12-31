@@ -80,14 +80,18 @@ class Kube:
     def merge_patch(self, path: str, patch: dict) -> Optional[dict]:
         return self._call("PATCH", path, patch, "application/merge-patch+json")
 
-    def delete(self, path: str, uid: Optional[str] = None, dry_run: bool = False) -> Optional[dict]:
+    def delete(self, path: str, uid: Optional[str] = None, dry_run: bool = False,
+               propagation: Optional[str] = None) -> Optional[dict]:
         """Deletes it, with a uid only if it is still the object that was checked, default propagation. Returns the
         API server's answer: a Status once it has gone, or the object, with its deletionTimestamp, while finalizers
         hold it. dry_run asks the API server to check the delete without making it, dryRun All, issue #164: 404 when
-        the object has gone, the object while it is still there."""
+        the object has gone, the object while it is still there. propagation sets propagationPolicy, e.g. Background,
+        so a Job's pods go with it, as the API's default for a Job orphans them, issue #242."""
         options: dict = {"apiVersion": "v1", "kind": "DeleteOptions"}
         if uid:
             options["preconditions"] = {"uid": uid}
         if dry_run:
             options["dryRun"] = ["All"]
+        if propagation:
+            options["propagationPolicy"] = propagation
         return self._call("DELETE", path, options)
