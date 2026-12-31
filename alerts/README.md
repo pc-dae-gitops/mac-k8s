@@ -1,5 +1,5 @@
 **Classification:** Public
-**Document Status:** Draft v0.6
+**Document Status:** Draft v0.7
 **Review Status:** Unreviewed AI output
 
 # Alerts to issues
@@ -113,14 +113,23 @@ kubectl get alerts.notification.toolkit.fluxcd.io -n flux-system
 
 ## What happens to an alert
 
-Each issue's body holds the alert's fingerprint, Grafana's or Alertmanager's, or for Flux a hash of the object's kind, namespace and
+Each issue's body holds the alert's fingerprint, Grafana's, Alertmanager's or New Relic's, or for Flux a hash of the object's kind, namespace and
 name, in an HTML comment. The workflow finds an alert's issue among the open issues labelled `alert`, rather than with
 the search API, which lags.
+
+The body also holds the alert's key, which is the same for every notification of the same alert even when its
+fingerprint changes: New Relic's fingerprint is its issue's ID, which is new for every incident. The key is a hash of the
+source, `alertname` and the identifying labels that are set, `cluster`, `namespace`, `pod`, `container`, `node`,
+`nodeName`, `instance`, `job`, `policy`, `k8s.container.name` and `k8s.node.name`, so alerts with the same name on
+different nodes or pods have different keys. Labels that change between incidents, e.g. `severity` or `priority`, aren't
+in it. A Flux alert's key is its fingerprint. The workflow finds a closed issue for the same alert by its key, or by its
+fingerprint for an issue opened before keys were recorded.
 
 | Alert | Open issue | Action |
 | --- | --- | --- |
 | firing, a Flux object in its grace period | none | Records when it was first seen, nothing else |
-| firing | none | Opens an issue labelled `alert`, with the alert's labels, annotations, values and links, and a link to the last closed issue for the same alert, then adds the `claude` label. Adding it after, as `raise-issue` does, starts the agent on the issue being opened: the agent's workflow ignores its own App adding a label |
+| firing, the same alert's issue closed less than `reopen-minutes` ago, 30 by default, and the agent is on it | none | Reopens that issue rather than opening another, issue #245, records the new fingerprint, so the new resolve closes it, and adds a "Firing again." comment with when it fired again and how many times it has been reopened, or edits the one it added before. It doesn't start the agent again: the agent is on it when its run's status comment says the run is going, started less than 3 hours ago, or finished less than `reopen-minutes` ago. So an alert flapping around its threshold, e.g. New Relic's `KubeNodeMemoryHigh` closing and opening a new incident every few minutes, gets one issue and one diagnosis, not one per flap, and the reopened issue still shows every notification. Reopening isn't counted against `max-open-issues`, as it starts no agent run. `reopen-minutes: 0` turns it off |
+| firing | none | Opens an issue labelled `alert`, with the alert's labels, annotations, values and links, and a link to the last closed issue for the same alert, found by its key, then adds the `claude` label. Adding it after, as `raise-issue` does, starts the agent on the issue being opened: the agent's workflow ignores its own App adding a label |
 | firing | yes | When the issue's most recent comment is the workflow's "Still firing." comment, edits it with the time the alert last fired, when it started firing again and how many notifications it has had, and the latest details, rather than adding another. Otherwise, e.g. the agent or a human has commented since, comments "Still firing.", so the latest status always follows the discussion. A still firing comment is the workflow App's comment that starts "Still firing.", or holds its `alert-still-firing` marker. When the edit fails it comments instead |
 | resolved | yes | Comments and closes it, unless an open pull request refers to the issue, a human removed the `claude` label, so a human is looking at it, or `close-on-resolve` is false. Then it comments and leaves the issue open. When the agent removed its own label, to hand the issue to a human for a fix outside the repositories, e.g. unsealing Vault, it closes the issue: the alert resolving shows the fix has been made. It reads who removed the label from the issue's events |
 | resolved | none | Nothing |
@@ -375,7 +384,7 @@ payloads in its `testdata`. It also builds
 `flux/` with kustomize and checks the result with `kubeconform`, after substituting the `cluster-config` variables,
 checks that the `Provider`'s address comes from `cluster-config`, that the namespace template's `Alert` matches it and every app namespace gets one, that the `flux-alerts` Kustomization applies `flux/`
 without waiting, and that `bin/secrets.sh` writes the secret and the `flux-system` Vault policy reads it. It lints the configuration repositories' alerts workflow with `actionlint`, and checks it accepts Grafana's,
-Alertmanager's and Flux's events, and is scheduled for the `flux-recovery` job, which runs `alert_issues.py recover` on the Claude agent's scale set when the `alert-queue` job counts open Flux issues, and after alert dispatches when it hasn't run for `recovery-interval-minutes`, with tests that `flux-open` and `recover` skip it while its last run is recent, issue #208. It tests the alert queue, `alert_queue.py`, against an in-memory GitHub: three alerts run one at a time, in turn, none dropped, two taking the last slot at once, stale slots, and closed or answered queued issues, and checks the queue's jobs and settings in both workflows. The tests check `recover` closes an issue whose object is `Ready`, and leaves open one that isn't, one whose alert fired recently, one a human took or an open pull request refers to, and one for a cluster it can't read, and that it closes a Grafana issue whose alert Grafana no longer lists as active, against a stand-in Grafana, and leaves open an active one, a new one, one another Grafana raised, Flux's, New Relic's and Alertmanager's, and all of them when Grafana can't be read or its answer doesn't parse, issue #237. It checks the `Alert` doesn't exclude `Health check passed`, that every Kustomization
+Alertmanager's and Flux's events, and is scheduled for the `flux-recovery` job, which runs `alert_issues.py recover` on the Claude agent's scale set when the `alert-queue` job counts open Flux issues, and after alert dispatches when it hasn't run for `recovery-interval-minutes`, with tests that `flux-open` and `recover` skip it while its last run is recent, issue #208. It tests the alert queue, `alert_queue.py`, against an in-memory GitHub: three alerts run one at a time, in turn, none dropped, two taking the last slot at once, stale slots, and closed or answered queued issues, and checks the queue's jobs and settings in both workflows. The tests check `recover` closes an issue whose object is `Ready`, and leaves open one that isn't, one whose alert fired recently, one a human took or an open pull request refers to, and one for a cluster it can't read, and that it closes a Grafana issue whose alert Grafana no longer lists as active, against a stand-in Grafana, and leaves open an active one, a new one, one another Grafana raised, Flux's, New Relic's and Alertmanager's, and all of them when Grafana can't be read or its answer doesn't parse, issue #237. The tests check a New Relic alert that resolves and fires again with a new issue ID, its testdata `newrelic-node-*.json`, reopens its issue, records the new fingerprint and closes it on the next resolve, and opens a new issue, linked to the old, after `reopen-minutes`, or when the agent isn't on it, and that alerts on other nodes or pods don't share an issue, issue #245. It checks the `Alert` doesn't exclude `Health check passed`, that every Kustomization
 that waits gives its health checks at least 2 minutes, and that the action restores and saves the grace period record
 at the path the script writes it to. CI runs it when any of these files change, or `bin/secrets.sh`, `bin/lib.sh`,
 `local-cluster/release.yaml`, `local-cluster/resourcesets/apps.yaml`, `local-cluster/core/charts/crc/release.yaml`,
@@ -385,12 +394,12 @@ at the path the script writes it to. CI runs it when any of these files change, 
 
 | Field | Value |
 | --- | --- |
-| AI Involvement | Co-authored, issue #143 edited "The issue asks the agent" under What happens to an alert, issue #173 added One alert at a time, issue #208 added Recovery after alert dispatches, issue #226 added New Relic, issue #237 added Grafana alerts whose resolve is lost |
+| AI Involvement | Co-authored, issue #143 edited "The issue asks the agent" under What happens to an alert, issue #173 added One alert at a time, issue #208 added Recovery after alert dispatches, issue #226 added New Relic, issue #237 added Grafana alerts whose resolve is lost, issue #245 added reopening a flapping alert's issue under What happens to an alert |
 | AI Model | Claude Opus 5.5 (`claude-opus-5-5`) |
 | AI Platform | Claude Code, in the Claude agent's GitHub Actions workflow |
 | Human Accountable | Paul Carlton |
 | Date of Generation | 31 December 2026 |
-| Document Status | Draft v0.6 |
+| Document Status | Draft v0.7 |
 | Review Status | Unreviewed AI output |
 | Classification | Public |
 | Intended Audience and Distribution Scope | Maintainers of this repository and the configuration repositories it serves |
@@ -411,3 +420,4 @@ at the path the script writes it to. CI runs it when any of these files change, 
 | IDR-008 | `newrelic/terraform/templates/github-payload.hbs` and `tests/payload/payload.test.mjs` | Repository document | pc-dae/observability | 30 December 2026 | Internal | New Relic's payload, and the samples the testdata was rendered from |
 | IDR-009 | Grafana alert issues stay open when the run carrying the resolved notification is cancelled while pending, issue #237, raised for pc-dae-gitops/aws-eks-voters#449 | Conversation | Claude agent in pc-dae-gitops/aws-eks-voters | 31 December 2026 | Internal | The requirement for Grafana alerts whose resolve is lost, and the evidence of the cancelled runs |
 | IDR-010 | Grafana's Alertmanager API, `/api/alertmanager/grafana/api/v2/alerts` and `/api/frontend/settings`, read with the agent's Viewer token | Web page | Grafana at https://grafana.kubernetes.local.internal | 31 December 2026 | Internal | The shape of its active alerts, and that their fingerprints are the webhook's |
+| IDR-011 | Flapping New Relic alerts open a new issue and agent run per incident, issue #245, raised for pc-dae-gitops/aws-eks-voters#474 | Conversation | Claude agent in pc-dae-gitops/aws-eks-voters | 31 December 2026 | Internal | The requirement for reopening a flapping alert's issue, and the evidence of pc-dae-gitops/aws-eks-voters#471 to #474 and their labels |

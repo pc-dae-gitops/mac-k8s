@@ -1,0 +1,40 @@
+{
+  "event_type": "grafana-alert",
+  "client_payload": {
+    "source": "newrelic",
+    "group": "9d4a1c2e-5b6f-4a7b-8c9d-0e1f2a3b4c5d",
+    "receiver": "github-aws-eks-voters",
+    "status": "resolved",
+    "alerts": [
+      {
+        "status": "resolved",
+        "fingerprint": "9d4a1c2e-5b6f-4a7b-8c9d-0e1f2a3b4c5d",
+        "labels": {
+          "alertname": "KubeNodeMemoryHigh",
+          "severity": "warning",
+          "priority": "HIGH",
+          "policy": "Kubernetes",
+          "cluster": "kind-local",
+          "namespace": "",
+          "pod": "",
+          "account": "Account 1",
+          "accountId": "1",
+          "clusterName": "kind-local",
+          "id": "16491984",
+          "nodeName": "local-control-plane",
+          "nr.alerts.conditionId": "16491984",
+          "nr.alerts.policyId": "1774725",
+          "type": "NRQL Query"
+        },
+        "annotations": {
+          "summary": "Node memory usage is above 70%.",
+          "description": "Node memory usage has been above 70% for 5 minutes.",
+          "runbook_url": ""
+        },
+        "startsAt": 1798750394000,
+        "endsAt": 1798750545000,
+        "generatorURL": "https://radar-api.service.eu.newrelic.com/accounts/1/issues/9d4a1c2e-5b6f-4a7b-8c9d-0e1f2a3b4c5d"
+      }
+    ]
+  }
+}

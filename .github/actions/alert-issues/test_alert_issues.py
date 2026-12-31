@@ -35,6 +35,14 @@ class Stub:
         self.calls = []
         self.created_labels = []  # each new issue's labels, as the create call gave them
         self.events = {}  # each issue's events, oldest first
+        self.closed_at = "2026-12-31T21:00:00Z"  # when the issues it closes closed
+
+    def add_status(self, number, finished=True, created_at="2026-12-31T20:50:00Z", updated_at="2026-12-31T20:58:00Z"):
+        """The agent's status comment, as its run posts it, edited with handled-through when the run finishes."""
+        first = "<!-- claude-agent-status run=1" + (" handled-through=2026-12-31T20:58:00Z" if finished else "") + " -->"
+        comment = self.add_comment(number, first + "\nThe Claude agent has finished.", created_at=created_at)
+        comment["updated_at"] = updated_at
+        return comment
 
     def remove_label(self, number, name, login):
         """Removes the label from the issue, recording the unlabeled event, by a Bot when login ends [bot]."""
@@ -147,7 +155,12 @@ def handler_for(stub):
                 issue = next(i for i in stub.issues if i["number"] == n)
                 if m.group(2):
                     return self.reply(201, stub.add_comment(n, self.body()["body"]))
-                issue.update(self.body())
+                b = self.body()
+                if b.get("state") == "closed" and issue["state"] != "closed":
+                    issue["closed_at"] = stub.closed_at
+                elif b.get("state") == "open":
+                    issue["closed_at"] = None
+                issue.update(b)
                 return self.reply(200, issue)
             if method == "GET" and path == "/pulls":
                 return self.reply(200, stub.pulls)
@@ -492,6 +505,129 @@ class AlertIssuesTest(unittest.TestCase):
         self.assertEqual(self.handle(self.newrelic("newrelic-firing.json")), [("commented", fp, 100)])
         self.assertEqual(self.handle(self.newrelic("newrelic-resolved.json")), [("closed", fp, 100)])
         self.assertIn("ended 2025-12-24T00:00:00Z", self.stub.comments[100][-1])
+
+    def reopening(self, event, minutes=30, now="2026-12-31T21:05:00Z"):
+        with redirect_stdout(io.StringIO()):
+            return ai.handle(event, self.gh, "alert", "claude", True, 10, 0, None, minutes,
+                             "pc-dae-claude-agent[bot]", ai.timestamp(now))
+
+    def test_newrelic_flapping_reopens_the_issue(self):
+        first, second = "9d4a1c2e-5b6f-4a7b-8c9d-0e1f2a3b4c5d", "4ed5593c-1e6c-426b-a3c4-ba22e85e8b95"
+        self.assertEqual(self.reopening(self.newrelic("newrelic-node-firing.json")), [("opened", first, 100)])
+        body = self.stub.issues[0]["body"]
+        key = re.search(r"<!-- alert-key: (key-[0-9a-f]{16}) -->", body).group(1)
+        self.stub.add_status(100)  # the agent diagnosed it
+        self.assertEqual(self.reopening(self.newrelic("newrelic-node-resolved.json")), [("closed", first, 100)])
+        # New Relic's next incident, a new issue ID, the same labels
+        self.assertEqual(self.reopening(self.newrelic("newrelic-node-refiring.json")), [("reopened", second, 100)])
+        issue = self.stub.issues[0]
+        self.assertEqual((len(self.stub.issues), issue["state"]), (1, "open"))
+        self.assertIn(f"<!-- alert-fingerprint: {second} -->", issue["body"])
+        self.assertNotIn(first + " -->", issue["body"])
+        self.assertIn(f"<!-- alert-key: {key} -->", issue["body"])
+        self.assertEqual({l["name"] for l in issue["labels"]}, {"alert", "claude"})
+        # The agent isn't started again: no label added, no issue opened
+        self.assertEqual(len([c for c in self.stub.calls if c[:2] == ("POST", f"/repos/{REPO}/issues/100/labels")]), 1)
+        self.assertEqual(len(self.stub.created_labels), 1)
+        again = self.stub.comments[100][-1]
+        self.assertTrue(again.startswith("Firing again."), again)
+        self.assertIn("1 time", again)
+        self.assertIn("<!-- alert-firing-again: first=", again)
+        # Its resolve closes it again, and the next flap edits the firing again comment
+        resolved = self.newrelic("newrelic-node-resolved.json")
+        resolved["client_payload"]["alerts"][0]["fingerprint"] = second
+        self.assertEqual(self.reopening(resolved), [("closed", second, 100)])
+        third = self.newrelic("newrelic-node-refiring.json")
+        third["client_payload"]["alerts"][0]["fingerprint"] = "0a1b2c3d-0000-4000-8000-000000000003"
+        self.assertEqual(self.reopening(third), [("reopened", "0a1b2c3d-0000-4000-8000-000000000003", 100)])
+        firing_again = [c for c in self.stub.comments[100] if c.startswith("Firing again.")]
+        self.assertEqual(len(firing_again), 1)
+        self.assertIn("2 times", firing_again[0])
+        self.assertEqual(len(self.stub.issues), 1)
+
+    def test_reopen_after_reopen_minutes_opens_a_new_issue_linking_the_old(self):
+        self.reopening(self.newrelic("newrelic-node-firing.json"))
+        self.stub.add_status(100)
+        self.reopening(self.newrelic("newrelic-node-resolved.json"))
+        # Closed at 21:00, 30 or more minutes before
+        actions = self.reopening(self.newrelic("newrelic-node-refiring.json"), now="2026-12-31T21:30:00Z")
+        self.assertEqual(actions, [("opened", "4ed5593c-1e6c-426b-a3c4-ba22e85e8b95", 101)])
+        self.assertEqual(self.stub.issues[0]["state"], "closed")
+        # Linked by its key, though the fingerprint differs
+        self.assertIn("raised before in #100", self.stub.issues[1]["body"])
+
+    def test_reopen_needs_the_agent_on_it(self):
+        self.reopening(self.newrelic("newrelic-node-firing.json"))
+        self.reopening(self.newrelic("newrelic-node-resolved.json"))
+        # No agent run, e.g. it was queued and taken out of the queue when it closed: a new issue starts the agent
+        self.assertEqual([a[0] for a in self.reopening(self.newrelic("newrelic-node-refiring.json"))], ["opened"])
+        self.assertIn("raised before in #100", self.stub.issues[1]["body"])
+
+    def test_reopen_when_the_agent_run_is_going(self):
+        self.reopening(self.newrelic("newrelic-node-firing.json"))
+        self.stub.add_status(100, finished=False, created_at="2026-12-31T20:55:00Z", updated_at="2026-12-31T20:55:00Z")
+        self.reopening(self.newrelic("newrelic-node-resolved.json"))
+        self.assertEqual([a[0] for a in self.reopening(self.newrelic("newrelic-node-refiring.json"))], ["reopened"])
+
+    def test_reopen_ignores_an_old_diagnosis_and_others_status_comments(self):
+        self.reopening(self.newrelic("newrelic-node-firing.json"))
+        # Finished more than reopen-minutes ago, so the agent should look again
+        self.stub.add_status(100, created_at="2026-12-31T19:00:00Z", updated_at="2026-12-31T19:10:00Z")
+        # A status comment a human wrote isn't the agent's
+        self.stub.add_comment(100, "<!-- claude-agent-status run=2 handled-through=x -->", user_type="User")
+        self.reopening(self.newrelic("newrelic-node-resolved.json"))
+        self.assertEqual([a[0] for a in self.reopening(self.newrelic("newrelic-node-refiring.json"))], ["opened"])
+
+    def test_reopen_off(self):
+        self.reopening(self.newrelic("newrelic-node-firing.json"), minutes=0)
+        self.stub.add_status(100)
+        self.reopening(self.newrelic("newrelic-node-resolved.json"), minutes=0)
+        self.assertEqual([a[0] for a in self.reopening(self.newrelic("newrelic-node-refiring.json"), minutes=0)],
+                         ["opened"])
+
+    def test_alerts_on_other_nodes_or_pods_dont_share_an_issue(self):
+        self.reopening(self.newrelic("newrelic-node-firing.json"))
+        self.stub.add_status(100)
+        self.reopening(self.newrelic("newrelic-node-resolved.json"))
+        other = self.newrelic("newrelic-node-refiring.json")
+        other["client_payload"]["alerts"][0]["labels"]["nodeName"] = "local-worker"
+        self.assertEqual([a[0] for a in self.reopening(other)], ["opened"])
+        self.assertNotIn("raised before", self.stub.issues[1]["body"])
+        pod = self.newrelic("newrelic-node-refiring.json")
+        pod["client_payload"]["alerts"][0]["fingerprint"] = "0a1b2c3d-0000-4000-8000-000000000004"
+        pod["client_payload"]["alerts"][0]["labels"]["pod"] = "voters-api-0"
+        self.assertEqual([a[0] for a in self.reopening(pod)], ["opened"])
+
+    def test_alert_key(self):
+        labels = {"alertname": "KubeNodeMemoryHigh", "cluster": "c", "nodeName": "n", "severity": "warning",
+                  "priority": "HIGH", "pod": ""}
+        key = ai.alert_key("newrelic", labels)
+        self.assertRegex(key, r"^key-[0-9a-f]{16}$")
+        # Labels that change between incidents, and empty ones, don't change it
+        self.assertEqual(key, ai.alert_key("newrelic", {**labels, "severity": "critical", "priority": "CRITICAL",
+                                                        "id": "2"}))
+        self.assertEqual(key, ai.alert_key("newrelic", {k: v for k, v in labels.items() if k != "pod"}))
+        for change in ({"nodeName": "m"}, {"cluster": "d"}, {"alertname": "X"}, {"pod": "p"}, {"container": "c"},
+                       {"k8s.container.name": "c"}, {"namespace": "x"}):
+            self.assertNotEqual(key, ai.alert_key("newrelic", {**labels, **change}), change)
+        self.assertNotEqual(key, ai.alert_key("grafana", labels))
+
+    def test_grafana_flapping_reopens_too(self):
+        self.reopening(grafana(galert("aaaa00000000000f")))
+        self.stub.add_status(100)
+        self.reopening(grafana(galert("aaaa00000000000f", "resolved")))
+        self.assertEqual(self.reopening(grafana(galert("aaaa00000000000f"))), [("reopened", "aaaa00000000000f", 100)])
+        self.assertEqual(self.reopening(grafana(galert("aaaa00000000000f", "resolved"))),
+                         [("closed", "aaaa00000000000f", 100)])
+
+    def test_issue_opened_before_keys_is_found_by_fingerprint(self):
+        self.reopening(grafana(galert("aaaa00000000000e")))
+        self.stub.add_status(100)
+        self.reopening(grafana(galert("aaaa00000000000e", "resolved")))
+        issue = self.stub.issues[0]
+        issue["body"] = re.sub(r"\n<!-- alert-key: \S+ -->", "", issue["body"])
+        self.assertEqual([a[0] for a in self.reopening(grafana(galert("aaaa00000000000e")))], ["reopened"])
+        self.assertRegex(issue["body"], r"<!-- alert-key: key-[0-9a-f]{16} -->")
 
     def test_newrelic_without_tags_has_no_where(self):
         self.handle(self.newrelic("newrelic-no-tags.json"))
@@ -1217,7 +1353,7 @@ class RenderedPayloadTest(unittest.TestCase):
         files = sorted(glob.glob(os.path.join(directory, "grafana-*.json")))
         self.assertEqual(len(files), 3, files)
         newrelic = sorted(glob.glob(os.path.join(directory, "newrelic-*.json")))
-        self.assertEqual(len(newrelic), 3, newrelic)
+        self.assertEqual(len(newrelic), 6, newrelic)
         files += newrelic
         self.assertTrue(files, f"no payloads in {directory}")
         for path in files:

@@ -21,6 +21,8 @@
 # - checks the alert-issues job's if lets through every Flux event alert_issues.py acts on, and that the script's rule
 #   is still the one the if copies
 # - checks the action keeps the Flux grace period record in the Actions cache, restoring and saving the same path
+# - checks the workflow passes its reopen-minutes input, and the action's handle step reads it and the agent's login,
+#   so a flapping alert's issue is reopened rather than another opened, issue #245
 # - checks the flux-recovery job, which closes the issues of Flux objects that recovered without a recovery event, runs
 #   recover on schedule and workflow_dispatch, and after alert dispatches at most once every
 #   recovery-interval-minutes, issue #208, on the Claude agent's scale set, which can read the clusters, and that the
@@ -241,6 +243,14 @@ done
 # shellcheck disable=SC2016
 grep -q 'flux-grace-minutes: ${{ inputs.flux-grace-minutes }}' "${ROOT_DIR}/.github/workflows/alert-issues.yaml" ||
     fail ".github/workflows/alert-issues.yaml doesn't pass its flux-grace-minutes input to the action"
+# Reopening a flapping alert's issue, issue #245: the workflow passes its input, and the handle step reads it
+# shellcheck disable=SC2016
+grep -q 'reopen-minutes: ${{ inputs.reopen-minutes }}' "${ROOT_DIR}/.github/workflows/alert-issues.yaml" ||
+    fail ".github/workflows/alert-issues.yaml doesn't pass its reopen-minutes input to the action"
+for variable in REOPEN_MINUTES AGENT_BOT; do
+    [[ "$(yq ".runs.steps[] | select(.id == \"handle\") | .env.${variable}" "${action}")" == *inputs.* ]] ||
+        fail "${action#"${ROOT_DIR}/"}'s handle step doesn't set ${variable} from its inputs"
+done
 
 echo "--- actionlint the configuration repositories' alerts workflow"
 # actionlint only lints files in a .github/workflows directory

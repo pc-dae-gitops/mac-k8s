@@ -1,7 +1,7 @@
 name: Alert issues
 description: >-
   Turns the alerts in a repository_dispatch event, from Grafana, Alertmanager or Flux, into issues for the Claude agent: opens an
-  issue for a new alert, keeps a comment up to date with when it last fired while it is still firing and closes the issue when it resolves.
+  issue for a new alert, or reopens the issue of the same alert that closed less than reopen-minutes ago, keeps a comment up to date with when it last fired while it is still firing and closes the issue when it resolves.
   With command recover, closes the open Flux issues whose objects are Ready again, reading them with kubectl, as Flux sends
   no recovery event for some failures, and the open Grafana issues whose alerts Grafana no longer lists as active, as a
   resolved notification can be lost, issue #237. The issues are opened
@@ -49,7 +49,9 @@ inputs:
     required: false
     default: alert-start
   agent-bot:
-    description: The queue commands', the agent's login, whose status comments say it has answered an issue
+    description: >-
+      The queue commands' and handle's, the agent's login, whose status comments say it has answered an issue, or is
+      working on it
     required: false
     default: pc-dae-claude-agent[bot]
   app-id:
@@ -81,6 +83,15 @@ inputs:
       Actions cache
     required: false
     default: "5"
+  reopen-minutes:
+    description: >-
+      handle's, reopen an issue for the same alert, rather than opening a new one, when it closed less than this many
+      minutes ago and the agent is on it, its run going or finished less than this many minutes ago, so an alert flapping
+      around its threshold gets one issue and one agent run, issue #245. The same alert is matched on a key of its source,
+      alertname and identifying labels, as New Relic's fingerprint changes with every incident. 0 to always open a new
+      issue
+    required: false
+    default: "30"
   flux-recovered-minutes:
     description: >-
       recover closes a Flux object's issue when the object has been Ready, and its alert hasn't fired, for this many
@@ -172,6 +183,8 @@ runs:
         AGENT_LABEL: ${{ inputs.agent-label }}
         CLOSE_ON_RESOLVE: ${{ inputs.close-on-resolve }}
         MAX_OPEN_ISSUES: ${{ inputs.max-open-issues }}
+        REOPEN_MINUTES: ${{ inputs.reopen-minutes }}
+        AGENT_BOT: ${{ inputs.agent-bot }}
       run: python3 -I "${GITHUB_ACTION_PATH}/alert_issues.py" handle
 
     - name: Save the Flux object's grace period record
