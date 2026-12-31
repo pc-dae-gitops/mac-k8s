@@ -234,8 +234,8 @@ done
 echo "--- bin/secrets.sh writes the Flux image automation App's secret, and Flux's Vault policy reads it"
 # The block that writes github-image-automation, run on its own, as the rest of secrets.sh needs Vault
 # shellcheck disable=SC2016
-sed -n '/^if \[\[ -n "${GITHUB_FLUX_IMAGE_APP_ID:-}"/,/^fi$/p' "${ROOT_DIR}/bin/secrets.sh" >"${work}/image-app.sh"
-[[ -s "${work}/image-app.sh" ]] || fail "bin/secrets.sh has no GITHUB_FLUX_IMAGE_APP_ID block"
+sed -n '/^if \[\[ -n "${GITHUB_FLUX_AUTOMATION_APP_ID:-}"/,/^fi$/p' "${ROOT_DIR}/bin/secrets.sh" >"${work}/image-app.sh"
+[[ -s "${work}/image-app.sh" ]] || fail "bin/secrets.sh has no GITHUB_FLUX_AUTOMATION_APP_ID block"
 # run_image_app <dir> [VAR=value]...: runs the block with a stub vault that saves its arguments and stdin in <dir>
 function run_image_app() {
     local dir="$1"
@@ -248,7 +248,7 @@ function run_image_app() {
         source "$1"' _ "${work}/image-app.sh" >"${dir}/out" 2>&1
 }
 key=$'-----BEGIN PRIVATE KEY-----\nsecret-key\n-----END PRIVATE KEY-----'
-if run_image_app "${work}/image-set" GITHUB_FLUX_IMAGE_APP_ID=4242 GITHUB_FLUX_IMAGE_APP_PRIVATE_KEY="${key}" \
+if run_image_app "${work}/image-set" GITHUB_FLUX_AUTOMATION_APP_ID=4242 GITHUB_FLUX_AUTOMATION_APP_PRIVATE_KEY="${key}" \
     GITHUB_MGMT_ORG=example-org; then
     [[ "$(jq -c . "${work}/image-set/stdin")" == "$(jq -cn --arg key "${key}" \
         '{githubAppID: "4242", githubAppPrivateKey: $key, githubAppInstallationOwner: "example-org"}')" ]] ||
@@ -263,7 +263,7 @@ else
 fi
 if run_image_app "${work}/image-unset" GITHUB_MGMT_ORG=example-org; then
     [[ ! -e "${work}/image-unset/args" ]] ||
-        fail "bin/secrets.sh writes github-image-automation without GITHUB_FLUX_IMAGE_APP_ID and its key"
+        fail "bin/secrets.sh writes github-image-automation without GITHUB_FLUX_AUTOMATION_APP_ID and its key"
     grep -q "aren't set, not writing test/github-image-automation" "${work}/image-unset/out" ||
         fail "bin/secrets.sh doesn't say it skips github-image-automation"
 else

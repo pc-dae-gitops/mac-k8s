@@ -350,13 +350,13 @@ pc-dae-gitops/aws-eks-voters' `local-cluster/flux/image-automation.yaml` turns o
 cluster: image-automation-controller pushes new image versions to the configuration repository's `main` branch as a
 GitHub App of its own, which the default branch ruleset's bypass list lets through. Its GitRepository, with
 `provider: github`, gets the App's credentials from the `github-image-automation` secret in `flux-system`, made by an
-ExternalSecret from `github-image-automation` in Vault, which `bin/secrets.sh` writes when `GITHUB_FLUX_IMAGE_APP_ID`
-and `GITHUB_FLUX_IMAGE_APP_PRIVATE_KEY` are set: the App's ID, its private key and, as `githubAppInstallationOwner`,
+ExternalSecret from `github-image-automation` in Vault, which `bin/secrets.sh` writes when `GITHUB_FLUX_AUTOMATION_APP_ID`
+and `GITHUB_FLUX_AUTOMATION_APP_PRIVATE_KEY` are set: the App's ID, its private key and, as `githubAppInstallationOwner`,
 `GITHUB_MGMT_ORG`. source-controller and image-automation-controller look the App's installation up from the owner, so
 no installation ID is needed. The `flux-system` Vault policy, `write_vault_common_policies` in `bin/lib.sh`, lets the
 ExternalSecret read it.
 
-Set both in your bash profile, with the key's PEM contents in `GITHUB_FLUX_IMAGE_APP_PRIVATE_KEY`, and run
+Set both in your bash profile, with the key's PEM contents in `GITHUB_FLUX_AUTOMATION_APP_PRIVATE_KEY`, and run
 `bin/setup.sh`, or `bin/secrets.sh` and, on a cluster set up before the policy could read the key,
 `bin/vault-secrets-config.sh`. Without them `bin/secrets.sh` says so and writes nothing, and the cluster has no image
 automation. To check, `kubectl get externalsecret github-image-automation -n flux-system` should be `SecretSynced`.
