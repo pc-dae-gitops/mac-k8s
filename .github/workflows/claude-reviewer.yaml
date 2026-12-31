@@ -5,6 +5,10 @@
 #   on:
 #     pull_request:
 #       types: [opened, reopened, synchronize, labeled]
+#     pull_request_review:
+#       types: [submitted]
+#     issue_comment:
+#       types: [created]
 #   permissions:
 #     contents: read
 #     pull-requests: read
@@ -16,10 +20,18 @@
 #         CLAUDE_AGENT_APP_PRIVATE_KEY: ${{ secrets.CLAUDE_AGENT_APP_PRIVATE_KEY }}
 #
 # Every commit to a pull request labelled claude, or opened by the agent, is reviewed by a different model from the
-# agent's: the model input, or a fallback-models one when the agent's commits' Claude-Agent-Model trailers name it. The review is posted as the agent's GitHub App, so on the agent's own pull requests it starts the agent,
+# agent's: the model input, or a fallback-models one when the agent's commits' Claude-Agent-Model trailers name it. The
+# review is posted as the agent's GitHub App, so on the agent's own pull requests it starts the agent,
 # claude-agent.yaml, to reassess and push fixes, which are reviewed in turn, up to max-rounds reviews. It never
 # approves, so a human still approves, and only reviews pull requests from branches of the repository itself, a
 # fork's can't use the secrets or the runners.
+#
+# Issue #235: a human's approval cancels the review of the pull request queued or running, the cancel job, and a
+# commit a human has already approved isn't reviewed, as the review would come after the decision. The merge job and
+# the orchestration server don't wait for the reviewer's runs. Someone who can write to the repository, or the agent,
+# asks for another review, of any of the repository's pull requests, with a comment whose first line is
+# "/claude-review [model]", the model one of the models input's names or a claude-* model id, the reviewer's usual
+# choice when there is none. See review-request.
 name: Claude reviewer
 
 on:
@@ -45,8 +57,12 @@ on:
         description: The reviewer's models when the agent used model, the first the agent used for none of the pull request's commits, separated by spaces
         type: string
         default: claude-opus-5-5 claude-fable-5-2
+      models:
+        description: The names a "/claude-review <name>" comment can choose a model by, name=model-id pairs separated by spaces. A claude-* model id works too
+        type: string
+        default: fable=claude-fable-5-2 opus=claude-opus-5-5 sonnet=claude-sonnet-5-5 haiku=claude-haiku-5-5
       max-rounds:
-        description: Reviews of one pull request, so the agent and reviewer can't loop for ever
+        description: Automatic reviews, and reviews the agent asks for, of one pull request, so the agent and reviewer can't loop for ever. A human's /claude-review isn't limited
         type: number
         default: 4
       max-turns:
@@ -66,62 +82,81 @@ permissions:
   pull-requests: read
 
 jobs:
-  # On the Claude runner, like the other jobs, it checks nothing out: only the repository's own branches, from someone
-  # who can write to it or the agent, labelled or by the agent, not over the round limit
+  # A human's approval cancels the review queued or running, as the review job shares its concurrency group, issue
+  # #235. GitHub cancels it when this job is queued, before it has a runner. The bot's reviews never approve
+  cancel:
+    if: >-
+      github.event_name == 'pull_request_review' &&
+      github.event.review.state == 'approved' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ inputs.runner != '' && inputs.runner || vars.CLAUDE_AGENT_RUNNER || format('{0}claude-{1}-{2}', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}
+    timeout-minutes: 5
+    concurrency:
+      group: claude-reviewer-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - name: Cancel the review in progress
+        env:
+          APPROVER: ${{ github.event.review.user.login }}
+          SHA: ${{ github.event.review.commit_id }}
+        run: echo "${APPROVER} approved ${SHA}, any review of the pull request queued or running has been cancelled"
+
+  # On the Claude runner, like the other jobs, it checks out only the reviewer's scripts: the repository's own
+  # branches, from someone who can write to it or the agent, labelled or by the agent, not over the round limit, or a
+  # /claude-review comment, see review-request
   authorise:
     if: >-
-      github.event_name == 'pull_request' &&
-      (github.event.action != 'labeled' || github.event.label.name == inputs.label-trigger) &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      (contains(github.event.pull_request.labels.*.name, inputs.label-trigger) ||
-        github.event.pull_request.user.login == format('{0}[bot]', inputs.app-slug))
+      (
+        github.event_name == 'pull_request' &&
+        (github.event.action != 'labeled' || github.event.label.name == inputs.label-trigger) &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        (contains(github.event.pull_request.labels.*.name, inputs.label-trigger) ||
+          github.event.pull_request.user.login == format('{0}[bot]', inputs.app-slug))
+      ) || (
+        github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request &&
+        startsWith(github.event.comment.body, '/claude-review')
+      )
     runs-on: ${{ inputs.runner != '' && inputs.runner || vars.CLAUDE_AGENT_RUNNER || format('{0}claude-{1}-{2}', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}
     timeout-minutes: 5
     outputs:
       allowed: ${{ steps.check.outputs.allowed }}
+      head-sha: ${{ steps.check.outputs.head-sha }}
+      base-sha: ${{ steps.check.outputs.base-sha }}
+      requested-model: ${{ steps.check.outputs.requested-model }}
+      model-error: ${{ steps.check.outputs.model-error }}
     steps:
-      - name: Check the triggering user can write to the repository and the round limit
+      - name: Get the reviewer's scripts
+        uses: actions/checkout@v4
+        with:
+          repository: pc-dae-gitops/mac-k8s
+          ref: main
+          sparse-checkout: .github/actions/claude-reviewer
+          path: .claude-reviewer-scripts
+          persist-credentials: false
+
+      - name: Check who asked, the pull request and the round limit
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
-          ACTOR: ${{ github.triggering_actor }}
+          EVENT: ${{ github.event_name }}
+          # The comment's author, not github.triggering_actor, which a rerun changes
+          ACTOR: ${{ github.event_name == 'issue_comment' && github.event.comment.user.login || github.triggering_actor }}
           AGENT_BOT: ${{ format('{0}[bot]', inputs.app-slug) }}
-          PR: ${{ github.event.pull_request.number }}
+          PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
           MAX_ROUNDS: ${{ inputs.max-rounds }}
-        run: |
-          allowed=false
-          if [[ "${ACTOR}" == "${AGENT_BOT}" ]]; then
-            ok=true
-          elif permission="$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${ACTOR}/permission" --jq .permission)"; then
-            case "${permission}" in
-              admin|maintain|write) ok=true ;;
-              *) ok=false ;;
-            esac
-          else
-            echo "::warning::Could not get ${ACTOR}'s permission on ${GITHUB_REPOSITORY}"
-            ok=false
-          fi
-          if [[ "${ok}" == "true" ]]; then
-            # The reviews and clean-review comments the reviewer has posted, they carry its marker
-            rounds="$({
-              gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR}/reviews" --jq '.[].body // ""'
-              gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" --jq '.[].body // ""'
-            } | grep -c '<!-- claude-reviewer -->' || true)"
-            echo "${ACTOR}: allowed, ${rounds} of ${MAX_ROUNDS} reviews so far"
-            [[ "${rounds}" -lt "${MAX_ROUNDS}" ]] && allowed=true
-          else
-            echo "${ACTOR}: not allowed"
-          fi
-          echo "allowed=${allowed}" >> "${GITHUB_OUTPUT}"
+          MODELS: ${{ inputs.models }}
+        run: bash .claude-reviewer-scripts/.github/actions/claude-reviewer/review-request
 
   review:
     needs: authorise
     if: needs.authorise.outputs.allowed == 'true'
     runs-on: ${{ inputs.runner != '' && inputs.runner || vars.CLAUDE_AGENT_RUNNER || format('{0}claude-{1}-{2}', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
-    # A newer commit supersedes a review in progress
+    # A newer commit or request supersedes a review in progress, and an approval cancels it, see the cancel job
     concurrency:
-      group: claude-reviewer-${{ github.repository }}-${{ github.event.pull_request.number }}
+      group: claude-reviewer-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number }}
       cancel-in-progress: true
     steps:
       - name: Run the Claude reviewer
@@ -129,7 +164,11 @@ jobs:
         with:
           app-id: ${{ secrets.CLAUDE_AGENT_APP_ID }}
           app-private-key: ${{ secrets.CLAUDE_AGENT_APP_PRIVATE_KEY }}
-          pr-number: ${{ github.event.pull_request.number }}
+          pr-number: ${{ github.event.pull_request.number || github.event.issue.number }}
+          head-sha: ${{ needs.authorise.outputs.head-sha }}
+          base-sha: ${{ needs.authorise.outputs.base-sha }}
+          requested-model: ${{ needs.authorise.outputs.requested-model }}
+          model-error: ${{ needs.authorise.outputs.model-error }}
           model: ${{ inputs.model }}
           fallback-models: ${{ inputs.fallback-models }}
           max-turns: ${{ inputs.max-turns }}

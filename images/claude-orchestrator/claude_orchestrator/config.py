@@ -197,6 +197,9 @@ class Config:
     branch_prefix: str = "claude/"
     # The repositories' workflow that calls claude-agent.yaml
     agent_workflow: str = "claude.yaml"
+    # The repositories' workflow that calls claude-reviewer.yaml, whose runs a merge doesn't wait for: an approval
+    # cancels the review in progress, issue #235, and a review is advice, not a check. Empty to wait for them
+    reviewer_workflow: str = "claude-review.yaml"
     poll_seconds: int = 300
     merge_poll_seconds: int = 60
     # Log what it would do, without commenting, rerunning or merging
@@ -276,6 +279,7 @@ _KEYS = {
     "label": "label",
     "branchPrefix": "branch_prefix",
     "agentWorkflow": "agent_workflow",
+    "reviewerWorkflow": "reviewer_workflow",
     "pollSeconds": "poll_seconds",
     "mergePollSeconds": "merge_poll_seconds",
     "dryRun": "dry_run",

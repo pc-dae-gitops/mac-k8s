@@ -53,6 +53,7 @@ STATUS_MARKER = "<!-- claude-agent-status"
 MARKER = "<!-- claude-orchestrator"
 NOTICE = "<!-- claude-orchestrator: notice -->"
 FAILED = ("failure", "timed_out", "startup_failure", "cancelled", "action_required")
+REVIEW_REQUEST = "/claude-review"
 AGENT_EVENTS = ("issues", "issue_comment", "pull_request_review", "pull_request_review_comment")
 ORIGIN = re.compile(r"<!-- claude-origin: ([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([0-9]+) -->")
 RAISED_FROM = re.compile(r"Raised from ([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([0-9]+)")
@@ -237,7 +238,9 @@ class Orchestrator:
                 found.append({"at": c["created_at"], "by": c["user"], "url": c["html_url"],
                               "id": f"inline-{c['id']}", "body": c.get("body") or ""})
         bots = (self.config.agent_bot, self.config.orchestrator_bot)
-        return [c for c in found if c["at"] and (c["by"] or {}).get("type") != "Bot" and c["by"]["login"] not in bots]
+        # A /claude-review comment asks the Claude reviewer for a review, not the agent, issue #235
+        return [c for c in found if c["at"] and (c["by"] or {}).get("type") != "Bot" and c["by"]["login"] not in bots
+                and not c["body"].lstrip().startswith(REVIEW_REQUEST)]
 
     # --- where each repository is managed, by its RUNNER_PREFIX Actions variable, as its runners are chosen
 
@@ -943,11 +946,13 @@ class Orchestrator:
                          f"{r['conclusion'] if r['status'] == 'completed' else r['status']}" for r in runs)
 
     def approved_runs(self, gh: GitHub, repo: str, sha: str) -> List[Dict]:
-        """The latest workflow run on the commit of each workflow and event, but the agent's own."""
-        own = f".github/workflows/{self.config.agent_workflow}"
+        """The latest workflow run on the commit of each workflow and event, but the agent's own and the reviewer's."""
+        skip = {f".github/workflows/{self.config.agent_workflow}"}
+        if self.config.reviewer_workflow:
+            skip.add(f".github/workflows/{self.config.reviewer_workflow}")
         latest: Dict[tuple, Dict] = {}
         for r in self.commit_runs(gh, repo, sha):
-            if r.get("path", "").split("@")[0] == own or r.get("event") in AGENT_EVENTS:
+            if r.get("path", "").split("@")[0] in skip or r.get("event") in AGENT_EVENTS:
                 continue
             k = (r.get("workflow_id"), r.get("event"))
             if k not in latest or r["id"] > latest[k]["id"]:

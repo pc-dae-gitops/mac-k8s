@@ -27,8 +27,13 @@
 # Needs jq, curl and python3, installs shellcheck and mcp-grafana with bin/ci-tools.sh.
 # Checks claude-agent.yaml's alert queue jobs, issue #173: authorise lets the agents' App's alert-start label through,
 # not its other labels, the dequeued issue gets the new-issue prompt, and the agent job waits for alert-slot.
+# Tests the Claude reviewer, issue #235: review-request, which decides whether a pull request event or a /claude-review
+# comment gets a review and with which model, reviewer-model's requested model, submit-review's record that it posted,
+# action.yml's review file permission, and claude-reviewer.yaml's cancel on approval, and that the merge job's
+# wait-pr-checks, new-comments and the agent's authorise leave the reviewer's runs and requests alone. Checks
+# agent-policy.md lets the agent close and reopen issues and pull requests, but never merge or approve.
 # Usage: bin/ci-claude-actions.sh
-# Version: 2.15
+# Version: 2.16
 
 set -euo pipefail
 
@@ -277,6 +282,19 @@ pr_runs completed:success:CD:pull_request:1:2 completed:failure:CD:pull_request:
 logged "gh run list --repo example/repository --commit abc1234" || fail "wait-pr-checks: didn't list the commit's runs"
 logged "gh pr comment" && fail "wait-pr-checks: commented when the runs passed, or for the agent's own or an older run"
 logged "gh run rerun" && fail "wait-pr-checks: reran a run when the runs passed"
+# Issue #235: an approval cancels the Claude reviewer's run in progress, the merge neither waits for it nor reruns it
+reset_stub
+pr_open
+pr_runs completed:success:CD:pull_request:1:1 "completed:cancelled:Claude reviewer:pull_request:1:2" \
+    "queued::Claude reviewer:pull_request:1:3" > "${STUB}/run_list"
+"${WAITC}" 12 abc1234 > /dev/null || fail "wait-pr-checks: waited for, or failed on, the Claude reviewer's run"
+logged "gh run rerun" && fail "wait-pr-checks: reran the Claude reviewer's cancelled run"
+reset_stub
+pr_open
+pr_runs "completed:cancelled:Claude reviewer:pull_request:1:2" > "${STUB}/run_list"
+echo '{"jobs": []}' > "${STUB}/api"
+rc=0; IGNORE_WORKFLOWS="" MAX_RERUNS=0 "${WAITC}" 12 abc1234 > /dev/null 2>&1 || rc=$?
+[[ "${rc}" -eq 1 ]] || fail "wait-pr-checks: IGNORE_WORKFLOWS=\"\" didn't wait for the Claude reviewer, exit ${rc}"
 reset_stub
 pr_open
 pr_runs completed:failure:CD > "${STUB}/run_list"
@@ -513,6 +531,7 @@ echo "2026-12-17T10:00:00Z" > "${CLAUDE_AGENT_STATE_DIR}/started-at"
 reset_stub
 jq -n '[{user: {login: "human", type: "User"}, created_at: "2026-12-17T09:00:00Z", html_url: "u0", body: "old"},
     {user: {login: "human", type: "User"}, created_at: "2026-12-17T10:01:00Z", html_url: "u1", body: "Also fix the docs"},
+    {user: {login: "human", type: "User"}, created_at: "2026-12-17T10:01:30Z", html_url: "u4", body: "/claude-review opus"},
     {user: {login: "agent[bot]", type: "Bot"}, created_at: "2026-12-17T10:02:00Z", html_url: "u2", body: "status"},
     {user: {login: "agent[bot]", type: "Bot"}, created_at: "2026-12-17T10:03:00Z", html_url: "u3",
         body: "<!-- claude-agent-report: other/repository#3 -->\nMerged"}]' \
@@ -522,6 +541,7 @@ got="$("${NEW}")" || fail "new-comments: failed on an issue"
 [[ "${got}" == *"comment by @human at 2026-12-17T10:01:00Z, u1"*"Also fix the docs"* ]] ||
     fail "new-comments: didn't print the new comment: ${got}"
 [[ "${got}" == *old* || "${got}" == *status* ]] && fail "new-comments: printed an old comment or the agent's own"
+[[ "${got}" == *"/claude-review"* ]] && fail "new-comments: printed a /claude-review request, it's the reviewer's"
 [[ "${got}" == *"comment by @agent[bot] at 2026-12-17T10:03:00Z, u3"*Merged* ]] ||
     fail "new-comments: didn't print an agent's report: ${got}"
 logged "issues/60/comments?since=2026-12-17T10:00:00Z" || fail "new-comments: didn't ask for comments since the run started"
@@ -755,6 +775,17 @@ for rule in \
     "\`push-branch --rebased\` then requests a review again from each human who reviewed it"; do
     grep -qF -- "${rule}" <<< "${policy}" || fail "agent-policy.md no longer says: ${rule}"
 done
+
+echo "--- agent-policy.md: the issue and pull request life cycle, issue #235"
+# The agent may close and reopen issues and pull requests, only the merge and the approval it needs are a human's
+for rule in \
+    "close and reopen issues and pull requests" \
+    "never merge or approve a pull request, never enable auto-merge" \
+    "comment on the pull request with \`/claude-review\` as the first line"; do
+    grep -qF -- "${rule}" <<< "${policy}" || fail "agent-policy.md no longer says: ${rule}"
+done
+grep -qF -- "Never merge, approve or close a pull request" <<< "${policy}" &&
+    fail "agent-policy.md still forbids closing pull requests"
 
 echo "--- action.yml: the prompt for a new issue"
 # The prompt step runs with each case's event and labels: an issue the agent's App opens gets the new-issue prompt,
@@ -1594,6 +1625,111 @@ if command -v yq > /dev/null; then
         fail "claude-reviewer action.yml: Run Claude doesn't use reviewer-model's model"
 fi
 
+# Issue #235: the model a /claude-review comment asked for, whoever wrote the commits
+got="$(git -C "${repo}" reset -q --hard "${base}" && git -C "${repo}" commit -q --allow-empty -m Work \
+    --trailer "Claude-Agent-Model: claude-opus-5-5" &&
+    cd "${repo}" && MODEL=claude-sonnet-5-5 REQUESTED_MODEL=claude-opus-5-5 bash "${REVIEWER_MODEL}" "${base}" HEAD)"
+[[ "${got}" == *"model=claude-opus-5-5"* ]] || fail "reviewer-model: didn't use the requested model: ${got}"
+got="$(cd "${repo}" && MODEL=claude-sonnet-5-5 REQUESTED_MODEL='x y' bash "${REVIEWER_MODEL}" "${base}" HEAD 2> /dev/null)"
+[[ "${got}" == *"model=claude-sonnet-5-5"* ]] || fail "reviewer-model: used a requested model that isn't an id: ${got}"
+
+echo "--- claude-reviewer action.yml: the review file and the posted check, issue #235"
+# A leading / in a Claude Code permission rule is relative to the project, // is absolute: /tmp/review.json was denied
+grep -qF 'Write(//tmp/review.json)' "${ACTIONS}/claude-reviewer/action.yml" ||
+    fail "claude-reviewer action.yml: the reviewer can't write its review file, /tmp/review.json"
+grep -qE 'Write\(/tmp/' "${ACTIONS}/claude-reviewer/action.yml" &&
+    fail "claude-reviewer action.yml: Write(/tmp/...) is relative to the project, use Write(//tmp/...)"
+if command -v yq > /dev/null; then
+    [[ "$(yq -r '.runs.steps[-1].name' "${ACTIONS}/claude-reviewer/action.yml")" == "Check the review was posted" ]] ||
+        fail "claude-reviewer action.yml: no check that the review was posted after Run Claude"
+    # The authorise job runs review-request, and the review job shares the cancel job's concurrency group
+    REVIEWER_WF="${ROOT_DIR}/.github/workflows/claude-reviewer.yaml"
+    grep -q 'review-request' <<< "$(yq -r '.jobs.authorise.steps[] | select(.id == "check") | .run' "${REVIEWER_WF}")" ||
+        fail "claude-reviewer.yaml: authorise doesn't run review-request"
+    cancel_group="$(yq -r '.jobs.cancel.concurrency.group' "${REVIEWER_WF}")"
+    review_group="$(yq -r '.jobs.review.concurrency.group' "${REVIEWER_WF}")"
+    [[ "${review_group}" == "${cancel_group%\}\}}"* && "$(yq -r '.jobs.cancel.concurrency.cancel-in-progress' "${REVIEWER_WF}")" == true ]] ||
+        fail "claude-reviewer.yaml: an approval doesn't cancel the review, the groups are ${cancel_group} and ${review_group}"
+    grep -qF "github.event.review.state == 'approved'" <<< "$(yq -r '.jobs.cancel.if' "${REVIEWER_WF}")" ||
+        fail "claude-reviewer.yaml: the cancel job doesn't run on approvals"
+    grep -qF "!startsWith(github.event.comment.body, '/claude-review')" \
+        <<< "$(yq -r '.jobs.authorise.if' "${ROOT_DIR}/.github/workflows/claude-agent.yaml")" ||
+        fail "claude-agent.yaml: a /claude-review comment starts the agent"
+    [[ "$(yq -r '.on | keys | .[]' "${ROOT_DIR}/.github/workflows/claude-review.yaml" | sort | tr '\n' ' ')" == \
+        "issue_comment pull_request pull_request_review " ]] ||
+        fail "claude-review.yaml: doesn't trigger on pull requests, approvals and /claude-review comments"
+fi
+
+echo "--- review-request"
+# A stub gh answering by the API path: the actor's permission, the pull request, its reviews and comments
+REQUEST="${ACTIONS}/claude-reviewer/review-request"
+mkdir -p "${work}/rr-bin"
+cat > "${work}/rr-bin/gh" <<'RRSTUB'
+#!/usr/bin/env bash
+set -euo pipefail
+filter=.
+args=("$@")
+for i in "${!args[@]}"; do [[ "${args[i]}" == --jq ]] && filter="${args[i + 1]}"; done
+case "$*" in
+    *collaborators/*/permission*) file=permission ;;
+    *pulls/5/reviews*) file=reviews ;;
+    *issues/5/comments*) file=comments ;;
+    *pulls/5*) file=pull ;;
+    *) exit 1 ;;
+esac
+[[ -f "${RRSTUB}/${file}" ]] || exit 1
+jq -r "${filter}" "${RRSTUB}/${file}"
+RRSTUB
+chmod +x "${work}/rr-bin/gh"
+RRSTUB="${work}/rr-stub"
+# rr <event> <actor> <permission> <comment> [reviews json] [comments json] [head repository] [state]: review-request's output
+function rr() {
+    rm -rf "${RRSTUB}"
+    mkdir -p "${RRSTUB}"
+    jq -n --arg p "$3" '{permission: $p}' > "${RRSTUB}/permission"
+    jq -n --arg r "${7:-example/repository}" --arg s "${8:-open}" \
+        '{state: $s, head: {sha: "head1", repo: {full_name: $r}}, base: {sha: "base1"}}' > "${RRSTUB}/pull"
+    echo "${5:-[]}" > "${RRSTUB}/reviews"
+    echo "${6:-[]}" > "${RRSTUB}/comments"
+    : > "${work}/rr.out"
+    env -i PATH="${work}/rr-bin:${PATH}" RRSTUB="${RRSTUB}" GH_TOKEN=t GITHUB_REPOSITORY=example/repository \
+        GITHUB_OUTPUT="${work}/rr.out" EVENT="$1" ACTOR="$2" AGENT_BOT='agent[bot]' PR=5 COMMENT_BODY="${4//\\n/$'\n'}" \
+        MAX_ROUNDS=2 MODELS="opus=claude-opus-5-5 sonnet=claude-sonnet-5-5" bash "${REQUEST}" > /dev/null 2>&1 ||
+        { echo "failed"; return; }
+    tr '\n' ' ' < "${work}/rr.out"
+}
+approved='[{"user": {"login": "alice", "type": "User"}, "state": "APPROVED", "commit_id": "head1", "body": ""}]'
+stale='[{"user": {"login": "alice", "type": "User"}, "state": "APPROVED", "commit_id": "old0", "body": ""}]'
+commented='[{"user": {"login": "alice", "type": "User"}, "state": "APPROVED", "commit_id": "head1", "body": ""}, {"user": {"login": "alice", "type": "User"}, "state": "COMMENTED", "commit_id": "head1", "body": "nit"}]'
+rounds='[{"body": "<!-- claude-reviewer -->\nOne"}, {"body": "<!-- claude-reviewer -->\nTwo"}]'
+while IFS='|' read -r name want event actor permission body reviews comments head_repo state; do
+    got="$(rr "${event}" "${actor}" "${permission}" "${body}" "${reviews:-[]}" "${comments:-[]}" "${head_repo}" "${state}")"
+    [[ "${got}" == *"${want}"* ]] || fail "review-request: ${name}: ${got}, not ${want}"
+done <<CASES
+a push by the agent|allowed=true head-sha=head1 base-sha=base1 requested-model= model-error=|pull_request|agent[bot]|||
+a push by a writer|allowed=true|pull_request|human|write||
+a push by a reader|allowed=false|pull_request|human|read||
+a push to an approved head|allowed=false|pull_request|agent[bot]|||${approved}
+a push after an older approval|allowed=true|pull_request|agent[bot]|||${stale}
+an approval then a comment review|allowed=false|pull_request|agent[bot]|||${commented}
+a push over the round limit|allowed=false|pull_request|agent[bot]|||[]|${rounds}
+a fork|allowed=false|pull_request|human|write|||[]|[]|someone/fork
+a closed pull request|allowed=false|pull_request|human|write|||[]|[]|example/repository|closed
+/claude-review by a writer|allowed=true head-sha=head1 base-sha=base1 requested-model= model-error=|issue_comment|human|write|/claude-review
+/claude-review on an approved head|allowed=true|issue_comment|human|write|/claude-review|${approved}
+/claude-review by a human over the round limit|allowed=true|issue_comment|human|admin|/claude-review|[]|${rounds}
+/claude-review by the agent over the round limit|allowed=false|issue_comment|agent[bot]||/claude-review|[]|${rounds}
+/claude-review by a reader|allowed=false|issue_comment|human|read|/claude-review
+/claude-review opus|requested-model=claude-opus-5-5 model-error=|issue_comment|human|write|/claude-review opus
+/claude-review Sonnet|requested-model=claude-sonnet-5-5 |issue_comment|human|write|/claude-review Sonnet
+/claude-review with a model id|requested-model=claude-haiku-5-5 |issue_comment|human|write|/claude-review claude-haiku-5-5
+/claude-review with more lines|requested-model=claude-opus-5-5 |issue_comment|human|write|/claude-review opus\\nLook at the workflow
+/claude-review with an unknown model|allowed=true head-sha=head1 base-sha=base1 requested-model= model-error=\`gpt\` isn't a model|issue_comment|human|write|/claude-review gpt
+/claude-review with words after the model|allowed=false|issue_comment|human|write|/claude-review opus please
+/claude-reviewer|allowed=false|issue_comment|human|write|/claude-reviewer
+a quoted /claude-review|allowed=false|issue_comment|human|write|I ran /claude-review
+CASES
+
 echo "--- submit-review: the reviewer's model"
 reset_stub
 echo '{"headRefOid": "abcdef0123456789"}' > "${STUB}/pr_view"
@@ -1603,6 +1739,20 @@ CLAUDE_REVIEWER_MODEL=claude-opus-5-5 bash "${ACTIONS}/claude-reviewer/submit-re
 grep -qF '**Claude review of abcdef0 by `claude-opus-5-5`:** Looks right' "${work}/review.json.body" ||
     fail "submit-review: the review doesn't name the reviewer's model: $(cat "${work}/review.json.body")"
 logged "gh pr comment 5 --repo example/repository --body-file" || fail "submit-review: a clean review wasn't a comment"
+# Issue #235: it records that the review was posted, the action fails a run that posted nothing
+reset_stub
+echo '{"headRefOid": "abcdef0123456789"}' > "${STUB}/pr_view"
+echo '{"summary": "A bug", "actionable": true, "comments": [{"path": "a.sh", "line": 3, "body": "Quote it"}]}' > "${work}/review.json"
+rm -f "${work}/posted"
+CLAUDE_REVIEW_POSTED_FILE="${work}/posted" bash "${ACTIONS}/claude-reviewer/submit-review" 5 "${work}/review.json" > /dev/null ||
+    fail "submit-review: a review with findings failed"
+[[ -f "${work}/posted" ]] || fail "submit-review: didn't record that it posted the review"
+logged "repos/example/repository/pulls/5/reviews" || fail "submit-review: findings weren't a review"
+rm -f "${work}/posted"
+touch "${STUB}/api_fails"
+CLAUDE_REVIEW_POSTED_FILE="${work}/posted" bash "${ACTIONS}/claude-reviewer/submit-review" 5 "${work}/review.json" > /dev/null 2>&1 &&
+    fail "submit-review: succeeded when the review couldn't be posted"
+[[ -f "${work}/posted" ]] && fail "submit-review: recorded a review it couldn't post"
 
 echo "--- agent-status: the model"
 export CLAUDE_AGENT_NUMBER=60 CLAUDE_AGENT_BOT='agent[bot]' CLAUDE_AGENT_STATE_DIR="${work}/state" \

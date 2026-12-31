@@ -105,6 +105,16 @@ def test_a_comment_from_someone_who_cant_write_doesnt_nudge():
     assert fake.writes() == []
 
 
+@pytest.mark.parametrize("body", ["/claude-review", "/claude-review opus\n\nLook at the workflow"])
+def test_a_claude_review_request_doesnt_nudge_the_agent(body):
+    # Issue #235: it asks the Claude reviewer for a review, which answers it, not the agent
+    fake = FakeGitHub()
+    watched(fake, [comment(11, "human", "2026-12-22T11:00:00Z", body)])
+    o, _ = make(fake)
+    o.poll()
+    assert fake.writes() == []
+
+
 def test_old_comments_are_left_alone():
     fake = FakeGitHub()
     watched(fake, [comment(11, "human", "2026-12-10T11:00:00Z", "From long ago")])
@@ -833,9 +843,28 @@ def test_approval_waits_for_the_agents_run_on_the_issue():
     assert "the Claude agent was still working on it" in fake.comments()[-1]
 
 
+def test_approval_doesnt_wait_for_or_rerun_the_claude_reviewer():
+    # Issue #235: the approval cancels the review in progress, which mustn't hold the merge or be rerun
+    fake = FakeGitHub()
+    approved_pull(fake)
+    reviewer = dict(name="Claude reviewer", event="pull_request", path=".github/workflows/claude-review.yaml",
+                    workflow_id=4)
+    runs_on(fake, SHA, [run(200, name="CI", event="pull_request", path=".github/workflows/ci.yaml", workflow_id=2),
+                        run(201, conclusion="cancelled", **reviewer),
+                        run(202, status_="queued", conclusion=None, **reviewer)])
+    fake.replace("PUT", f"{R}/pulls/5/merge", {"sha": MERGE_SHA, "merged": True})
+    o, clock = make(fake, merge=True)
+    o.poll()
+    m = o.state.merges[f"{REPO}#5"]
+    o.advance_merges()
+    assert not [w for w in fake.writes() if w[1].endswith("/rerun-failed-jobs")]
+    assert ("PUT", f"{R}/pulls/5/merge", {"merge_method": "squash", "sha": SHA}) in fake.writes()
+    assert m["phase"] == "watch"
+
+
 def queued_ci(status_="queued", conclusion=None):
-    return run(200, status_=status_, conclusion=conclusion, name="Claude reviewer", event="pull_request",
-               path=".github/workflows/claude-review.yaml", workflow_id=2)
+    return run(200, status_=status_, conclusion=conclusion, name="CI", event="pull_request",
+               path=".github/workflows/ci.yaml", workflow_id=2)
 
 
 def test_runs_queued_past_merge_wait_minutes_get_a_notice_and_merge_once_they_pass():
@@ -853,7 +882,7 @@ def test_runs_queued_past_merge_wait_minutes_get_a_notice_and_merge_once_they_pa
     assert m["phase"] == "checks"
     [body] = fake.comments()
     assert body.startswith("<!-- claude-orchestrator: merge waiting -->")
-    assert "still going" in body and "Claude reviewer" in body and "no new approval" in body
+    assert "still going" in body and "CI" in body and "no new approval" in body
     # Nothing on the closed issue, waiting isn't a failure
     assert not [w for w in fake.writes() if w[1] == f"{R}/issues/1/comments"]
 

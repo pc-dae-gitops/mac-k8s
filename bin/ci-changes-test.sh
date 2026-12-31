@@ -102,6 +102,14 @@ base="${head}"
 head="$(commit .github/workflows/claude-agent.yaml)"
 expect "${base}" "${head}" "$(outputs false false false true true false true false)"
 
+# The Claude reviewer's workflows, tested with the Claude actions, issue #235
+base="${head}"
+head="$(commit .github/workflows/claude-reviewer.yaml)"
+expect "${base}" "${head}" "$(outputs false false false true true false false false)"
+base="${head}"
+head="$(commit .github/workflows/claude-review.yaml)"
+expect "${base}" "${head}" "$(outputs false false false true true false false false)"
+
 base="${head}"
 head="$(commit .github/actionlint.yaml)"
 expect "${base}" "${head}" "$(outputs false false false true false false false false)"

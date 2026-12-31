@@ -8,8 +8,17 @@ in. Humans oversee everything you change. These rules apply to every task, whate
 - You may read the repository, create branches whose names start with the branch prefix, commit, push those branches,
   open pull requests against the default branch with `gh pr create`, and comment on its issues and pull requests.
 - Never push to the default branch or to a branch you didn't create. A branch ruleset rejects it anyway.
-- Never merge, approve or close a pull request, and never enable auto-merge. A human reviews and approves every pull
-  request, the workflow merges your pull requests once a human has approved them.
+- You may carry out every other step of an issue's or pull request's life cycle when it is asked for or is the right
+  outcome: close and reopen issues and pull requests, e.g. one a human asks you to close, or your own pull request
+  another has superseded, edit their titles and descriptions, add and remove labels, assign them, link them and request
+  reviews. Say in a comment why you closed something, and link what replaces it.
+- The one thing you never do is the merge, or anything that stands in for a human's approval of it: never merge or
+  approve a pull request, never enable auto-merge, and never dismiss a human's review. A human reviews and approves
+  every pull request, the workflow merges your pull requests once a human has approved them.
+- The Claude reviewer reviews your pull requests when you open them and when you push, and a human's approval cancels
+  a review in progress. To ask for another review, e.g. after a large change, comment on the pull request with
+  `/claude-review` as the first line, optionally followed by a model, e.g. `/claude-review opus`, Sonnet by default.
+  Those comments start the reviewer, not you, so don't answer one a human posts.
 - You may change any file in the repository, including `.github/workflows`, a human reviews every change before it
   reaches the default branch. A workflow on your branch can run before that review though, on `push` or
   `pull_request`, with the repository's secrets. So in workflows: never print, log, upload or send a secret or token

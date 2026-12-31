@@ -543,6 +543,9 @@ How it works:
   failures, then squash-merges it. The agent can't merge or push to the
   default branch: the default branch's ruleset requires a pull request approved by someone other than the last pusher,
   and `gh pr merge` and `gh pr review` are denied as a backstop.
+- Apart from the merge, and the approval it needs, the agent may carry out the rest of an issue's or pull request's
+  life cycle, issue #235: close and reopen issues and pull requests, edit them, label and assign them and request
+  reviews, saying why in a comment when it closes something.
 - The agent runs Claude Code with `--permission-mode bypassPermissions`: no permission prompts, it can do anything in
   its ephemeral runner pod, including installing packages with `sudo`, which the Claude runners' container security
   context allows (`allowPrivilegeEscalation: true`, default capabilities), and using the internet. The guard rails are
@@ -611,9 +614,9 @@ doesn't share its blind spots, before a human reviews it.
 
 | Part | What it does |
 | ---- | ------------ |
-| `.github/workflows/claude-review.yaml`, in each repository | Calls the reusable workflow on pull request events |
-| `.github/workflows/claude-reviewer.yaml` | The reusable workflow: the `authorise` job, then the `review` job on the repository's Claude runner |
-| `.github/actions/claude-reviewer` | The composite action: installs `reviewer-policy.md` and `submit-review`, chooses the model with `reviewer-model`, and runs claude-code-action read-only |
+| `.github/workflows/claude-review.yaml`, in each repository | Calls the reusable workflow on pull request events, approvals and comments |
+| `.github/workflows/claude-reviewer.yaml` | The reusable workflow: the `authorise` job, which runs `review-request`, then the `review` job on the repository's Claude runner, and the `cancel` job, which an approval starts |
+| `.github/actions/claude-reviewer` | The composite action: installs `reviewer-policy.md` and `submit-review`, chooses the model with `reviewer-model`, runs claude-code-action read-only, and fails, saying so on the pull request, when no review was posted |
 
 - Every commit to a pull request from a branch of the repository itself, labelled `claude` or opened by the agent, is
   reviewed. Fork pull requests aren't, they can't use the secrets or the runners. Adding the label reviews the
@@ -625,13 +628,27 @@ doesn't share its blind spots, before a human reviews it.
   wrong, the agent says in its reply when it disagrees. A review with nothing to change is a plain comment, which doesn't
   start the agent. On other labelled pull requests the review is advice for the author, the agent never pushes to
   branches it didn't create.
-- `max-rounds`, four by default, limits the reviewer's reviews of one pull request, so the two can't loop. After that,
-  only humans review it.
+- A human's approval cancels the review queued or running, issue #235: the `cancel` job shares the `review` job's
+  concurrency group, and a commit a human has already approved isn't reviewed, the review would come after the
+  decision. The merge job's `wait-pr-checks` and the orchestration server, from 0.18.0, don't wait for the reviewer's
+  runs or rerun them, a review is advice, not a check.
+- Anyone who can write to the repository, or the agent, asks for another review of one of its pull requests with a
+  comment whose first line is `/claude-review`, optionally followed by a model: one of the `models` input's names,
+  `sonnet`, `opus`, `fable` or `haiku`, or a `claude-` model id, e.g. `/claude-review opus`. Without one the reviewer
+  chooses as it does for a push, below, Sonnet unless the agent wrote the commits with it. The review is of the pull
+  request's head, approved or not. An unknown model gets a comment saying so instead. These comments start the
+  reviewer, not the agent, and the agent's `new-comments` and the orchestration server's nudges leave them alone.
+- `max-rounds`, four by default, limits the reviewer's automatic reviews of one pull request, and those the agent asks
+  for, so the two can't loop. After that, only humans review it, or ask for a review with `/claude-review`.
 - The reviewer uses a model that wrote none of the pull request's commits, from their `Claude-Agent-Model:` trailers,
   `reviewer-model`: the `model` input, `claude-sonnet-5-5` by default, unless the agent used it, e.g. after
   `/model sonnet`, then the first of `fallback-models`, `claude-opus-5-5 claude-fable-5-2` by default, that it didn't
   use. When the agent used them all, the reviewer uses `model` and warns in its log. Each review names the model that
-  wrote it. Commits without the trailer, e.g. a human's, don't count.
+  wrote it. Commits without the trailer, e.g. a human's, don't count. A `/claude-review <model>` comment's model is
+  used whoever wrote the commits.
+- The reviewer writes its review to `/tmp/review.json`, which its Claude Code permissions allow as
+  `Write(//tmp/review.json)`: a rule's leading `//` is an absolute path, a single `/` is relative to the project, which
+  denied every review until issue #235.
 - The reviews carry the `<!-- claude-reviewer -->` marker, which `claude-agent.yaml` uses to accept the bot's reviews.
 
 To add it to a repository, add `.github/workflows/claude-review.yaml`, as in this repository's, next to its

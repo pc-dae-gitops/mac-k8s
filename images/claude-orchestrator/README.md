@@ -138,6 +138,8 @@ open pull requests the agent opened:
      at the approved commit and the approval hasn't been dismissed or replaced, it looks again each merge poll, and
      merges once the agent has finished and every run has passed, on two polls in a row, with no new approval. A run
      that fails meanwhile nudges the agent, as above.
+   - It doesn't wait for the Claude reviewer's runs, `reviewerWorkflow`, from 0.18.0, issue #235: the approval cancels
+     the review in progress, and a cancelled run would otherwise be rerun as transient.
    - When the merged pull request touched one of the repository's `selfPaths`, the server's own release, it raises an
      issue labelled `claude` once the merge's runs are watched, asking the agent to check the new server rolled out:
      its HelmRelease is `Ready`, its pod runs the new image, its startup log lines are there, and the merges in
@@ -465,6 +467,7 @@ The chart's `config` values become `/etc/claude-orchestrator/config.json`. The m
 | `schedulerFile`, `eventsAudience` | `/etc/claude-orchestrator-scheduler/scheduler.json`, `claude-orchestrator-events` | Where the scheduler's rules are, from the chart's `scheduler` values, and the events API's token audience |
 | `pollSeconds`, `mergePollSeconds` | `300`, `60` | How often it polls, and how often it moves merges in progress on |
 | `nudgeAfterMinutes`, `lookbackHours` | `15`, `72` | How long a comment can go unanswered, and how far back it looks |
+| `reviewerWorkflow` | `claude-review.yaml` | The repositories' workflow that calls `claude-reviewer.yaml`. A merge doesn't wait for its runs, or rerun them: an approval cancels the review in progress, issue #235, and a review is advice, not a check. `""` waits for them like any other run |
 | `maxReruns`, `mergeWaitMinutes`, `mergeWatchMinutes` | `2`, `60`, `60` | As the merge job's inputs. `maxReruns` also caps the reruns of a queued run |
 | `mergeGiveUpMinutes` | `360` | How long after an approval runs still going make it give up waiting, at least `mergeWaitMinutes`. Past `mergeWaitMinutes` it only posts a notice. A merge that gave up still merges once its runs pass |
 | `queuedRerunMinutes` | `10` | How long the agent's run for an unanswered comment can have a job queued before it is cancelled and rerun. `0` turns it off |

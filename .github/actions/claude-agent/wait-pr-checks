@@ -3,7 +3,7 @@
 # Waits for every workflow run on an approved pull request's head commit to finish, for the merge job in
 # .github/workflows/claude-agent.yaml, so it only merges a commit whose runs, e.g. CI and CD, all passed, not only the
 # ruleset's required checks. Takes the latest run of each workflow and event, ignores the Claude agent's own workflow,
-# GITHUB_WORKFLOW, and the runs comments and reviews start, and waits until every run is complete on two polls in a
+# GITHUB_WORKFLOW, the Claude reviewer's, IGNORE_WORKFLOWS, and the runs comments and reviews start, and waits until every run is complete on two polls in a
 # row, as a completed run can start another. A failed run whose failure looks transient, e.g. a lost runner, a network
 # or registry timeout, or a cancelled run, is rerun with gh run rerun --failed, at most MAX_RERUNS times.
 # When a run fails, or the runs are still going after WAIT_MINUTES, it comments on the pull request and on the issues it
@@ -17,7 +17,9 @@
 # SETTLE_POLLS (4), the polls to wait for the first runs, MAX_RERUNS (2), TRANSIENT_PATTERN, an extended regular
 # expression matched, case insensitive, against the failed jobs' logs and annotations, and DEADLINE, the time to give up
 # in seconds since the epoch, WAIT_MINUTES from now when it isn't set, the merge job shares it with wait-agent-runs.
-# Version: 1.1
+# IGNORE_WORKFLOWS, the workflows' names whose runs it doesn't wait for, separated by commas, "Claude reviewer" by
+# default: an approval cancels the review in progress, issue #235, and a review is advice, not a check.
+# Version: 1.2
 
 set -euo pipefail
 
@@ -29,6 +31,7 @@ pr="$1"
 sha="$2"
 repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is not set}"
 own_workflow="${GITHUB_WORKFLOW:-}"
+ignore_workflows="${IGNORE_WORKFLOWS-Claude reviewer}"
 approver="${APPROVER:+@${APPROVER}}"
 approver="${approver:-A human}"
 wait_minutes="${WAIT_MINUTES:-60}"
@@ -88,8 +91,9 @@ outcome="timeout"
 while true; do
     runs="$(gh run list --repo "${repo}" --commit "${sha}" --limit 100 \
         --json databaseId,name,workflowName,event,status,conclusion,url,attempt |
-        jq -c --arg own "${own_workflow}" '
-            [.[] | select(.workflowName != $own and
+        jq -c --arg own "${own_workflow}" --arg ignore "${ignore_workflows}" '
+            ($ignore | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))) as $ignored
+            | [.[] | select(.workflowName != $own and (.workflowName | IN($ignored[]) | not) and
                 (.event | IN("issues", "issue_comment", "pull_request_review", "pull_request_review_comment") | not))]
             | group_by([.workflowName, .event]) | map(max_by(.databaseId))')"
     count="$(jq length <<< "${runs}")"
