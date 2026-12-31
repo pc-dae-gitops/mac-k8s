@@ -3,7 +3,8 @@ description: >-
   Turns the alerts in a repository_dispatch event, from Grafana, Alertmanager or Flux, into issues for the Claude agent: opens an
   issue for a new alert, keeps a comment up to date with when it last fired while it is still firing and closes the issue when it resolves.
   With command recover, closes the open Flux issues whose objects are Ready again, reading them with kubectl, as Flux sends
-  no recovery event for some failures. The issues are opened
+  no recovery event for some failures, and the open Grafana issues whose alerts Grafana no longer lists as active, as a
+  resolved notification can be lost, issue #237. The issues are opened
   by the Claude agent's GitHub App, so they start the agent, on the repository the events were sent to, the cluster's
   configuration repository. Used by the reusable workflow .github/workflows/alert-issues.yaml, see alerts/README.md in
   pc-dae-gitops/mac-k8s.
@@ -13,9 +14,13 @@ inputs:
     description: >-
       handle, the default, raises, updates and closes the issues of the repository_dispatch event's alerts. recover closes
       the open Flux issues whose objects have been Ready for flux-recovered-minutes, reading them with kubectl from the
-      runner's cluster, and the cluster TARGET_KUBECONFIG names when it is set, so the runner needs read access to them.
-      flux-open sets the flux-issues output to the number of open Flux issues, and recovery-due to whether recover is
-      due, see recovery-interval-minutes, so the workflow only starts recover's runner when there are some and it is. queue-take, queue-release and queue-next run the agent on alert issues
+      runner's cluster, and the cluster TARGET_KUBECONFIG names when it is set, so the runner needs read access to them,
+      then closes the open Grafana issues whose alerts Grafana no longer lists as active, reading Grafana at grafana-url,
+      or the runner's CLAUDE_AGENT_GRAFANA_URL, with its GRAFANA_SERVICE_ACCOUNT_TOKEN, as the Claude agent's runners
+      have them. reconcile-grafana only does the Grafana part, without recover's record of when it ran.
+      flux-open sets the flux-issues output to the number of open Flux issues, grafana-issues to the number of open
+      Grafana issues, and recovery-due to whether recover is due, see recovery-interval-minutes, so the workflow only
+      starts recover's runner when there are some and it is. queue-take, queue-release and queue-next run the agent on alert issues
       alert-concurrency at a time, see alert_queue.py: queue-take gives the issue input a slot, or queues it, and sets the
       run output, queue-release frees its slot and starts the next queued issue, queue-next starts queued issues while
       slots are free
@@ -82,6 +87,19 @@ inputs:
       minutes
     required: false
     default: "15"
+  grafana-resolved-minutes:
+    description: >-
+      recover's and reconcile-grafana's, close a Grafana issue whose alert Grafana no longer lists as active only when
+      it last fired, its issue opened or its still firing comment was updated, at least this many minutes ago
+    required: false
+    default: "10"
+  grafana-url:
+    description: >-
+      recover's and reconcile-grafana's, the URL Grafana is reached at, the runner's CLAUDE_AGENT_GRAFANA_URL when empty.
+      Its token is the runner's GRAFANA_SERVICE_ACCOUNT_TOKEN, a Viewer's is enough, and its CA file the runner's
+      CLAUDE_AGENT_GRAFANA_CA_FILE, when set
+    required: false
+    default: ""
   recovery-interval-minutes:
     description: >-
       flux-open's and recover's, recover isn't due, and does nothing, while it last ran less than this many minutes ago,
@@ -97,6 +115,9 @@ outputs:
   flux-issues:
     description: flux-open's, the number of open Flux issues
     value: ${{ steps.flux-open.outputs.count }}
+  grafana-issues:
+    description: flux-open's, the number of open Grafana issues
+    value: ${{ steps.flux-open.outputs.grafana }}
   recovery-due:
     description: flux-open's, true when recover is due, false when it ran less than recovery-interval-minutes ago
     value: ${{ steps.flux-open.outputs.due }}
@@ -171,21 +192,26 @@ runs:
         restore-keys: alert-issues-recovery-
 
     # Flux sends no recovery event the workflow gets for some failures, e.g. a source that failed before it had an
-    # artifact, or PatchOperationFailed, see alerts/README.md
-    - name: Close the issues of Flux objects that have recovered
+    # artifact, or PatchOperationFailed, and a Grafana alert's resolved notification is lost when a newer one cancels
+    # its pending run, issue #237, see alerts/README.md. GRAFANA_URL falls back to the runner's CLAUDE_AGENT_GRAFANA_URL,
+    # and the token is the runner's GRAFANA_SERVICE_ACCOUNT_TOKEN, from its envFromSecrets, never passed here
+    - name: Close the issues of alerts that have recovered
       id: recover
-      if: inputs.command == 'recover'
+      if: inputs.command == 'recover' || inputs.command == 'reconcile-grafana'
       shell: bash
       env:
+        COMMAND: ${{ inputs.command }}
         RECOVERY_INTERVAL_MINUTES: ${{ inputs.recovery-interval-minutes }}
         RECOVERY_STATE_FILE: ${{ runner.temp }}/alert-issues-recovery/recovery.json
         FLUX_RECOVERED_MINUTES: ${{ inputs.flux-recovered-minutes }}
+        GRAFANA_RESOLVED_MINUTES: ${{ inputs.grafana-resolved-minutes }}
+        GRAFANA_URL: ${{ inputs.grafana-url }}
         GH_TOKEN: ${{ steps.app-token.outputs.token }}
         TARGET_REPO: ${{ github.repository }}
         ALERT_LABEL: ${{ inputs.alert-label }}
         AGENT_LABEL: ${{ inputs.agent-label }}
         CLOSE_ON_RESOLVE: ${{ inputs.close-on-resolve }}
-      run: python3 -I "${GITHUB_ACTION_PATH}/alert_issues.py" recover
+      run: python3 -I "${GITHUB_ACTION_PATH}/alert_issues.py" "${COMMAND}"
 
     - name: Save when recover last ran
       if: always() && steps.recover.outputs.recorded == 'true'
@@ -194,7 +220,7 @@ runs:
         path: ${{ runner.temp }}/alert-issues-recovery
         key: alert-issues-recovery-${{ github.run_id }}-${{ github.run_attempt }}
 
-    - name: Count the open Flux issues
+    - name: Count the open Flux and Grafana issues
       id: flux-open
       if: inputs.command == 'flux-open'
       shell: bash

@@ -1,5 +1,5 @@
 **Classification:** Public
-**Document Status:** Draft v0.5
+**Document Status:** Draft v0.6
 **Review Status:** Unreviewed AI output
 
 # Alerts to issues
@@ -125,6 +125,7 @@ the search API, which lags.
 | resolved | yes | Comments and closes it, unless an open pull request refers to the issue, a human removed the `claude` label, so a human is looking at it, or `close-on-resolve` is false. Then it comments and leaves the issue open. When the agent removed its own label, to hand the issue to a human for a fix outside the repositories, e.g. unsealing Vault, it closes the issue: the alert resolving shows the fix has been made. It reads who removed the label from the issue's events |
 | resolved | none | Nothing |
 | a Flux object Ready again, on schedule or after an alert dispatch | yes | The `flux-recovery` job closes it, with the same rules as a resolved alert, when the object has been `Ready` for `flux-recovered-minutes`, 15 by default, and its alert hasn't fired for as long, see Objects that recover without a recovery event. When it leaves the issue open it doesn't comment, as it runs often |
+| a Grafana alert no longer active, on schedule or after an alert dispatch | yes | The `flux-recovery` job closes it, with the same rules as a resolved alert, when Grafana no longer lists the alert as active and it last fired at least `grafana-resolved-minutes` ago, 10 by default, see Grafana alerts whose resolve is lost. When it leaves the issue open it doesn't comment |
 
 No new issue is opened while `max-open-issues`, 10 by default, alert issues are open, so an alert storm can't flood
 the agent. The workflow logs a warning for each alert it skips, and raises it on its next notification once there is
@@ -165,10 +166,10 @@ agent, and one the agent has already answered leaves it without a run. `alert-co
 workflow and the alerts workflow, sets the number of slots, `0` turns the queue off. Non-alert issues and comments
 aren't queued.
 
-The same `alert-queue` job counts the open Flux issues, and the `flux-recovery` job, on the Claude agent's scale set,
+The same `alert-queue` job counts the open Flux and Grafana issues, and the `flux-recovery` job, on the Claude agent's scale set,
 only runs when there are some, rather than starting a Claude runner pod every 15 minutes. On `schedule` and
-`workflow_dispatch` it also runs when they couldn't be counted. It still needs that scale set when it runs: it reads the Flux objects with `kubectl`, and the general runners have no
-cluster access.
+`workflow_dispatch` it also runs when they couldn't be counted. It still needs that scale set when it runs: it reads the Flux objects with `kubectl`, and Grafana with the agent's Grafana settings, and the general runners have
+neither.
 
 Flux error events fire. Its info events resolve when their reason ends `Succeeded` or `Ready`, e.g. a HelmRelease's
 `UpgradeSucceeded`, or their message starts `Health check passed`. Other Flux info events are ignored. The reusable
@@ -218,6 +219,28 @@ Claude agent's scale set, `claude-<owner>-<repository>`, or `CLAUDE_AGENT_RUNNER
 `targetReader`, not the repository's general one, which runs pull requests' CI and has no cluster access. Set the
 reusable workflow's `recovery-runner` input to use another. `schedule`, `workflow_dispatch` and `repository_dispatch`
 only run the default branch's workflow, so only reviewed code runs there.
+
+**Grafana alerts whose resolve is lost.** Grafana's Alertmanager puts a resolved alert in only the first notification
+after it resolves, and drops it from its group once that webhook is delivered, which is as soon as GitHub accepts the
+`repository_dispatch`. The `alert-issues` job's concurrency group, one run per notification group, keeps only the newest
+pending run, so when the runners are busy a newer notification cancels a pending run, and with it the only `resolved`
+status Grafana sends for an alert: pc-dae-gitops/aws-eks-voters#449's stayed open after its pod was deleted, issue
+#237. So `recover` also reads Grafana's active alerts, firing, silenced or inhibited, from
+`/api/alertmanager/grafana/api/v2/alerts`, and closes each open issue whose body says `**Source:** Grafana` and whose
+fingerprint isn't among them, with a resolved alert's rules, when its alert last fired at least
+`grafana-resolved-minutes` ago, 10 by default, the issue's creation or its "Still firing." comment's last edit, so an
+alert that has only just started firing, or a notification that was delayed, is never closed. It only reads issues
+whose "Alert rule" link is on the Grafana it reads, its `appUrl`, the URL it is reached at or its active alerts'
+`generatorURL`s, so another Grafana's issues on the same repository are left alone. When Grafana can't be reached, or
+its answer doesn't parse, it warns and closes nothing. It reads Grafana at the runner's `CLAUDE_AGENT_GRAFANA_URL` with
+its `GRAFANA_SERVICE_ACCOUNT_TOKEN`, a Viewer's, which the Claude agent's scale set already has for its Grafana MCP
+server, and `CLAUDE_AGENT_GRAFANA_CA_FILE` when set, or the action's `grafana-url` input. Without a Grafana URL it leaves
+the Grafana issues alone. `alert_issues.py reconcile-grafana` does only this, and with `DRY_RUN=true` prints what it
+would close. Grafana keeps its alert state in its database across restarts, so its active alerts are complete; a
+Grafana whose database was reset would, for a while, list none and the issues of alerts still firing would close, and
+their next notification would open new ones.
+
+The concurrency group stays as it is, as it still keeps two notifications for one alert from both opening an issue.
 
 **Grace period.** Flux `Alert`s have no "for" duration: notification-controller sends each event as it happens. So a
 Flux error event for an object without an open issue only raises one when the object is still failing
@@ -352,7 +375,7 @@ payloads in its `testdata`. It also builds
 `flux/` with kustomize and checks the result with `kubeconform`, after substituting the `cluster-config` variables,
 checks that the `Provider`'s address comes from `cluster-config`, that the namespace template's `Alert` matches it and every app namespace gets one, that the `flux-alerts` Kustomization applies `flux/`
 without waiting, and that `bin/secrets.sh` writes the secret and the `flux-system` Vault policy reads it. It lints the configuration repositories' alerts workflow with `actionlint`, and checks it accepts Grafana's,
-Alertmanager's and Flux's events, and is scheduled for the `flux-recovery` job, which runs `alert_issues.py recover` on the Claude agent's scale set when the `alert-queue` job counts open Flux issues, and after alert dispatches when it hasn't run for `recovery-interval-minutes`, with tests that `flux-open` and `recover` skip it while its last run is recent, issue #208. It tests the alert queue, `alert_queue.py`, against an in-memory GitHub: three alerts run one at a time, in turn, none dropped, two taking the last slot at once, stale slots, and closed or answered queued issues, and checks the queue's jobs and settings in both workflows. The tests check `recover` closes an issue whose object is `Ready`, and leaves open one that isn't, one whose alert fired recently, one a human took or an open pull request refers to, and one for a cluster it can't read. It checks the `Alert` doesn't exclude `Health check passed`, that every Kustomization
+Alertmanager's and Flux's events, and is scheduled for the `flux-recovery` job, which runs `alert_issues.py recover` on the Claude agent's scale set when the `alert-queue` job counts open Flux issues, and after alert dispatches when it hasn't run for `recovery-interval-minutes`, with tests that `flux-open` and `recover` skip it while its last run is recent, issue #208. It tests the alert queue, `alert_queue.py`, against an in-memory GitHub: three alerts run one at a time, in turn, none dropped, two taking the last slot at once, stale slots, and closed or answered queued issues, and checks the queue's jobs and settings in both workflows. The tests check `recover` closes an issue whose object is `Ready`, and leaves open one that isn't, one whose alert fired recently, one a human took or an open pull request refers to, and one for a cluster it can't read, and that it closes a Grafana issue whose alert Grafana no longer lists as active, against a stand-in Grafana, and leaves open an active one, a new one, one another Grafana raised, Flux's, New Relic's and Alertmanager's, and all of them when Grafana can't be read or its answer doesn't parse, issue #237. It checks the `Alert` doesn't exclude `Health check passed`, that every Kustomization
 that waits gives its health checks at least 2 minutes, and that the action restores and saves the grace period record
 at the path the script writes it to. CI runs it when any of these files change, or `bin/secrets.sh`, `bin/lib.sh`,
 `local-cluster/release.yaml`, `local-cluster/resourcesets/apps.yaml`, `local-cluster/core/charts/crc/release.yaml`,
@@ -362,12 +385,12 @@ at the path the script writes it to. CI runs it when any of these files change, 
 
 | Field | Value |
 | --- | --- |
-| AI Involvement | Co-authored, issue #143 edited "The issue asks the agent" under What happens to an alert, issue #173 added One alert at a time, issue #208 added Recovery after alert dispatches, issue #226 added New Relic |
+| AI Involvement | Co-authored, issue #143 edited "The issue asks the agent" under What happens to an alert, issue #173 added One alert at a time, issue #208 added Recovery after alert dispatches, issue #226 added New Relic, issue #237 added Grafana alerts whose resolve is lost |
 | AI Model | Claude Opus 5.5 (`claude-opus-5-5`) |
 | AI Platform | Claude Code, in the Claude agent's GitHub Actions workflow |
 | Human Accountable | Paul Carlton |
-| Date of Generation | 30 December 2026 |
-| Document Status | Draft v0.5 |
+| Date of Generation | 31 December 2026 |
+| Document Status | Draft v0.6 |
 | Review Status | Unreviewed AI output |
 | Classification | Public |
 | Intended Audience and Distribution Scope | Maintainers of this repository and the configuration repositories it serves |
@@ -386,3 +409,5 @@ at the path the script writes it to. CI runs it when any of these files change, 
 | IDR-006 | Run flux-recovery and alert-queue on alert dispatches, issue #208, raised for pc-dae-gitops/aws-eks-voters#379 | Conversation | Claude agent in pc-dae-gitops/aws-eks-voters | 29 December 2026 | Internal | The requirement for Recovery after alert dispatches, and the evidence of GitHub's delayed schedule |
 | IDR-007 | Claude agents: read New Relic with an API key, issue #226, raised for pc-dae-gitops/aws-eks-voters#405 | Conversation | Claude agent in pc-dae-gitops/aws-eks-voters | 30 December 2026 | Internal | The requirement for New Relic |
 | IDR-008 | `newrelic/terraform/templates/github-payload.hbs` and `tests/payload/payload.test.mjs` | Repository document | pc-dae/observability | 30 December 2026 | Internal | New Relic's payload, and the samples the testdata was rendered from |
+| IDR-009 | Grafana alert issues stay open when the run carrying the resolved notification is cancelled while pending, issue #237, raised for pc-dae-gitops/aws-eks-voters#449 | Conversation | Claude agent in pc-dae-gitops/aws-eks-voters | 31 December 2026 | Internal | The requirement for Grafana alerts whose resolve is lost, and the evidence of the cancelled runs |
+| IDR-010 | Grafana's Alertmanager API, `/api/alertmanager/grafana/api/v2/alerts` and `/api/frontend/settings`, read with the agent's Viewer token | Web page | Grafana at https://grafana.kubernetes.local.internal | 31 December 2026 | Internal | The shape of its active alerts, and that their fingerprints are the webhook's |
