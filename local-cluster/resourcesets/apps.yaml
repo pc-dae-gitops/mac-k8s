@@ -29,7 +29,8 @@
 #   <app>-infra-source -> <app>-infra
 #   <app>-infra-source: the GitRepository <app> in flux-system, the app's source repository and branch, which the
 #                       Terraform objects' sourceRef uses, see local-cluster/templates/app-source. A private repository's
-#                       sourceSecret is copied from the app's namespace to <app>-<sourceSecret> in flux-system
+#                       sourceSecret is copied from the app's namespace to <app>-<sourceSecret> in flux-system, by the
+#                       ResourceSet <app>-infra-source-secret, once its ExternalSecret has created it
 #   <app>-infra:        the manifests at infra.path in the source repository, with infra.dependsOn, e.g. core-eks for
 #                       tofu-controller. Substitutes appName, nameSpace, sourceBranch, the cluster-config and, if it
 #                       exists, tf-config ConfigMaps. The Terraform variables in the app's tf-vars secret are readable by
@@ -396,14 +397,32 @@ spec:
     <<- if not (get $infra "path") >><<- fail (printf "app %s infra.path is required" $app) >><<- end >>
     <<- if $sourceSecret >>
     ---
-    # The app's sourceSecret, in the app's namespace, for the infra source's GitRepository in flux-system
-    apiVersion: v1
-    kind: Secret
+    # The app's sourceSecret, in the app's namespace, copied for the infra source's GitRepository in flux-system, by a
+    # ResourceSet of its own that waits for the Secret. flux-operator resolves a copyFrom when it builds a ResourceSet's
+    # objects, before it applies any, and the source Secret comes from the ExternalSecret above, so copying it in this
+    # ResourceSet would fail every reconcile, of every app, until the Secret existed, which it never would, issue #233
+    apiVersion: fluxcd.controlplane.io/v1
+    kind: ResourceSet
     metadata:
-      name: << $app >>-<< base $sourceSecret | lower >>
+      name: << $app >>-infra-source-secret
       namespace: flux-system
       annotations:
-        fluxcd.controlplane.io/copyFrom: << $ns >>/<< base $sourceSecret | lower >>
+        # Picks up a change to the source Secret, as often as its ExternalSecret refreshes
+        fluxcd.controlplane.io/reconcileEvery: 5m
+    spec:
+      dependsOn:
+        - apiVersion: v1
+          kind: Secret
+          name: << base $sourceSecret | lower >>
+          namespace: << $ns >>
+      resources:
+        - apiVersion: v1
+          kind: Secret
+          metadata:
+            name: << $app >>-<< base $sourceSecret | lower >>
+            namespace: flux-system
+            annotations:
+              fluxcd.controlplane.io/copyFrom: << $ns >>/<< base $sourceSecret | lower >>
     <<- end >>
     ---
     apiVersion: kustomize.toolkit.fluxcd.io/v1

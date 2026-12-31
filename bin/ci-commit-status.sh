@@ -21,9 +21,13 @@
 #   github-image-automation, with the App's ID, key and GITHUB_MGMT_ORG as the owner, from stdin and not the command
 #   line, and writes nothing when the App's variables aren't set, and renders bin/lib.sh's flux-system Vault policy with
 #   a stub vault and checks it reads github-image-automation, issue #230
+# - builds the apps ResourceSet with an app that has infra and a sourceSecret, and checks no object it builds copies,
+#   copyFrom, a Secret one of its own ExternalSecrets makes, which flux-operator can't resolve when it builds them, so
+#   the ResourceSet would never apply, issue #233, and that the infra source's GitRepository's secret is copied by a
+#   ResourceSet of its own that waits for the app's Secret, and builds that ResourceSet
 # Needs Go, kubectl, yq and jq, installs kubeconform, flux-operator and shellcheck with bin/ci-tools.sh.
 # Usage: bin/ci-commit-status.sh
-# Version: 1.4
+# Version: 1.5
 
 set -euo pipefail
 
@@ -215,6 +219,56 @@ if flux-operator build rset -f "${ROOT_DIR}/local-cluster/resourcesets/apps.yaml
     fi
 else
     fail "flux-operator build local-cluster/resourcesets/apps.yaml with an app's deploy scripts"
+fi
+
+echo "--- An app with infra and a sourceSecret, issue #233"
+cat >"${work}/infra-secret-inputs.yaml" <<'EOF'
+- apps:
+    - name: newrelic
+      namespace: newrelic-alerts
+      source:
+        sourceGitHubRepo: observability
+        sourceSecret: Observability-Git-Token
+      secrets:
+        tf-vars:
+          region: eu
+      infra:
+        path: infra
+EOF
+if flux-operator build rset -f "${ROOT_DIR}/local-cluster/resourcesets/apps.yaml" \
+    --inputs-from "${work}/infra-secret-inputs.yaml" >"${work}/infra-secret-build.yaml"; then
+    # The Secrets the build's ExternalSecrets make, and the objects it copies, both <namespace>/<name>
+    made="$(yq --no-doc 'select(.kind == "ExternalSecret") | .metadata.namespace + "/" + .spec.target.name' \
+        "${work}/infra-secret-build.yaml" | sort)"
+    copied="$(yq --no-doc 'select(.metadata.annotations["fluxcd.controlplane.io/copyFrom"] != null) |
+        .metadata.annotations["fluxcd.controlplane.io/copyFrom"]' "${work}/infra-secret-build.yaml" | sort)"
+    both="$(comm -12 <(echo "${made}") <(echo "${copied}") | grep -v '^$' || true)"
+    [[ -z "${both}" ]] || fail "the apps ResourceSet copies a Secret its own ExternalSecret makes, it can never apply: ${both}"
+    grep -qx "newrelic-alerts/observability-git-token" <<<"${made}" ||
+        fail "the newrelic app's sourceSecret has no ExternalSecret in newrelic-alerts"
+    ref="$(yq --no-doc 'select(.kind == "Kustomization" and .metadata.name == "newrelic-infra-source") |
+        .spec.patches[0].patch | from_yaml | .[0].value.name' "${work}/infra-secret-build.yaml")"
+    [[ "${ref}" == "newrelic-observability-git-token" ]] ||
+        fail "newrelic-infra-source's GitRepository's secretRef is ${ref}, expected newrelic-observability-git-token"
+    yq --no-doc 'select(.kind == "ResourceSet" and .metadata.name == "newrelic-infra-source-secret")' \
+        "${work}/infra-secret-build.yaml" >"${work}/infra-secret-rset.yaml"
+    if [[ -s "${work}/infra-secret-rset.yaml" ]]; then
+        dep="$(yq '.spec.dependsOn[] | select(.kind == "Secret") | .namespace + "/" + .name' "${work}/infra-secret-rset.yaml")"
+        [[ "${dep}" == "newrelic-alerts/observability-git-token" ]] ||
+            fail "newrelic-infra-source-secret doesn't wait for the Secret newrelic-alerts/observability-git-token: ${dep}"
+        if flux-operator build rset -f "${work}/infra-secret-rset.yaml" >"${work}/infra-secret-rset-build.yaml"; then
+            got="$(yq --no-doc 'select(.kind == "Secret") | .metadata.namespace + "/" + .metadata.name + " " +
+                .metadata.annotations["fluxcd.controlplane.io/copyFrom"]' "${work}/infra-secret-rset-build.yaml")"
+            want="flux-system/${ref} newrelic-alerts/observability-git-token"
+            [[ "${got}" == "${want}" ]] || fail "newrelic-infra-source-secret's Secret, expected ${want}, got: ${got}"
+        else
+            fail "flux-operator build the newrelic-infra-source-secret ResourceSet"
+        fi
+    else
+        fail "the apps ResourceSet has no newrelic-infra-source-secret ResourceSet to copy the infra source's Secret"
+    fi
+else
+    fail "flux-operator build local-cluster/resourcesets/apps.yaml with an app that has infra and a sourceSecret"
 fi
 
 echo "--- bin/secrets.sh and the Vault policies"
