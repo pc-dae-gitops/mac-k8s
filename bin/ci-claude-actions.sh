@@ -1635,11 +1635,17 @@ got="$(cd "${repo}" && MODEL=claude-sonnet-5-5 REQUESTED_MODEL='x y' bash "${REV
 [[ "${got}" == *"model=claude-sonnet-5-5"* ]] || fail "reviewer-model: used a requested model that isn't an id: ${got}"
 
 echo "--- claude-reviewer action.yml: the review file and the posted check, issue #235"
-# A leading / in a Claude Code permission rule is relative to the project, // is absolute: /tmp/review.json was denied
-grep -qF 'Write(//tmp/review.json)' "${ACTIONS}/claude-reviewer/action.yml" ||
-    fail "claude-reviewer action.yml: the reviewer can't write its review file, /tmp/review.json"
-grep -qE 'Write\(/tmp/' "${ACTIONS}/claude-reviewer/action.yml" &&
-    fail "claude-reviewer action.yml: Write(/tmp/...) is relative to the project, use Write(//tmp/...)"
+# A leading / in a Claude Code permission rule is relative to the project, // is absolute: /tmp/review.json was denied.
+# Issue #239: Claude Code checks Write against Edit rules only, a Write(path) rule never matches
+grep -qF 'Edit(//tmp/review.json)' <<< "$(grep -F -- '--allowedTools' "${ACTIONS}/claude-reviewer/action.yml")" ||
+    fail "claude-reviewer action.yml: the reviewer can't write its review file, allow Edit(//tmp/review.json)"
+grep -qE '(Edit|Write)\(/tmp/' "${ACTIONS}/claude-reviewer/action.yml" &&
+    fail "claude-reviewer action.yml: Edit(/tmp/...) is relative to the project, use Edit(//tmp/...)"
+for action in claude-reviewer claude-agent; do
+    grep -qE '(Write|NotebookEdit|MultiEdit|Glob|Grep)\([^)*]' <<< "$(grep -E -- \
+        '--(allowedTools|disallowedTools|allowed-tools|disallowed-tools)|disallowed=|allowed=' "${ACTIONS}/${action}/action.yml")" &&
+        fail "${action} action.yml: Claude Code never matches a Write, NotebookEdit, Glob or Grep rule with a path, use Edit(path) or Read(path)"
+done
 if command -v yq > /dev/null; then
     [[ "$(yq -r '.runs.steps[-1].name' "${ACTIONS}/claude-reviewer/action.yml")" == "Check the review was posted" ]] ||
         fail "claude-reviewer action.yml: no check that the review was posted after Run Claude"
@@ -1659,6 +1665,37 @@ if command -v yq > /dev/null; then
     [[ "$(yq -r '.on | keys | .[]' "${ROOT_DIR}/.github/workflows/claude-review.yaml" | sort | tr '\n' ' ')" == \
         "issue_comment pull_request pull_request_review " ]] ||
         fail "claude-review.yaml: doesn't trigger on pull requests, approvals and /claude-review comments"
+fi
+
+echo "--- permission-denials, issue #239"
+DENIALS="${ACTIONS}/claude-reviewer/permission-denials"
+cat > "${work}/exec.json" <<'EXEC'
+[{"type": "system", "subtype": "init"},
+ {"type": "assistant", "message": {"content": []}},
+ {"type": "result", "subtype": "success", "num_turns": 5, "permission_denials": [
+   {"tool_name": "Write", "tool_use_id": "t1", "tool_input": {"file_path": "/tmp/review.json", "content": "SECRET review text"}},
+   {"tool_name": "Bash", "tool_use_id": "t2", "tool_input": {"command": "  cat > /tmp/review.json <<'EOF'\nSECRET review text\nEOF"}},
+   {"tool_name": "Bash", "tool_use_id": "t3", "tool_input": {"command": "submit-review 61 /tmp/review.json"}},
+   {"tool_name": "Bash", "tool_use_id": "t5", "tool_input": {"command": "jq\nSECRET"}},
+   {"tool_name": "WebFetch", "tool_use_id": "t4", "tool_input": {"url": "https://example.com/?q=SECRET"}}]}]
+EXEC
+got="$(bash "${DENIALS}" "${work}/exec.json")"
+want=$'Write: /tmp/review.json\nBash: cat\nBash: submit-review 61\nBash: jq\nWebFetch'
+[[ "${got}" == "${want}" ]] || fail "permission-denials: got ${got@Q}, want ${want@Q}"
+[[ "${got}" == *SECRET* ]] && fail "permission-denials: printed a denied call's input"
+echo '[{"type": "result", "subtype": "success", "permission_denials": []}]' > "${work}/exec.json"
+[[ -z "$(bash "${DENIALS}" "${work}/exec.json")" ]] || fail "permission-denials: printed something with no denials"
+echo '[{"type": "result", "subtype": "success"}]' > "${work}/exec.json"
+[[ -z "$(bash "${DENIALS}" "${work}/exec.json")" ]] || fail "permission-denials: printed something without permission_denials"
+[[ "$(bash "${DENIALS}" "${work}/missing.json")" == unknown ]] || fail "permission-denials: a missing file isn't unknown"
+echo 'not json' > "${work}/exec.json"
+[[ "$(bash "${DENIALS}" "${work}/exec.json")" == unknown ]] || fail "permission-denials: a file that isn't JSON isn't unknown"
+bash "${DENIALS}" > /dev/null 2>&1 && fail "permission-denials: ran without its argument"
+if command -v yq > /dev/null; then
+    grep -qF 'permission-denials' <<< "$(yq -r '.runs.steps[] | select(.id == "denials") | .run' "${ACTIONS}/claude-reviewer/action.yml")" ||
+        fail "claude-reviewer action.yml: no step runs permission-denials"
+    [[ "$(yq -r '.runs.steps[] | select(.id == "claude") | .with.restrict_untrusted_prs' "${ACTIONS}/claude-reviewer/action.yml")" == true ]] ||
+        fail "claude-reviewer action.yml: Run Claude doesn't keep restrict_untrusted_prs on, the reviewer needs no build commands"
 fi
 
 echo "--- review-request"
