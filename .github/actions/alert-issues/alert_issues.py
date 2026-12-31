@@ -16,8 +16,23 @@ githubdispatch Provider, send the events. For each alert in an event:
   or another App, removed its own label, to hand the issue to a human for a fix outside the repositories, e.g.
   unsealing Vault, the alert resolving shows that fix has been made, so it closes the issue.
 - resolved, no open issue: nothing.
+- firing, no open issue, an issue for the same alert closed less than REOPEN_MINUTES ago, and the agent is on it, its run
+  is going or finished less than REOPEN_MINUTES ago: reopens that issue rather than opening another, records the new
+  fingerprint in it, so the new resolve closes it, and adds, or edits, a firing again comment with when it fired again
+  and how many times it has. It doesn't start the agent again, so an alert flapping around its threshold gets one issue
+  and one diagnosis, not one per flap, issue #245. When the agent isn't on it, e.g. its diagnosis is older, or it never
+  ran, it opens a new issue, as the agent only starts on an issue being opened.
 
-It opens no new issue while MAX_OPEN_ISSUES alert issues are open, so an alert storm can't flood the agent.
+The same alert is found by its key, not only its fingerprint: New Relic's fingerprint is its issue's ID, which changes
+with every incident, so a resolve followed by a new incident a minute later has a new fingerprint. A New Relic alert's
+key is a hash of the source and every label that is set except the VOLATILE_LABELS, e.g. severity, priority and incident
+IDs, so alerts with the same name that differ in any other label, e.g. their node, pod or deployment, have different
+keys. A Grafana, Alertmanager or Flux alert's key is its fingerprint, already stable. The "raised before in #N" link uses the key too, and the fingerprint for issues opened
+before keys were recorded.
+
+It opens no new issue while MAX_OPEN_ISSUES alert issues are open, so an alert storm can't flood the agent. Reopening
+an issue isn't capped, as it doesn't start the agent, and the alert would otherwise get no issue at all, so a reopen can
+take the count of open issues above MAX_OPEN_ISSUES, and new issues wait until it is below it again.
 
 Flux alerts have no pending period of their own: notification-controller sends each event as it happens, and a
 Kustomization whose health check times out while its sources are still starting sends an error event at once. So a Flux
@@ -56,7 +71,7 @@ Alert dispatches arrive in bursts, so the workflow only runs recover after one w
 since it last ran: recover records when it ran in RECOVERY_STATE_FILE, which the action keeps in the Actions cache, and
 flux-open prints due=false, and recover itself does nothing, while that record is more recent than that, issue #208.
 
-Each issue's body holds the alert's fingerprint in an HTML comment, which finds it again. Only the standard library is
+Each issue's body holds the alert's fingerprint and key in HTML comments, which find it again. Only the standard library is
 used, so it runs on any runner with Python 3.
 
 The issues are raised on the repository the events were sent to, the cluster's configuration repository. The agent
@@ -102,6 +117,10 @@ Environment:
   GRAFANA_RESOLVED_MINUTES  default 10: how long since a Grafana issue's alert last fired, it opened or its still firing
                      comment was updated, before it can be closed for not being active
   DRY_RUN            reconcile-grafana's, true to only print the issues it would close
+  REOPEN_MINUTES     handle's, default 30: reopen an issue for the same alert, rather than opening one, when it closed
+                     less than this many minutes ago and the agent is on it, 0 to always open a new issue
+  AGENT_BOT          handle's, the agent's login, whose status comments say its run on an issue is going or finished,
+                     default pc-dae-claude-agent[bot]
 """
 
 import datetime
@@ -116,7 +135,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.7"
+VERSION = "2.8"
 
 MARKER = "<!-- alert-fingerprint: {} -->"
 MARKER_RE = re.compile(r"<!-- alert-fingerprint: ([A-Za-z0-9_.:-]{1,128}) -->")
@@ -126,6 +145,25 @@ FIRING_MARKER_RE = re.compile(r"<!-- alert-still-firing: first=(\S+) count=(\d+)
 # Still firing comments the workflow added before it edited them, which have no marker
 FIRING_HEADING = "Still firing."
 FINGERPRINT_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+# The alert's key, the same for every notification of the same alert, even when its fingerprint changes, issue #245
+KEY_MARKER = "<!-- alert-key: {} -->"
+KEY_MARKER_RE = re.compile(r"<!-- alert-key: ([A-Za-z0-9_.:-]{1,128}) -->")
+# The sources whose fingerprint changes between incidents of the same alert, whose key is a hash of their labels.
+# Grafana's and Alertmanager's fingerprints are a hash of the alert's labels already, so are their keys
+KEYED_SOURCES = ("newrelic",)
+# The labels left out of a key, as they change between incidents of the same alert: its severity or priority, and New
+# Relic's incident's and issue's IDs. Every other label that is set is in it, so alerts differing in any other label,
+# e.g. deployment, service or mountpoint, have different keys
+VOLATILE_LABELS = ("severity", "priority", "id", "state", "status")
+VOLATILE_LABEL_RE = re.compile(r"incident|issue", re.I)
+# The firing again comment's record of when the issue was first reopened and how many times it has been
+REOPEN_MARKER = "<!-- alert-firing-again: first={} count={} -->"
+REOPEN_MARKER_RE = re.compile(r"<!-- alert-firing-again: first=(\S+) count=(\d+) -->")
+FIRING_AGAIN_HEADING = "Firing again."
+# The agent's status comment, which it edits with handled-through= in its first line when its run finishes
+STATUS_MARKER = "<!-- claude-agent-status"
+# An agent run whose status comment has no handled-through is counted as going for this long after it started
+RUN_HOURS = 3
 # Flux reasons that mean an object it reported an error for has recovered
 FLUX_RECOVERED = re.compile(r"(Succeeded|Ready)$")
 # The message of the event kustomize-controller sends when a health check passes after failing, its reason is Progressing
@@ -159,9 +197,10 @@ MAX_BODY = 60000
 
 
 class Alert:
-    def __init__(self, source, fingerprint, status, title, details, at=None):
+    def __init__(self, source, fingerprint, status, title, details, at=None, key=None):
         self.source = source
         self.fingerprint = fingerprint
+        self.key = key or fingerprint  # the same for every notification of the same alert
         self.status = status  # firing or resolved
         self.title = title
         self.details = details  # Markdown, for the issue and comments
@@ -265,8 +304,24 @@ def webhook_alerts(payload):
         other = {k: v for k, v in annotations.items() if k not in ("summary", "description") and not (k == "runbook_url" and runbook)}
         if other:
             details += ["", "**Annotations**", "", table(other)]
-        alerts.append(Alert(source, fingerprint, status, title, "\n".join(details)))
+        alerts.append(Alert(source, fingerprint, status, title, "\n".join(details), key=alert_key(source, labels, fingerprint)))
     return alerts
+
+
+def alert_key(source, labels, fingerprint):
+    """A webhook alert's key, the same for each incident of the same alert. Its fingerprint, for sources whose
+    fingerprint is stable, Grafana and Alertmanager. For New Relic, whose fingerprint is its issue's ID, a hash of its
+    source and every label that is set except the VOLATILE_LABELS."""
+    if source not in KEYED_SOURCES:
+        return fingerprint
+    labels = labels if isinstance(labels, dict) else {}
+    ident = {
+        str(k): str(v) for k, v in labels.items()
+        if v not in (None, "") and k not in VOLATILE_LABELS and not VOLATILE_LABEL_RE.search(str(k))
+    }
+    ident["alertname"] = str(labels.get("alertname") or "")
+    data = json.dumps([source, ident], sort_keys=True)
+    return "key-" + hashlib.sha256(data.encode()).hexdigest()[:16]
 
 
 def flux_alerts(payload, event_type):
@@ -419,6 +474,16 @@ def by_fingerprint(issues):
     return found
 
 
+def by_key(issues):
+    """The most recently closed issue of each key, issues opened before keys were recorded have none."""
+    found = {}
+    for issue in sorted(issues, key=lambda i: (str(i.get("closed_at") or ""), i["number"]), reverse=True):
+        m = KEY_MARKER_RE.search(issue.get("body") or "")
+        if m:
+            found.setdefault(m.group(1), issue)
+    return found
+
+
 def run_url():
     server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
     repo, run = os.environ.get("GITHUB_REPOSITORY"), os.environ.get("GITHUB_RUN_ID")
@@ -441,9 +506,10 @@ def issue_body(alert, previous):
     ]
     if previous:
         lines += ["", f"The same alert was raised before in #{previous['number']}."]
-    lines += ["", "---", "Raised by the alert workflow" + (f", {run}" if run else ""), MARKER.format(alert.fingerprint)]
+    markers = MARKER.format(alert.fingerprint) + "\n" + KEY_MARKER.format(alert.key)
+    lines += ["", "---", "Raised by the alert workflow" + (f", {run}" if run else ""), markers]
     body = "\n".join(lines)
-    return body if len(body) <= MAX_BODY else body[: MAX_BODY - 200] + "\n\n_Truncated_\n" + MARKER.format(alert.fingerprint)
+    return body if len(body) <= MAX_BODY else body[: MAX_BODY - 300] + "\n\n_Truncated_\n" + markers
 
 
 def comment_body(heading, details):
@@ -491,6 +557,71 @@ def still_firing(gh, number, alert):
             print(f"::warning::Couldn't update comment {comment['id']} on #{number}, adding one instead: {e}")
     gh.request("POST", f"/issues/{number}/comments", {"body": still_firing_body(alert, last, 1, last)})
     return "commented"
+
+
+def agent_on_it(gh, number, agent_bot, now, minutes):
+    """Whether the agent is on the issue: its run's status comment says the run is going, started less than RUN_HOURS
+    ago, or finished less than minutes ago. Returns (on it, why)."""
+    for c in gh.paged(f"/issues/{number}/comments?per_page=100"):
+        body = c.get("body") or ""
+        if (c.get("user") or {}).get("login") != agent_bot or not body.startswith(STATUS_MARKER):
+            continue
+        if "handled-through=" not in body.split("\n", 1)[0]:
+            if now - timestamp(c.get("created_at")) < datetime.timedelta(hours=RUN_HOURS):
+                return True, "its run is going"
+        elif now - timestamp(c.get("updated_at") or c.get("created_at")) < datetime.timedelta(minutes=minutes):
+            return True, f"its run finished less than {minutes} minutes ago"
+    return False, f"no agent run on it is going or finished less than {minutes} minutes ago"
+
+
+def reopenable(gh, issue, agent_bot, now, minutes):
+    """Whether a closed issue for the alert can be reopened rather than opening a new one: it closed less than minutes
+    ago, and the agent is on it. Returns (reopenable, why)."""
+    if minutes <= 0 or issue is None:
+        return False, "reopening is turned off" if minutes <= 0 else "no closed issue"
+    closed_at = issue.get("closed_at")
+    if not closed_at or now - timestamp(closed_at) >= datetime.timedelta(minutes=minutes):
+        return False, f"#{issue['number']} closed {minutes} or more minutes ago"
+    return agent_on_it(gh, issue["number"], agent_bot, now, minutes)
+
+
+def firing_again_body(alert, first, count, last, previous):
+    heading = (f"{FIRING_AGAIN_HEADING} The alert fired again soon after it resolved, so this issue was reopened "
+               f"rather than a new one opened. The agent isn't started again, it is already on it.\n\n"
+               f"**Fired again:** {last.isoformat()}, notification `{text(alert.fingerprint, 128)}`, the last was "
+               f"`{text(previous, 128)}`\n"
+               f"**Reopened since:** {first.isoformat()}, {count} time{'' if count == 1 else 's'}")
+    marker = REOPEN_MARKER.format(first.isoformat(), count)
+    return comment_body(heading, alert.details)[: MAX_BODY - len(marker) - 1] + "\n" + marker
+
+
+def reopen(gh, issue, alert, now):
+    """Reopens the issue for the alert firing again, records its new fingerprint and key, so its resolve closes it, and
+    edits the issue's firing again comment with the time and the count, or adds one."""
+    n = issue["number"]
+    body = issue.get("body") or ""
+    m = MARKER_RE.search(body)
+    previous = m.group(1) if m else ""
+    body = MARKER_RE.sub(lambda _: MARKER.format(alert.fingerprint), body, count=1) if m else body + "\n" + MARKER.format(alert.fingerprint)
+    if not KEY_MARKER_RE.search(body):
+        body += "\n" + KEY_MARKER.format(alert.key)
+    updated, _ = gh.request("PATCH", f"/issues/{n}", {"state": "open", "body": body})
+    last = alert.at or now
+    record = None
+    for c in gh.paged(f"/issues/{n}/comments?per_page=100"):
+        rm = REOPEN_MARKER_RE.search(c.get("body") or "")
+        if rm and (c.get("user") or {}).get("type") == "Bot":
+            record = (c, timestamp(rm.group(1)), int(rm.group(2)))
+    if record:
+        c, first, count = record
+        try:
+            gh.request("PATCH", f"/issues/comments/{c['id']}",
+                       {"body": firing_again_body(alert, first, count + 1, last, previous)})
+            return updated or issue
+        except RuntimeError as e:
+            print(f"::warning::Couldn't update comment {c['id']} on #{n}, adding one instead: {e}")
+    gh.request("POST", f"/issues/{n}/comments", {"body": firing_again_body(alert, last, 1, last, previous)})
+    return updated or issue
 
 
 def pending(alert, state, grace_minutes):
@@ -547,9 +678,12 @@ def resolve_issue(gh, issue, agent_label, close_on_resolve, word, details, comme
     return "closed"
 
 
-def handle(event, gh, alert_label, agent_label, close_on_resolve, max_open=10, grace_minutes=0, state=None):
+def handle(event, gh, alert_label, agent_label, close_on_resolve, max_open=10, grace_minutes=0, state=None,
+           reopen_minutes=0, agent_bot="pc-dae-claude-agent[bot]", now=None):
     """Raises, updates and closes the event's alerts' issues. state holds the Flux grace period records, it is
-    changed in place."""
+    changed in place. An issue for the same alert that closed less than reopen_minutes ago, which the agent is on, is
+    reopened rather than a new one opened, even when max_open issues are open, as reopening doesn't start the agent."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
     alerts = parse(event)
     if not alerts:
         print("No alerts to act on")
@@ -563,10 +697,29 @@ def handle(event, gh, alert_label, agent_label, close_on_resolve, max_open=10, g
     open_list = gh.issues("open", alert_label)
     open_count = len(open_list)
     open_issues = by_fingerprint(open_list)
-    closed = None
+    closed = closed_keys = None
     actions = []
     for alert in alerts:
         issue = open_issues.get(alert.fingerprint)
+        if alert.status == "firing" and issue is None and reopen_minutes > 0:
+            if closed is None:
+                closed_list = gh.issues("closed", alert_label)
+                closed, closed_keys = by_fingerprint(closed_list), by_key(closed_list)
+            before = closed_keys.get(alert.key) or closed.get(alert.fingerprint)
+            ok, why = reopenable(gh, before, agent_bot, now, reopen_minutes)
+            if ok:
+                if state is not None:
+                    state.pop(alert.fingerprint, None)
+                issue = reopen(gh, before, alert, now)
+                open_issues[alert.fingerprint] = issue
+                closed_keys.pop(alert.key, None)
+                open_count += 1
+                print(f"::notice::Reopened #{before['number']} for {alert.fingerprint}, {alert.title}: it closed at "
+                      f"{before.get('closed_at')}, and {why}")
+                actions.append(("reopened", alert.fingerprint, before["number"]))
+                continue
+            if before is not None:
+                print(f"::notice::Not reopening #{before['number']} for {alert.fingerprint}: {why}")
         if alert.status == "firing" and issue is None and pending(alert, state, grace_minutes):
             actions.append(("pending", alert.fingerprint, None))
         elif alert.status == "firing" and issue is None and max_open and open_count >= max_open:
@@ -575,7 +728,8 @@ def handle(event, gh, alert_label, agent_label, close_on_resolve, max_open=10, g
             actions.append(("capped", alert.fingerprint, None))
         elif alert.status == "firing" and issue is None:
             if closed is None:
-                closed = by_fingerprint(gh.issues("closed", alert_label))
+                closed_list = gh.issues("closed", alert_label)
+                closed, closed_keys = by_fingerprint(closed_list), by_key(closed_list)
             title = alert.title if len(alert.title) <= MAX_TITLE else alert.title[: MAX_TITLE - 3] + "..."
             # Opened with only the alert label, then given the agent's label, as raise-issue does: the agent's
             # workflow starts on the issue being opened by its App only when the issue hasn't the agent's label yet,
@@ -585,7 +739,7 @@ def handle(event, gh, alert_label, agent_label, close_on_resolve, max_open=10, g
                 "/issues",
                 {
                     "title": title,
-                    "body": issue_body(alert, closed.get(alert.fingerprint)),
+                    "body": issue_body(alert, closed_keys.get(alert.key) or closed.get(alert.fingerprint)),
                     "labels": [alert_label],
                 },
             )
@@ -1056,6 +1210,11 @@ def main(argv):
     except ValueError:
         print(f"::error::FLUX_GRACE_MINUTES, {os.environ.get('FLUX_GRACE_MINUTES')!r}, isn't a number", file=sys.stderr)
         return 1
+    try:
+        reopen_minutes = int(os.environ.get("REOPEN_MINUTES") or "30")
+    except ValueError:
+        print(f"::error::REOPEN_MINUTES, {os.environ.get('REOPEN_MINUTES')!r}, isn't a number", file=sys.stderr)
+        return 1
     if argv[1] == "state-key":
         print(f"key={state_key(event, grace)}")
         return 0
@@ -1073,6 +1232,8 @@ def main(argv):
             int(os.environ.get("MAX_OPEN_ISSUES") or "10"),
             grace,
             state,
+            reopen_minutes,
+            os.environ.get("AGENT_BOT") or "pc-dae-claude-agent[bot]",
         )
     except (ValueError, RuntimeError) as e:
         print(f"::error::{e}", file=sys.stderr)

@@ -60,6 +60,10 @@ on:
         description: Raise an issue for a Flux object only when it is still failing this many minutes after its first error event, 0 to raise one on the first
         type: number
         default: 5
+      reopen-minutes:
+        description: Reopen an issue for the same alert, rather than opening a new one, when it closed less than this many minutes ago and the agent is on it, so a flapping alert gets one issue and one agent run, issue #245, 0 to always open a new issue
+        type: number
+        default: 30
       flux-recovered-minutes:
         description: The flux-recovery job closes a Flux object's issue when it has been Ready, and its alert hasn't fired, for this many minutes
         type: number
@@ -133,6 +137,7 @@ jobs:
           close-on-resolve: ${{ inputs.close-on-resolve }}
           max-open-issues: ${{ inputs.max-open-issues }}
           flux-grace-minutes: ${{ inputs.flux-grace-minutes }}
+          reopen-minutes: ${{ inputs.reopen-minutes }}
 
   # Starts the queued alert issues while the agent's alert slots are free, freeing slots whose runs have gone, and
   # counts the open Flux and Grafana issues for flux-recovery. It only calls the GitHub API, so it runs on the general runners. On
