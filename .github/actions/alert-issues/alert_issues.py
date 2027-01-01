@@ -25,10 +25,11 @@ githubdispatch Provider, send the events. For each alert in an event:
 
 The same alert is found by its key, not only its fingerprint: New Relic's fingerprint is its issue's ID, which changes
 with every incident, so a resolve followed by a new incident a minute later has a new fingerprint. A New Relic alert's
-key is a hash of the source and every label that is set except the volatile ones, VOLATILE_LABELS and VOLATILE_LABEL_RE,
-e.g. severity, priority, incident IDs and the entity's state, container ID or agent version, so alerts with the same name that differ in any other label, e.g. their node, pod or deployment, have different
-keys. A Grafana, Alertmanager or Flux alert's key is its fingerprint, already stable. The "raised before in #N" link uses the key too, and the fingerprint for issues opened
-before keys were recorded.
+key is a hash of the source and every label that is set except the volatile ones, VOLATILE_LABELS and
+VOLATILE_LABEL_RE, e.g. severity, priority, incident IDs and the entity's state, container ID or agent version, so
+alerts with the same name that differ in any other label, e.g. their node, pod or deployment, have different keys. A
+Grafana, Alertmanager or Flux alert's key is its fingerprint, already stable. The "raised before in #N" link uses the
+key too, and the fingerprint for issues opened before keys were recorded.
 
 It opens no new issue while MAX_OPEN_ISSUES alert issues are open, so an alert storm can't flood the agent. Reopening
 an issue isn't capped, as it doesn't start the agent, and the alert would otherwise get no issue at all, so a reopen can
@@ -157,10 +158,13 @@ KEYED_SOURCES = ("newrelic",)
 # which change when the same pod's container restarts or is updated, newrelic.agentVersion and
 # newrelic.integrationVersion, which change when New Relic's agent is upgraded, and Kubernetes' pod-template-hash,
 # controller-revision-hash, pod-template-generation and controller-uid, issue #247. Every other label that is set is in
-# it, so alerts differing in any other label, e.g. node, pod, deployment, service or mountpoint, have different keys
+# it, so alerts differing in any other label, e.g. node, pod, deployment, service or mountpoint, have different keys.
+# The version, hash and generation patterns only match those known names, so a label such as
+# app.kubernetes.io/version, which may tell alerts apart, stays in the key
 VOLATILE_LABELS = ("severity", "priority", "id", "state", "status", "reason")
 VOLATILE_LABEL_RE = re.compile(
-    r"incident|issue|containerid|containerimage|version$|hash$|generation$|(^|[._/-])(uid|state|status|reason)$", re.I)
+    r"incident|issue|containerid|containerimage|(agent|integration)version$|(pod-template|controller-revision)-hash$"
+    r"|pod-template-generation$|(^|[._/-])(uid|state|status|reason)$", re.I)
 # The firing again comment's record of when the issue was first reopened and how many times it has been
 REOPEN_MARKER = "<!-- alert-firing-again: first={} count={} -->"
 REOPEN_MARKER_RE = re.compile(r"<!-- alert-firing-again: first=(\S+) count=(\d+) -->")

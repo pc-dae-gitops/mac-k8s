@@ -634,7 +634,9 @@ class AlertIssuesTest(unittest.TestCase):
         self.assertEqual(first, ai.alert_key("newrelic", {**labels, **changed}, "fp-2"))
         # Identifying labels that look alike are kept
         for change in ({"accountId": "2"}, {"nr.alerts.conditionId": "8"}, {"k8s.replicasetName": "api-1"},
-                       {"k8s.statefulsetName": "db"}, {"k8s.podName": "api-69488d7975-f9ch2"}):
+                       {"k8s.statefulsetName": "db"}, {"k8s.podName": "api-69488d7975-f9ch2"},
+                       {"label.app.kubernetes.io/version": "1.3.2"}, {"k8s.deployment.version": "2"},
+                       {"label.config-hash": "b"}, {"k8s.deployment.generation": "3"}):
             self.assertNotEqual(key, ai.alert_key("newrelic", {**labels, **change}, "fp-1"), change)
 
     def test_newrelic_alert_refiring_after_a_container_restart_reopens(self):
