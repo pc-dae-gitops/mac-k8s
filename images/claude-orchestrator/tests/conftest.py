@@ -14,7 +14,8 @@ def notices_never_start_the_agent():
     yield
     for body in FakeGitHub.posted:
         if any(m in body for m in ("<!-- claude-merge-watch: ", "<!-- claude-rollout-check: ",
-                                   "<!-- claude-give-up: ")):  # an issue it raises
+                                   "<!-- claude-give-up: ",
+                                   "<!-- claude-daily-review: ")):  # an issue it raises
             assert "@claude" not in body, body
             continue
         assert body.startswith("<!-- claude-orchestrator: "), body

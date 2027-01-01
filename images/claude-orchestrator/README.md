@@ -1,5 +1,5 @@
 **Classification:** Internal
-**Document Status:** Draft v0.11
+**Document Status:** Draft v0.12
 **Review Status:** Unreviewed AI output
 
 # Claude orchestration server
@@ -36,6 +36,7 @@ It runs no Claude itself. It uses its own GitHub App, `pc-dae-claude-orchestrato
 | `claude_orchestrator/kube.py` | A small Kubernetes API client for the actions, the scheduler and the context bundle, with the server's own ServiceAccount token |
 | `claude_orchestrator/github.py` | A small GitHub REST client: the App's installation tokens, ETag conditional requests and pagination |
 | `claude_orchestrator/config.py` | Its configuration, the `config.json` the chart renders from its values |
+| `claude_orchestrator/review.py` | The daily review: the digest from the transcripts, its own events and a New Relic sweep, the comparison with the previous one, and the daily issue |
 | `tests` | pytest tests, against recorded GitHub API responses (`tests/fake.py`) and a local session store |
 | `local-cluster/apps/claude-orchestrator/chart` | Its Helm chart: a StatefulSet with one replica and a PVC, a ClusterIP Service, a NetworkPolicy, the RBAC for TokenReviews, the scheduler's and the context bundle's read-only RBAC and, with `config.actions.enabled`, the actions' RBAC and ValidatingAdmissionPolicy |
 
@@ -564,6 +565,52 @@ config:
 2. Then set `config.actions.dryRun: false`. The runner scale sets need `sessionStore.enabled: true`, as `cluster-action`
    uses the session store's URL and token.
 
+## The daily review, issue #250
+
+With `config.dailyReview.enabled`, once a day at `time`, UTC, the server builds a digest of the last 24 hours in code,
+so one agent run, not every run, spends tokens on deciding what to improve:
+
+- **The agent's activity**, from the session store's transcripts saved in the window, only the entries in it: tokens,
+  input, output, cache read and cache write, per issue or pull request, per repository and per scheduler class, the
+  runs, estimated from gaps of over 30 minutes, the most common Bash command shapes, normalised, e.g.
+  `kubectl get hr -n <ns>` or `gh issue view <n> --comments`, without here-documents' bodies and redirections, the
+  tool-call sequences of three repeated in two or more sessions, and the largest tool outputs by size. It keeps counts,
+  sizes and shapes, never what a tool returned or the agent wrote.
+- **Its own events**, which the poll and the recovery actions append to `/data/daily-review/events.jsonl`, kept 8
+  days: `cluster-action` calls by action, object and status, nudges by kind, reruns, cancelled queued runs,
+  approve-again comments and merge give-ups.
+- **An observability sweep**, when `newRelic.accountId` and `cluster` are set and the `newRelicApiKeySecret` gives it
+  `NEW_RELIC_API_KEY`: FACET queries on NerdGraph, as `nr-query` makes them, narrowed to the cluster, for error logs by
+  namespace and container, never a log line, container restarts, OOMKills, Pending pods, `NrAiIncident` counts by
+  condition and PVC usage. A failing query is noted in the digest, the rest still run.
+
+Each digest is stored as `/data/daily-review/<date>.json`, 30 kept, and compared with the previous one: the issue
+marks new command shapes, sequences and observability rows, and shows what changed and what has gone. The Markdown is
+at most 20,000 characters, a few KB in practice.
+
+It then opens an issue on `repo`, the first repository by default, titled `Orchestrator daily review, <date>`, labelled
+`daily-review` and `model:<model>`, then the agent's label, as the rollout check does. When a review issue it opened
+is still open, it updates that one's title and body instead, and nudges it. The issue's instructions ask the agent to
+decide where each pattern belongs, the server's code, a runner-image tool, a CI check, the policy's text or an
+investigation, search the open issues first, raise at most `maxIssues` issues with `raise-issue`, each with the
+pattern, how often it happened, its token cost, the evidence and the change it proposes, make no change itself, and
+close the daily issue with a summary.
+
+The scheduler gets a `daily-review` class, matching the label, at `priority`, 50 by default, before the last class,
+unless its rules already have one of that name, with `maxRuns: 1`. As it is below `issue`, 100, the review runs only
+when nothing else waits, and it gets no `addressedBoost`, even on an issue it reused. With the server's `dryRun` or
+`dailyReview.dryRun`, it logs the digest, stores it and opens no issue. It runs once a day: when opening or updating
+the issue fails, e.g. GitHub answers 502, it tries again with the stored digest every 30 minutes, 4 tries in all,
+then logs that the day is skipped. A review that fails for any other reason logs why and runs again the next day.
+
+**What the issue shows.** The issue is as public as `repo`: pc-dae-gitops/mac-k8s is public. The digest holds counts,
+sizes, the issue and pull request numbers, scheduler classes, command shapes, the objects `cluster-action` named,
+e.g. `Deployment/apps/api`, and New Relic's namespace, container, PVC and alert condition names, as the agent's
+comments and alert issues there already do. It never holds a tool's output, the agent's text, a log line or a
+`cluster-action` reason. A command shape keeps subcommand words only for known programs, e.g. `gh pr view` or
+`kubectl get hr`, every other argument becomes `<v>`, `<n>`, `<path>` or `<url>`, and a flag's value is always a
+placeholder. To keep even those names out of a public repository, set `repo` to a private one the server watches.
+
 ## Configuration
 
 The chart's `config` values become `/etc/claude-orchestrator/config.json`. The main ones:
@@ -599,6 +646,10 @@ The chart's `config` values become `/etc/claude-orchestrator/config.json`. The m
 | `contextBundle.mergesHours`, `maxMerges`, `repositories` | `24`, `15`, `[]` | The merges it lists, on the configured repositories and these app repositories, `owner/name` |
 | `contextBundle.cluster` | `""` | This cluster's name. Until it is set, the bundle reads nothing from the cluster, only the merges. An alert for another cluster gets only the merges |
 | `contextBundle.deadlineSeconds` | `20` | How long it may take, 1 to 120 seconds, the scheduler waits at most 5 more |
+| `dailyReview.enabled`, `dryRun` | `false`, `false` | The daily review, see above, and whether it only logs its digest. Left out of `config.json` while off |
+| `dailyReview.time`, `repo` | `06:00`, `""` | When it runs, `HH:MM` UTC, and the repository its issue is opened on, the first when empty |
+| `dailyReview.maxIssues`, `model`, `priority` | `3`, `sonnet`, `50` | The most issues its agent run may raise, the `model:<name>` label for its run, `""` for the workflow's default, and its scheduler class's priority |
+| `dailyReview.newRelic.accountId`, `region`, `cluster` | `""`, `US`, `""` | The New Relic account, `US` or `EU`, and the cluster's name there, for the observability sweep, with the chart's `newRelicApiKeySecret`, `{name, key: new_relic_api_key}` |
 
 The App's ID and private key come from the `claude-orchestrator-github-app` Secret, in its `github_app_id` and
 `github_app_private_key` keys. It needs no installation IDs, as it looks each repository's installation up with the
@@ -695,12 +746,12 @@ make test                      # pytest in a virtual environment
 | AI Platform | Claude Code, through claude-code-action in GitHub Actions |
 | Human Accountable | Paul Carlton |
 | Date of Generation | 22 December 2026, updated 23, 26, 27, 28 and 29 December 2026 and 01 January 2027 |
-| Document Status | Draft v0.11 |
+| Document Status | Draft v0.12 |
 | Review Status | Unreviewed AI output |
 | Classification | Internal |
 | Intended Audience and Distribution Scope | The maintainers of pc-dae-gitops/mac-k8s and its configuration repositories |
 | Personal Data | No |
-| Known Limitations | Tested with recorded GitHub API responses, a local session store, and a read-only dry run against pc-dae-gitops/mac-k8s. Not yet run in the cluster or with the orchestrator GitHub App, which doesn't exist yet. The RUNNER_PREFIX checks are tested with recorded API responses, not with servers running in both clusters. The recovery actions are tested with a fake Kubernetes API, and their RBAC and admission policy against envtest's kube-apiserver with stand-in Flux CRDs, not yet in the kind or EKS cluster. The scheduler, issue #204, is tested with recorded GitHub API responses and a fake Kubernetes API, and `claude-agent.yaml`'s dispatched runs with a stubbed `gh`, not yet with a real `workflow_dispatch`. The give-up issues and JSON logs, issue #252, are tested with recorded GitHub API responses and the server run once without credentials, not yet in the cluster, and New Relic's parsing of the JSON lines is inferred from Flux's JSON logs there, which it does parse. The alert context bundle, issue #251, is tested with recorded Kubernetes and GitHub API responses, and its RBAC against envtest's kube-apiserver, not yet in a cluster; its redaction is pattern based, so a credential in an unusual form may get through |
+| Known Limitations | Tested with recorded GitHub API responses, a local session store, and a read-only dry run against pc-dae-gitops/mac-k8s. Not yet run in the cluster or with the orchestrator GitHub App, which doesn't exist yet. The RUNNER_PREFIX checks are tested with recorded API responses, not with servers running in both clusters. The recovery actions are tested with a fake Kubernetes API, and their RBAC and admission policy against envtest's kube-apiserver with stand-in Flux CRDs, not yet in the kind or EKS cluster. The scheduler, issue #204, is tested with recorded GitHub API responses and a fake Kubernetes API, and `claude-agent.yaml`'s dispatched runs with a stubbed `gh`, not yet with a real `workflow_dispatch`. The give-up issues and JSON logs, issue #252, are tested with recorded GitHub API responses and the server run once without credentials, not yet in the cluster, and New Relic's parsing of the JSON lines is inferred from Flux's JSON logs there, which it does parse. The alert context bundle, issue #251, is tested with recorded Kubernetes and GitHub API responses, and its RBAC against envtest's kube-apiserver, not yet in a cluster; its redaction is pattern based, so a credential in an unusual form may get through. The daily review, issue #250, is tested with recorded sample transcripts, recorded GitHub and NerdGraph responses and one real Claude Code transcript, not yet in the cluster or against New Relic; its runs per issue are estimated from gaps of over 30 minutes in a session's transcript, as the session store keeps one transcript per issue or pull request, and the observability queries' attributes, e.g. `lastTerminatedExitReason`, are New Relic's Kubernetes integration's as documented, not checked against the account |
 
 ## Input Document Register
 
@@ -727,4 +778,7 @@ make test                      # pytest in a virtual environment
 | IDR-020 | New Relic Log attributes of the `claude-orchestrator` namespace and of the cluster's JSON logs, `nr-query` | Observability data | New Relic account 8638414, read only | 01 January 2027 | Internal | That the orchestrator's lines have only `message` today, and that New Relic parses a JSON line's `level` |
 | IDR-021 | Issue #251, "Orchestrator: attach a pre-gathered context bundle to alert issues before the agent starts", raised from #249 | Conversation | pc-dae-gitops/mac-k8s, the Claude agent, approved by Paul Carlton in #249 | 01 January 2027 | Internal | The bundle's sections, size limits, redaction, read-only RBAC, the policy change and the tests |
 | IDR-022 | `.github/actions/alert-issues/alert_issues.py` and alert issues on pc-dae-gitops/aws-eks-voters, e.g. #480 | Source code | pc-dae-gitops/mac-k8s and pc-dae-gitops/aws-eks-voters | 01 January 2027 | Internal | The Labels table and Flux Object line the bundle reads the alert's labels from |
+| IDR-023 | Issue #250, "Orchestrator daily review: digest of agent activity, token use and an observability sweep, for one low-priority agent run", raised from issue #249 and approved there by Paul Carlton | Conversation | pc-dae-gitops/mac-k8s, the Claude agent | 01 January 2027 | Internal | The daily review's digest, its comparison, its issue, the scheduler class, its configuration and its tests |
+| IDR-024 | The agent's own Claude Code transcript for issue #250 | Conversation | The Claude agent's run on the runner | 01 January 2027 | Internal | Checking the transcript reader and the command shapes against Claude Code's real JSONL format, only counts and shapes were looked at |
+| IDR-025 | `.github/actions/claude-agent/nr-query` and `select-model` | Source code | pc-dae-gitops/mac-k8s | 01 January 2027 | Internal | The NerdGraph query the sweep makes, and the `model:<name>` label the daily issue carries |
 | IDR-005 | AI Training Data / General Knowledge | AI Training Data / General Knowledge | Anthropic | June 2026 | Public | GitHub's REST API, including `workflow_dispatch`, Kubernetes TokenReviews, RBAC, ValidatingAdmissionPolicy and CEL, Flux's reconcile annotations and Python's standard library |

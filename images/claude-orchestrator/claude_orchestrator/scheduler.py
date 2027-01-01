@@ -45,7 +45,7 @@ import time
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .activities import BUSY, DISPATCHED, IDLE, PAUSING, QUEUED, RUNNING, MAX_RUNS, Activities, iso, status_text
-from .config import Config
+from .config import DAILY_REVIEW_LABEL, Config
 from .context import KIND as CONTEXT_KIND, Builder
 from .github import GitHub, GitHubError
 
@@ -179,6 +179,17 @@ def parse_rules(data) -> Dict:
     return rules
 
 
+def with_daily_review(rules: Dict, config: Config) -> Dict:
+    """With dailyReview enabled, issue #250, the rules with a daily-review class, matching the review issue's label,
+    at dailyReview.priority, inserted before the last class, the catch-all, unless they have one of that name."""
+    review = getattr(config, "daily_review", None)
+    if not review or not review.enabled or any(c["name"] == DAILY_REVIEW_LABEL for c in rules["classes"]):
+        return rules
+    rules["classes"].insert(len(rules["classes"]) - 1, {"name": DAILY_REVIEW_LABEL, "priority": review.priority,
+                                                        "match": {"labels": [review.label]}, "maxRuns": 1})
+    return rules
+
+
 def classify(rules: Dict, a: Dict) -> Dict:
     """The activity's class, the first in rules.classes that matches it."""
     labels = set(a.get("labels") or [])
@@ -198,7 +209,9 @@ def classify(rules: Dict, a: Dict) -> Dict:
 
 def priority(rules: Dict, a: Dict) -> Tuple[str, int]:
     c = classify(rules, a)
-    return c["name"], c["priority"] + (rules["addressedBoost"] if a.get("addressed") else 0)
+    # The daily review, issue #250, only runs when there is room, even on the issue it reused after a run on it
+    boost = rules["addressedBoost"] if a.get("addressed") and c["name"] != DAILY_REVIEW_LABEL else 0
+    return c["name"], c["priority"] + boost
 
 
 def pod_requests(pod: Dict) -> Tuple[float, float]:
@@ -320,11 +333,11 @@ class Scheduler:
         self._rules_mtime = mtime
         if mtime is None:
             log.info("no scheduler rules file at %s, using the defaults", path)
-            self.rules = parse_rules({})
+            self.rules = with_daily_review(parse_rules({}), self.config)
             return
         try:
             with open(path, encoding="utf-8") as f:
-                self.rules = parse_rules(json.load(f) or {})
+                self.rules = with_daily_review(parse_rules(json.load(f) or {}), self.config)
             log.info("read the scheduler's rules from %s: enabled %s, maxRuns %s, classes %s", path,
                      self.rules["enabled"], self.rules["maxRuns"],
                      ", ".join(f"{c['name']} {c['priority']}" for c in self.rules["classes"]))

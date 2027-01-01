@@ -147,6 +147,13 @@ class Orchestrator:
         self._logged: set = set()
         # Each repository's RUNNER_PREFIX when last read, so a change is logged once
         self._where: Dict[str, str] = {}
+        # The daily review's event log, issue #250, review.EventLog, or None
+        self.recorder = None
+
+    def record(self, kind: str, **fields) -> None:
+        """Notes what it did for the daily review, never in a dry run."""
+        if self.recorder is not None and not self.config.dry_run:
+            self.recorder.record(kind, **fields)
 
     # --- acting, or in dry-run mode only logging
 
@@ -159,7 +166,12 @@ class Orchestrator:
                 log.info("dry run, would %s", description)
             return None
         log.info("%s", description)
-        return fn(*args)
+        result = fn(*args)
+        if description.startswith("rerun "):
+            self.record("rerun", what=description.split(",")[0][:120])
+        elif description.startswith("cancel"):
+            self.record("cancel-queued", what=description[:120])
+        return result
 
     def safe(self, body: str) -> str:
         """A notice mustn't start the agent: breaks up any trigger phrase in it, e.g. in a login it mentions."""
@@ -173,8 +185,15 @@ class Orchestrator:
         nudge = kind.split(" ", 1)[0] in ("nudge", "report")
         body = f"{MARKER}: {kind} -->\n"
         body += f"{self.config.trigger_phrase}, {text}" if nudge else self.safe(text)
-        return self._act(description or f"comment on {repo}#{number}: {kind}", gh.send, "POST",
-                         f"/repos/{repo}/issues/{number}/comments", {"body": body})
+        posted = self._act(description or f"comment on {repo}#{number}: {kind}", gh.send, "POST",
+                           f"/repos/{repo}/issues/{number}/comments", {"body": body})
+        words = kind.split(" ")
+        if words[0] in ("nudge", "approve-again"):
+            # What kind of nudge, not its comment, run or commit: a number is an unanswered comment's
+            what = words[1] if len(words) > 1 else ""
+            what = "comment" if what.isdigit() else "failed-run" if what.startswith("run-") else what
+            self.record(words[0], what=what if words[0] == "nudge" else "", ref=f"{repo}#{number}")
+        return posted
 
     # --- an issue for the agent when it gives up, issue #252
 
@@ -1221,6 +1240,7 @@ class Orchestrator:
                 f"approve again, or merge it yourself.{self.see(url)}")
         self.comment(gh, repo, number, "merge", text)
         self.note_issues(gh, m, text)
+        self.record("merge-give-up", ref=f"{repo}#{number}")
         m.update(phase="failed", timed_out=True, resume_settled=False)
 
     def resume(self, gh: GitHub, m: Dict) -> None:
