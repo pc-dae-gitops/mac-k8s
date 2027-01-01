@@ -159,7 +159,7 @@ config:
   # public as repo: it shows counts, command shapes, cluster-action's objects and New Relic's namespace, container,
   # PVC and condition names, never output, logs or text, pick a private repo to keep those names out of a public one.
   # A failed issue step is retried with the stored digest every 30 minutes, 4 tries in all. Left out of
-  # config.json while enabled is false, so releases before 0.21.0 see no change. See images/claude-orchestrator/README.md
+  # config.json while enabled is false, so releases before 0.22.0 see no change. See images/claude-orchestrator/README.md
   dailyReview:
     enabled: false
     time: "06:00"
