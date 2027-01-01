@@ -6,9 +6,11 @@ import json
 import pytest
 
 from claude_orchestrator.config import parse
+from claude_orchestrator.kube import Kube
 from claude_orchestrator.orchestrator import NOTICE, Orchestrator, State, parse_time
 
 from .fake import API, AGENT, ORCHESTRATOR, REPO, FakeGitHub, comment, issue, run, status, user
+from .test_actions import FakeKube
 
 NOW = parse_time("2026-12-22T12:00:00Z")
 SHA = "a" * 40
@@ -975,17 +977,29 @@ def test_a_failed_run_still_fails_the_merge_at_once():
     assert not [w for w in fake.writes() if w[0] == "PUT"]
 
 
-def self_merge(fake, files, self_paths):
+def self_config(self_paths, rollout="self", **extra):
+    return parse({"repositories": [{"repo": REPO, "namespace": "claude-example-repository", "merge": True,
+                                    "selfPaths": self_paths}], "dryRun": False, "settlePolls": 0,
+                  "rolloutCheck": rollout, **extra})
+
+
+def self_merge(fake, files, self_paths, rollout="agent", version="0.19.0", kube=None, state=None, clock=None,
+               released="0.20.0", **extra):
+    """An approved pull request touching files, merged and its runs on the default branch watched, by a server running
+    version, the pull request setting the selfVersionFile to released."""
     approved_pull(fake, closes=())
     runs_on(fake, SHA, [])
     fake.replace("PUT", f"{R}/pulls/5/merge", {"sha": MERGE_SHA, "merged": True})
     fake.replace("GET", f"{R}/pulls/5/files", [{"filename": f} for f in files])
     fake.replace("POST", f"{R}/issues", {"number": 9, "html_url": f"https://github.com/{REPO}/issues/9"})
-    config = parse({"repositories": [{"repo": REPO, "namespace": "claude-example-repository", "merge": True,
-                                      "selfPaths": self_paths}], "dryRun": False, "settlePolls": 0})
+    if released is not None:
+        fake.replace("GET", f"{R}/contents/images/claude-orchestrator/VERSION",
+                     {"content": base64.b64encode(f"{released}\n".encode()).decode()})
     variables(fake)
-    clock = Clock(NOW)
-    o = Orchestrator(config, lambda repo: fake.client(), State(None), clock, sleep=lambda seconds: None)
+    clock = clock or Clock(NOW)
+    o = Orchestrator(self_config(self_paths, rollout, **extra), lambda repo: fake.client(), state or State(None),
+                     clock, sleep=lambda seconds: None, kube=Kube(kube) if kube else None, namespace="claude-orchestrator",
+                     version=version)
     o.poll()
     o.advance_merges()
     runs_on(fake, MERGE_SHA, [run(300, name="CD", event="push", workflow_id=3)])
@@ -995,7 +1009,7 @@ def self_merge(fake, files, self_paths):
     return o
 
 
-def test_a_merge_touching_the_orchestrators_own_release_raises_a_rollout_check():
+def test_a_merge_touching_the_orchestrators_own_release_raises_a_rollout_check_with_rollout_check_agent():
     fake = FakeGitHub()
     o = self_merge(fake, ["README.md", "local-cluster/apps/claude-orchestrator/chart/values.yaml"],
                    ["local-cluster/apps/claude-orchestrator/", "images/claude-orchestrator"])
@@ -1007,6 +1021,7 @@ def test_a_merge_touching_the_orchestrators_own_release_raises_a_rollout_check()
     assert ("POST", f"{R}/issues/9/labels", {"labels": ["claude"]}) in fake.writes()
     assert any(b.startswith("<!-- claude-orchestrator: merge rollout -->") and "issues/9" in b
                for b in fake.comments())
+    assert "rollout" not in o.state.merges[f"{REPO}#5"]
     # Once only
     o.verify_rollout(fake.client(), o.state.merges[f"{REPO}#5"])
     assert len([w for w in fake.writes() if w[:2] == ("POST", f"{R}/issues")]) == 1
@@ -1016,10 +1031,373 @@ def test_a_merge_touching_the_orchestrators_own_release_raises_a_rollout_check()
     (["images/claude-orchestrator-other/x"], ["images/claude-orchestrator"]),
     (["local-cluster/apps/claude-orchestrator/chart/values.yaml"], []),
 ])
-def test_a_merge_not_touching_a_self_path_raises_no_rollout_check(files, self_paths):
+@pytest.mark.parametrize("rollout", ["agent", "self"])
+def test_a_merge_not_touching_a_self_path_raises_no_rollout_check(files, self_paths, rollout):
     fake = FakeGitHub()
-    self_merge(fake, files, self_paths)
+    o = self_merge(fake, files, self_paths, rollout)
     assert not [w for w in fake.writes() if w[:2] == ("POST", f"{R}/issues")]
+    assert "rollout" not in o.state.merges[f"{REPO}#5"]
+
+
+SELF_FILES = ["images/claude-orchestrator/VERSION", "images/claude-orchestrator/claude_orchestrator/x.py"]
+SELF_PATHS = ["images/claude-orchestrator/"]
+HR_PATH = "/apis/helm.toolkit.fluxcd.io/v2/namespaces/claude-orchestrator/helmreleases/claude-orchestrator"
+
+
+def helm_release(kube, ready="True", deployed="2026-12-22T12:20:00Z", generation=3, observed=3,
+                 message="Helm upgrade succeeded"):
+    kube.put(HR_PATH, {"metadata": {"name": "claude-orchestrator", "generation": generation},
+                       "status": {"conditions": [{"type": "Ready", "status": ready, "reason": "UpgradeSucceeded",
+                                                  "message": message, "observedGeneration": observed}],
+                                  "history": [{"lastDeployed": deployed, "chartVersion": "0.20.0"}]}})
+
+
+def restarted(fake, state, at, version="0.20.0", kube=None, **extra):
+    """The new server, after the merge replaced the one that merged, from the same state file."""
+    clock = Clock(at)
+    o = Orchestrator(self_config(SELF_PATHS, **extra), lambda repo: fake.client(), State(state.path), clock,
+                     sleep=lambda seconds: None, kube=Kube(kube) if kube else None, namespace="claude-orchestrator",
+                     version=version)
+    return o, clock
+
+
+class Recorder:
+    """The daily review's event log, issue #250, as a list."""
+
+    def __init__(self):
+        self.events = []
+
+    def record(self, kind, **fields):
+        self.events.append((kind, fields))
+
+
+def rollout_notices(fake):
+    return [b for b in fake.comments() if b.startswith("<!-- claude-orchestrator: merge rollout-ok ")]
+
+
+def rollout_issues(fake):
+    return [b for m, path, b in fake.writes() if (m, path) == ("POST", f"{R}/issues")]
+
+
+def test_a_self_merge_records_the_expected_rollout_before_merging(tmp_path):
+    fake = FakeGitHub()
+    state = State(str(tmp_path / "state.json"))
+    o = self_merge(fake, SELF_FILES, SELF_PATHS, "self", state=state)
+    r = o.state.merges[f"{REPO}#5"]["rollout"]
+    assert (r["status"], r["version"], r["files"], r["merge_sha"]) == ("pending", "0.20.0", SELF_FILES, MERGE_SHA)
+    assert r["deadline"] == NOW + 90 * 60
+    # Read before the merge, so the new server finds it in the state file
+    urls = [(m, u.split("?")[0]) for m, u, _, _ in fake.requests]
+    assert urls.index(("GET", f"https://api.github.com{R}/contents/images/claude-orchestrator/VERSION")) < \
+        urls.index(("PUT", f"https://api.github.com{R}/pulls/5/merge"))
+    on_disk = json.loads((tmp_path / "state.json").read_text())
+    assert on_disk["merges"][f"{REPO}#5"]["rollout"]["version"] == "0.20.0"
+    # The server that merged it still runs 0.19.0, it waits for the new one, raising nothing
+    assert not rollout_issues(fake) and not rollout_notices(fake)
+
+
+def test_a_successful_self_check_posts_a_notice_and_raises_no_issue(tmp_path):
+    fake = FakeGitHub()
+    state = State(str(tmp_path / "state.json"))
+    # Restarted while the merge's runs were still being watched, so it has a merge to resume
+    approved_pull(fake, closes=())
+    runs_on(fake, SHA, [])
+    fake.replace("PUT", f"{R}/pulls/5/merge", {"sha": MERGE_SHA, "merged": True})
+    fake.replace("GET", f"{R}/pulls/5/files", [{"filename": f} for f in SELF_FILES])
+    fake.replace("GET", f"{R}/contents/images/claude-orchestrator/VERSION",
+                 {"content": base64.b64encode(b"0.20.0\n").decode()})
+    variables(fake)
+    old = Orchestrator(self_config(SELF_PATHS), lambda repo: fake.client(), state, Clock(NOW),
+                       sleep=lambda seconds: None, version="0.19.0")
+    old.poll()
+    old.advance_merges()
+    assert old.state.merges[f"{REPO}#5"]["phase"] == "watch"
+
+    kube = FakeKube()
+    helm_release(kube)
+    runs_on(fake, MERGE_SHA, [run(300, name="CD", event="push", workflow_id=3)])
+    new, clock = restarted(fake, state, NOW + 20 * 60, kube=kube)
+    assert new._to_resume == {f"{REPO}#5"}
+    new.recorder = Recorder()
+    new.advance_merges()
+    [notice] = rollout_notices(fake)
+    assert notice.startswith(f"<!-- claude-orchestrator: merge rollout-ok {MERGE_SHA[:12]} -->\n")
+    assert "rolled out 0.20.0, 1 merge resumed" in notice
+    assert "HelmRelease claude-orchestrator/claude-orchestrator is Ready" in notice
+    assert not rollout_issues(fake)
+    assert new.state.merges[f"{REPO}#5"]["rollout"]["status"] == "ok"
+    assert ("rollout-ok", {"ref": f"{REPO}#5", "what": "0.20.0"}) in new.recorder.events
+    # Checked once
+    new.advance_merges()
+    new.advance_merges()
+    assert len(rollout_notices(fake)) == 1 and not rollout_issues(fake)
+
+
+def pending_rollout(tmp_path, fake, **extra):
+    state = State(str(tmp_path / "state.json"))
+    self_merge(fake, SELF_FILES, SELF_PATHS, "self", state=state, **extra)
+    return state
+
+
+def test_a_version_that_doesnt_roll_out_by_the_deadline_raises_the_issue(tmp_path, caplog):
+    fake = FakeGitHub()
+    state = pending_rollout(tmp_path, fake)
+    kube = FakeKube()
+    helm_release(kube)
+    # Replaced by a server that still runs the old version, e.g. image automation hasn't raised its imageTag
+    o, clock = restarted(fake, state, NOW + 30 * 60, version="0.19.0", kube=kube)
+    o.recorder = Recorder()
+    o.advance_merges()
+    assert not rollout_issues(fake)
+    clock.now = NOW + 91 * 60
+    o.advance_merges()
+    [created] = rollout_issues(fake)
+    assert created["title"] == "Verify the Claude orchestrator's rollout after merging #5"
+    assert "it runs 0.19.0, the merge releases 0.20.0" in created["body"].split("These passed")[0]
+    assert "HelmRelease claude-orchestrator/claude-orchestrator is Ready" in created["body"].split("These passed")[1]
+    assert f"<!-- claude-rollout-check: {REPO}#5 -->" in created["body"] and "@claude" not in created["body"]
+    assert ("POST", f"{R}/issues/9/labels", {"labels": ["claude"]}) in fake.writes()
+    assert any(b.startswith("<!-- claude-orchestrator: merge rollout -->") and "check of the new server failed" in b
+               for b in fake.comments())
+    assert not rollout_notices(fake)
+    assert o.state.merges[f"{REPO}#5"]["rollout"]["status"] == "failed"
+    assert [r for r in caplog.records if getattr(r, "event", None) == "rollout_check_failed"]
+    assert [k for k, _ in o.recorder.events] == ["rollout-failed"]
+    o.advance_merges()
+    assert len(rollout_issues(fake)) == 1
+
+
+def test_the_server_that_merged_raises_the_issue_when_no_new_server_replaces_it(tmp_path):
+    fake = FakeGitHub()
+    clock = Clock(NOW)
+    o = self_merge(fake, SELF_FILES, SELF_PATHS, "self", clock=clock, state=State(str(tmp_path / "s.json")))
+    clock.now = NOW + 91 * 60
+    o.advance_merges()
+    [created] = rollout_issues(fake)
+    assert "it runs 0.19.0, the merge releases 0.20.0" in created["body"]
+    # Not read, it runs outside a cluster
+    assert "not checked, no Kubernetes API" in created["body"]
+
+
+def test_a_version_mismatch_with_a_helm_release_not_ready_raises_the_issue_once_settled(tmp_path):
+    fake = FakeGitHub()
+    state = pending_rollout(tmp_path, fake)
+    kube = FakeKube()
+    helm_release(kube, ready="False", message="context deadline exceeded")
+    o, clock = restarted(fake, state, NOW + 10 * 60, kube=kube)
+    o.advance_merges()
+    clock.now += 5 * 60
+    o.advance_merges()
+    assert not rollout_issues(fake)
+    clock.now += 6 * 60
+    o.advance_merges()
+    [created] = rollout_issues(fake)
+    failed = created["body"].split("These passed")[0]
+    assert "isn't Ready, UpgradeSucceeded: context deadline exceeded" in failed
+    assert "it runs 0.20.0, the merge releases 0.20.0" in created["body"].split("These passed")[1]
+
+
+@pytest.mark.parametrize("hr, why", [
+    (dict(generation=4, observed=3), "hasn't reconciled its latest generation"),
+    (dict(deployed="2026-12-22T11:00:00Z"), "before the merge"),
+])
+def test_a_helm_release_that_hasnt_applied_the_merge_fails_the_check(tmp_path, hr, why):
+    fake = FakeGitHub()
+    # The version file didn't change, e.g. a chart change, and the server that merged it wasn't restarted
+    clock = Clock(NOW)
+    kube = FakeKube()
+    helm_release(kube, **hr)
+    o = self_merge(fake, SELF_FILES, SELF_PATHS, "self", version="0.20.0", kube=kube, clock=clock,
+                   state=State(str(tmp_path / "s.json")))
+    assert not rollout_notices(fake)
+    clock.now = NOW + 11 * 60
+    o.advance_merges()
+    [created] = rollout_issues(fake)
+    assert why in created["body"].split("These passed")[0]
+
+
+def test_a_later_version_than_the_merge_releases_passes(tmp_path):
+    fake = FakeGitHub()
+    state = pending_rollout(tmp_path, fake)
+    kube = FakeKube()
+    helm_release(kube)
+    o, _ = restarted(fake, state, NOW + 10 * 60, version="0.21.0", kube=kube)
+    o.advance_merges()
+    assert "rolled out 0.20.0, 0 merges resumed" in rollout_notices(fake)[0]
+    assert "it runs 0.21.0, the merge releases 0.20.0" in rollout_notices(fake)[0]
+
+
+def test_a_server_restarting_mid_check_carries_on_without_repeating_itself(tmp_path):
+    fake = FakeGitHub()
+    state = pending_rollout(tmp_path, fake)
+    kube = FakeKube()
+    helm_release(kube, ready="Unknown", message="Running 'upgrade' action")
+    # The first new server sees the version, but the HelmRelease is still upgrading, then restarts
+    first, _ = restarted(fake, state, NOW + 10 * 60, kube=kube)
+    first.advance_merges()
+    assert first.state.merges[f"{REPO}#5"]["rollout"]["seen"] == NOW + 10 * 60
+    assert not rollout_issues(fake) and not rollout_notices(fake)
+    # The next one carries on from the state file: the settle time counts from when the version was first seen
+    second, clock = restarted(fake, state, NOW + 21 * 60, kube=kube)
+    assert second.state.merges[f"{REPO}#5"]["rollout"]["status"] == "pending"
+    second.advance_merges()
+    assert len(rollout_issues(fake)) == 1
+
+    # A restart after posting the notice, before saving the state, doesn't post it again
+    fake2 = FakeGitHub()
+    (tmp_path / "2").mkdir()
+    state2 = pending_rollout(tmp_path / "2", fake2)
+    helm_release(kube)
+    fake2.replace("GET", f"{R}/issues/5/comments", [comment(
+        80, ORCHESTRATOR, "2026-12-22T12:10:00Z",
+        f"<!-- claude-orchestrator: merge rollout-ok {MERGE_SHA[:12]} -->\nThe orchestration server rolled out", "Bot")])
+    third, _ = restarted(fake2, state2, NOW + 10 * 60, kube=kube)
+    third.advance_merges()
+    assert not rollout_notices(fake2) and not rollout_issues(fake2)
+    assert third.state.merges[f"{REPO}#5"]["rollout"]["status"] == "ok"
+
+    # And one after raising the issue, before saving the state, finds it rather than raising another
+    fake3 = FakeGitHub()
+    (tmp_path / "3").mkdir()
+    state3 = pending_rollout(tmp_path / "3", fake3)
+    # Found by listing the issues since the merge, not by the search API, which indexes them with a delay, nor by
+    # its label, which is added after it is opened
+    fake3.replace("GET", f"{R}/issues?state=all&since=2026-12-22T12%3A00%3A00Z&sort=created&direction=desc&per_page=100",
+                  [{"number": 9, "html_url": f"https://github.com/{REPO}/issues/9",
+                    "title": "Verify the Claude orchestrator's rollout after merging #5",
+                    "body": f"...\n<!-- claude-rollout-check: {REPO}#5 -->\n"}])
+    fourth, _ = restarted(fake3, state3, NOW + 91 * 60, version="0.19.0", kube=kube)
+    fourth.advance_merges()
+    assert not rollout_issues(fake3)
+    assert fourth.state.merges[f"{REPO}#5"]["rollout_issue"] == f"https://github.com/{REPO}/issues/9"
+
+
+def test_a_merge_already_made_before_a_restart_carries_on_and_checks_the_helm_release_since_then(tmp_path):
+    fake = FakeGitHub()
+    state = State(str(tmp_path / "state.json"))
+    approved_pull(fake, closes=())
+    runs_on(fake, SHA, [])
+    fake.replace("GET", f"{R}/pulls/5/files", [{"filename": f} for f in SELF_FILES])
+    fake.replace("GET", f"{R}/contents/images/claude-orchestrator/VERSION",
+                 {"content": base64.b64encode(b"0.20.0\n").decode()})
+    variables(fake)
+    old = Orchestrator(self_config(SELF_PATHS), lambda repo: fake.client(), state, Clock(NOW),
+                       sleep=lambda seconds: None, version="0.19.0")
+    old.poll()
+    m = old.state.merges[f"{REPO}#5"]
+    # Replaced after the merge went through, before it saved that: the state file has it about to merge
+    m["phase"] = "merge"
+    old.expect_rollout(fake.client(), m)
+    old.state.save()
+    fake.replace("PUT", f"{R}/pulls/5/merge", {"message": "Pull Request is not mergeable"}, status=405)
+    fake.replace("GET", f"{R}/pulls/5", {**fake.routes[("GET", f"{R}/pulls/5")][0][1], "state": "closed",
+                                         "merged": True, "merge_commit_sha": MERGE_SHA})
+    fake.replace("GET", f"{R}/compare/{SHA}...main", {"ahead_by": 0, "files": [], "commits": []})
+    kube = FakeKube()
+    # Released before the merge: the new server mustn't take it as this merge's
+    helm_release(kube, deployed="2026-12-22T11:00:00Z")
+    new, clock = restarted(fake, state, NOW + 5 * 60, kube=kube)
+    new.advance_merges()
+    m = new.state.merges[f"{REPO}#5"]
+    assert m["phase"] == "watch" and m["merge_sha"] == MERGE_SHA and m["rollout"]["status"] == "pending"
+    assert not [b for b in fake.comments() if "can't be merged yet" in b]
+    clock.now = NOW + 16 * 60
+    new.advance_merges()
+    assert not rollout_notices(fake)
+    [created] = rollout_issues(fake)
+    assert "before the merge" in created["body"].split("These passed")[0]
+
+
+def test_a_merge_already_made_before_a_restart_counts_from_when_it_really_merged(tmp_path):
+    fake = FakeGitHub()
+    state = State(str(tmp_path / "state.json"))
+    approved_pull(fake, closes=())
+    runs_on(fake, SHA, [])
+    fake.replace("GET", f"{R}/pulls/5/files", [{"filename": f} for f in SELF_FILES])
+    fake.replace("GET", f"{R}/contents/images/claude-orchestrator/VERSION",
+                 {"content": base64.b64encode(b"0.20.0\n").decode()})
+    variables(fake)
+    old = Orchestrator(self_config(SELF_PATHS), lambda repo: fake.client(), state, Clock(NOW),
+                       sleep=lambda seconds: None, version="0.19.0")
+    old.poll()
+    m = old.state.merges[f"{REPO}#5"]
+    m["phase"] = "merge"
+    old.expect_rollout(fake.client(), m)
+    old.state.save()
+    # It merged at 12:01, Flux released the chart at 12:03, and the new server started at 12:04, before its retry
+    fake.replace("PUT", f"{R}/pulls/5/merge", {"message": "Pull Request is not mergeable"}, status=405)
+    fake.replace("GET", f"{R}/pulls/5", {**fake.routes[("GET", f"{R}/pulls/5")][0][1], "state": "closed",
+                                         "merged": True, "merge_commit_sha": MERGE_SHA,
+                                         "merged_at": "2026-12-22T12:01:00Z"})
+    kube = FakeKube()
+    helm_release(kube, deployed="2026-12-22T12:03:00Z")
+    runs_on(fake, MERGE_SHA, [run(300, name="CD", event="push", workflow_id=3)])
+    new, clock = restarted(fake, state, NOW + 4 * 60, kube=kube)
+    clock.now = NOW + 5 * 60
+    new.advance_merges()
+    m = new.state.merges[f"{REPO}#5"]
+    assert m["merged_at"] == NOW + 60
+    assert (m["rollout"]["since"], m["rollout"]["deadline"]) == (NOW + 60, NOW + 60 + 90 * 60)
+    [notice] = rollout_notices(fake)
+    assert "rolled out 0.20.0" in notice and not rollout_issues(fake)
+
+
+def test_a_pending_rollout_isnt_checked_until_its_merge_is_recorded(tmp_path):
+    fake = FakeGitHub()
+    o = self_merge(fake, SELF_FILES, SELF_PATHS, "self", state=State(str(tmp_path / "s.json")))
+    m = o.state.merges[f"{REPO}#5"]
+    del m["merged_at"]
+    o.clock.now = NOW + 200 * 60
+    o.advance_merges()
+    assert not rollout_issues(fake) and m["rollout"]["status"] == "pending"
+
+
+def test_a_repository_without_the_version_file_checks_the_helm_release_and_merges_only(tmp_path):
+    fake = FakeGitHub()
+    kube = FakeKube()
+    helm_release(kube)
+    o = self_merge(fake, SELF_FILES, SELF_PATHS, "self", released=None, kube=kube,
+                   state=State(str(tmp_path / "s.json")))
+    assert o.state.merges[f"{REPO}#5"]["rollout"]["version"] == ""
+    [notice] = rollout_notices(fake)
+    assert "The orchestration server rolled out, 0 merges resumed" in notice
+
+
+def test_a_dry_run_records_no_rollout():
+    fake = FakeGitHub()
+    approved_pull(fake, closes=())
+    runs_on(fake, SHA, [])
+    fake.replace("GET", f"{R}/pulls/5/files", [{"filename": f} for f in SELF_FILES])
+    variables(fake)
+    config = parse({"repositories": [{"repo": REPO, "namespace": "ns", "merge": True, "selfPaths": SELF_PATHS}],
+                    "dryRun": True, "settlePolls": 0})
+    o = Orchestrator(config, lambda repo: fake.client(), State(None), Clock(NOW), sleep=lambda seconds: None)
+    o.poll()
+    o.advance_merges()
+    assert "rollout" not in o.state.merges[f"{REPO}#5"]
+
+
+@pytest.mark.parametrize("bad", [
+    {"rolloutCheck": "both"},
+    {"rolloutTimeoutMinutes": 0},
+    {"rolloutTimeoutMinutes": "30"},
+    {"rolloutHelmRelease": "Not_A_Name"},
+    {"repositories": [{"repo": REPO, "namespace": "ns", "selfVersionFile": "../VERSION"}]},
+    {"repositories": [{"repo": REPO, "namespace": "ns", "selfVersionFile": ""}]},
+])
+def test_config_rejects_bad_rollout_values(bad):
+    data = {"repositories": [{"repo": REPO, "namespace": "ns"}], **bad}
+    with pytest.raises(ValueError):
+        parse(data)
+
+
+def test_rollout_config_defaults():
+    c = parse({"repositories": [{"repo": REPO, "namespace": "ns"}]})
+    assert (c.rollout_check, c.rollout_timeout_minutes, c.rollout_helm_release) == ("self", 90, "claude-orchestrator")
+    assert c.repositories[0].self_version_file == "images/claude-orchestrator/VERSION"
+    c = parse({"repositories": [{"repo": REPO, "namespace": "ns", "selfVersionFile": "/VERSION"}],
+               "rolloutCheck": "agent", "rolloutHelmRelease": ""})
+    assert (c.rollout_check, c.rollout_helm_release, c.repositories[0].self_version_file) == ("agent", "", "VERSION")
 
 
 @pytest.mark.parametrize("bad", [

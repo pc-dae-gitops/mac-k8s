@@ -1,0 +1,41 @@
+{{- $config := .Values.config | default dict -}}
+{{- $check := $config.rolloutCheck | default "self" -}}
+{{- $release := "claude-orchestrator" -}}
+{{- if hasKey $config "rolloutHelmRelease" -}}
+{{- $release = $config.rolloutHelmRelease | default "" -}}
+{{- end -}}
+{{- if not (has $check (list "self" "agent")) -}}
+{{- fail (printf "config.rolloutCheck must be self or agent, not %v" $check) -}}
+{{- end -}}
+{{- if and (eq $check "self") $release }}
+# The self rollout check after a self-merge, issue #253: reads its own HelmRelease's Ready condition, in its own
+# namespace, get only, and only that one by name
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "claude-orchestrator.name" . }}-rollout
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "claude-orchestrator.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["helm.toolkit.fluxcd.io"]
+    resources: ["helmreleases"]
+    resourceNames: [{{ $release | quote }}]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "claude-orchestrator.name" . }}-rollout
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "claude-orchestrator.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "claude-orchestrator.name" . }}-rollout
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "claude-orchestrator.name" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

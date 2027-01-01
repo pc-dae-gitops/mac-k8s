@@ -115,6 +115,16 @@ config:
       failedRerun: true
       stillFiring: true
   mergeWatchMinutes: 60
+  # After merging a pull request that touches a repository's selfPaths, the server's own release, issue #253. self: the
+  # server records the version the merge releases, its selfVersionFile at the merge commit, and the new server checks
+  # itself, its own version, its HelmRelease rolloutHelmRelease is Ready, read with a Role that gets only it, and that
+  # it resumed the merges in progress, then posts a notice on the pull request. It raises an issue for the agent only
+  # when a check fails, or the version hasn't rolled out rolloutTimeoutMinutes after the merge, which allows for CD and
+  # Flux image automation raising the pinned imageTag. agent: an issue asks the agent to check it after every such
+  # merge, as before. rolloutHelmRelease "" skips the HelmRelease check, and the Role
+  rolloutCheck: self
+  rolloutTimeoutMinutes: 90
+  rolloutHelmRelease: claude-orchestrator
   sessionAudience: claude-session-store
   # The arc-runners chart's agent-session sends sessions of up to 50MB uncompressed, CLAUDE_AGENT_SESSION_MAX_MB
   maxSessionMB: 64
@@ -128,8 +138,10 @@ config:
   #     merge: false
   # selfPaths lists the repository's path prefixes that make up this server's own release, e.g. the configuration
   # repository's apps.yaml that pins its imageTag. After merging a pull request that touches one, and watching its runs
-  # on the default branch, the server raises an issue asking the agent to check the new server rolled out and works,
-  # issue #165, for example selfPaths: [local-cluster/apps/claude-orchestrator/]
+  # on the default branch, the server checks the new server rolled out, see rolloutCheck, issue #253, for example
+  # selfPaths: [local-cluster/apps/claude-orchestrator/, images/claude-orchestrator/]. selfVersionFile, by default
+  # images/claude-orchestrator/VERSION, is the file, read at the merge commit, whose text is the version the merge
+  # releases. A repository without it, e.g. a configuration repository, has only the HelmRelease and merges checked
   # versionFiles lists glob patterns, where * also matches /, of the repository's image version files, by default
   # [VERSION, "*/VERSION"]. Before merging, a pull request that changes one its base branch has also changed since its
   # merge base isn't merged, as its version checks ran against a stale base, and the agent is asked to rebase it and

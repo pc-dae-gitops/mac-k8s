@@ -124,9 +124,12 @@ def main(argv=None) -> int:
             clients[repo.lower()] = GitHub(config.github_api, lambda: auth.token(repo))
         return clients[repo.lower()]
 
+    # kube and the namespace read its own HelmRelease, for the self rollout check after a self-merge, issue #253
     orchestrator = Orchestrator(config, client, State(os.path.join(config.data_dir, "state.json")),
-                                activities=activities)
+                                activities=activities, kube=kube, namespace=own_namespace())
     orchestrator.recorder = recorder
+    log.info("version %s, checking its own rollout after a self-merge with %s", orchestrator.version or "unknown",
+             "an agent" if config.rollout_check == "agent" else "itself")
     state = orchestrator.state
     holder["state"] = state
     if recorder is not None:
