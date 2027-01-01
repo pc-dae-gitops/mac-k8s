@@ -617,6 +617,38 @@ class AlertIssuesTest(unittest.TestCase):
         self.assertEqual(ai.alert_key("grafana", labels, "aaaa000000000001"), "aaaa000000000001")
         self.assertEqual(ai.alert_key("alertmanager", labels, "1a2b3c4d5e6f7a8b"), "1a2b3c4d5e6f7a8b")
 
+    def test_alert_key_ignores_the_entitys_state(self):
+        # New Relic copies the entity's tags into the labels, some of which change between incidents of the same alert
+        # on the same pod, issue #247
+        labels = {"alertname": "KubeContainerMemoryHigh", "cluster": "c", "k8s.podName": "api-5fb8cfff4-jlclc",
+                  "k8s.containerName": "api", "k8s.nodeName": "n", "accountId": "1", "nr.alerts.conditionId": "7"}
+        key = ai.alert_key("newrelic", labels, "fp-1")
+        state = {"k8s.containerId": "7dc50e32", "k8s.containerImage": "voters-api:1.3.1", "k8s.status": "Running",
+                 "container.state": "Running", "k8s.reason": "OOMKilled", "reason": "OOMKilled",
+                 "newrelic.agentVersion": "1.80.4", "newrelic.integrationVersion": "4.8.0",
+                 "pod-template-hash": "5fb8cfff4", "controller-revision-hash": "abc", "pod-template-generation": "2",
+                 "controller-uid": "u-1", "batch.kubernetes.io/controller-uid": "u-1"}
+        first = ai.alert_key("newrelic", {**labels, **state}, "fp-1")
+        self.assertEqual(key, first)
+        changed = {k: v + "-2" for k, v in state.items()}
+        self.assertEqual(first, ai.alert_key("newrelic", {**labels, **changed}, "fp-2"))
+        # Identifying labels that look alike are kept
+        for change in ({"accountId": "2"}, {"nr.alerts.conditionId": "8"}, {"k8s.replicasetName": "api-1"},
+                       {"k8s.statefulsetName": "db"}, {"k8s.podName": "api-69488d7975-f9ch2"},
+                       {"label.app.kubernetes.io/version": "1.3.2"}, {"k8s.deployment.version": "2"},
+                       {"label.config-hash": "b"}, {"k8s.deployment.generation": "3"}):
+            self.assertNotEqual(key, ai.alert_key("newrelic", {**labels, **change}, "fp-1"), change)
+
+    def test_newrelic_alert_refiring_after_a_container_restart_reopens(self):
+        firing = self.newrelic("newrelic-node-firing.json")
+        firing["client_payload"]["alerts"][0]["labels"].update({"k8s.containerId": "aaa", "k8s.status": "Running"})
+        self.reopening(firing)
+        self.stub.add_status(100)
+        self.reopening(self.newrelic("newrelic-node-resolved.json"))
+        refiring = self.newrelic("newrelic-node-refiring.json")
+        refiring["client_payload"]["alerts"][0]["labels"].update({"k8s.containerId": "bbb", "k8s.status": "Pending"})
+        self.assertEqual([a[0] for a in self.reopening(refiring)], ["reopened"])
+
     def test_alerts_differing_in_an_unlisted_label_dont_share_an_issue(self):
         self.reopening(self.newrelic("newrelic-node-firing.json"))
         self.stub.add_status(100)
