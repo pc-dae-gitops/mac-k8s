@@ -12,7 +12,8 @@
 # own branches, and a branch it rebased on the default branch only with a lease, against a local origin, then requests
 # the pull request's human reviewers' reviews again, issue #202. Tests mcp-config, which writes the agent's MCP configuration, and starts the image's mcp-grafana with it to
 # check it lists the query tools and no write tools, and that action.yml passes it to Claude Code inline, issue #216.
-# Tests mcp-config's New Relic server, issue #226: only with CLAUDE_AGENT_NEWRELIC_MCP=true, the key never in the file, its headersHelper, newrelic-mcp-headers,
+# Tests mcp-config's orchestrator server, issue #259: only when the server answers /mcp, the token never in the file,
+# its headersHelper, orchestrator-mcp-headers. Tests mcp-config's New Relic server, issue #226: only with CLAUDE_AGENT_NEWRELIC_MCP=true, the key never in the file, its headersHelper, newrelic-mcp-headers,
 # and only the read tools' tags, observability-line, "This run"'s Observability line, and nr-query, which runs NRQL,
 # against a stub NerdGraph, never printing the key or putting it on curl's command line. Runs action.yml's prompt step for new issues, the agent App's with
 # the label or without, and checks which get the new-issue prompt, that the agents' issues are implemented without
@@ -767,17 +768,30 @@ for rule in \
     "handing an alert to a human is the last resort" \
     "recover it with \`cluster-action\`" \
     "Do this even when \`cluster-action\` has cleared the symptom" \
-    "When \`cluster-action\` refuses for its rate limit, HTTP 429, don't hand the problem to a human for that" \
-    "at the time its message says to try again after" \
+    "A rate limit's refusal, 429, has a time to try again after: don't hand the problem to a human for that" \
+    "its MCP tool \`cluster_action\`" \
+    "does the same" \
     "Before you ask a human to change the cluster, look for a way to make the same change through Git" \
     "raise an issue, with \`raise-issue\`, on the repository that could automate that kind of step" \
-    "with \`delete-custom-resources\` first" \
-    "\`delete-orphaned\` a PushSecret or Job that a HelmRelease or Kustomization that no longer exists left behind" \
-    "until each one is \`already gone\`, then run \`uninstall-without-hooks\`" \
     "\`push-branch --rebased\` then requests a review again from each human who reviewed it" \
     "from the orchestration server's alert context bundle" \
     "Don't gather those again: fetch more only where the bundle isn't enough"; do
     grep -qF -- "${rule}" <<< "${policy}" || fail "agent-policy.md no longer says: ${rule}"
+done
+
+echo "--- the orchestration server's cluster_action description, issue #259"
+# The recovery actions' guidance moved from the policy to the MCP tool's description, released with the server
+description="$(sed -n '/^CLUSTER_ACTION = """/,/"""$/p' "${ROOT_DIR}/images/claude-orchestrator/claude_orchestrator/tools.py" |
+    sed 's/\\$//' | tr -s ' \n' ' ')"
+for rule in \
+    "don't hand the problem to a human for that" \
+    "has retryAfter" \
+    "if any remain, run delete-custom-resources first" \
+    "Repeat a minute apart until each is \"already gone\", then uninstall-without-hooks" \
+    "delete-orphaned: a PushSecret or Job a HelmRelease or Kustomization that no longer exists left behind" \
+    "Never suspend to silence an alert" \
+    "Don't repeat an action that didn't fix it"; do
+    grep -qF -- "${rule}" <<< "${description}" || fail "cluster_action's description no longer says: ${rule}"
 done
 
 echo "--- agent-policy.md: the issue and pull request life cycle, issue #235"
@@ -1166,6 +1180,7 @@ MCP="${AGENT}/mcp-config"
 cfg="${work}/mcp/mcp.json"
 unset CLAUDE_AGENT_GRAFANA_URL GRAFANA_SERVICE_ACCOUNT_TOKEN CLAUDE_AGENT_GRAFANA_CA_FILE MCP_GRAFANA
 unset CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID CLAUDE_AGENT_NEWRELIC_REGION NEW_RELIC_API_KEY NR_QUERY_ENDPOINT CLAUDE_AGENT_NEWRELIC_MCP
+unset CLAUDE_AGENT_SESSION_STORE_URL CLAUDE_AGENT_SESSION_TOKEN_FILE CLAUDE_AGENT_ORCHESTRATOR_MCP
 mkdir -p "${work}/mcp"
 echo '{}' > "${cfg}"
 got="$("${MCP}" "${cfg}" 2> "${work}/err")" || fail "mcp-config: failed without CLAUDE_AGENT_GRAFANA_URL"
@@ -1337,6 +1352,78 @@ done
 got="$(CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID='' "${MCP}" "${cfg}" 2> "${work}/err")" || fail "mcp-config: failed without an account"
 [[ -z "${got}" && ! -e "${cfg}" && ! -s "${work}/err" ]] ||
     fail "mcp-config: configured or warned about New Relic without an account, it is optional"
+
+echo "--- mcp-config's orchestrator server, issue #259"
+# A stub orchestration server: answers POST /mcp with the status in $ORCH/status, as the server does without a token,
+# 401, or an older one without the MCP server, 404. bin/ci-claude-orchestrator.sh runs it against the real server
+ORCH="${work}/orchestrator"
+mkdir -p "${ORCH}"
+cat > "${work}/orchestrator.py" <<'PY'
+import http.server, os, sys
+d = sys.argv[1]
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        with open(os.path.join(d, "log"), "a") as log:
+            log.write(f"{self.path} {self.headers.get('Authorization', 'none')}\n")
+        status = int(open(os.path.join(d, "status")).read()) if self.path == "/mcp" else 404
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+open(os.path.join(d, "port"), "w").write(str(server.server_port))
+server.serve_forever()
+PY
+python3 -I "${work}/orchestrator.py" "${ORCH}" &
+orch_pid=$!
+for _ in $(seq 50); do [[ -s "${ORCH}/port" ]] && break; sleep 0.1; done
+ORCH_URL="http://127.0.0.1:$(cat "${ORCH}/port")/"
+printf 'a-runner-token\n' > "${work}/runner-token"
+echo 401 > "${ORCH}/status"
+function orch_config() {
+    env -u CLAUDE_AGENT_NEWRELIC_ACCOUNT_ID CLAUDE_AGENT_SESSION_STORE_URL="${ORCH_URL}" \
+        CLAUDE_AGENT_SESSION_TOKEN_FILE="${work}/runner-token" "$@" "${MCP}" "${cfg}"
+}
+got="$(orch_config env 2> "${work}/err")" || fail "mcp-config: failed with the orchestration server"
+[[ "${got}" == "${cfg}" ]] || fail "mcp-config: printed ${got} with the orchestration server, not the configuration's path"
+jq -e --arg url "${ORCH_URL%/}/mcp" --arg helper "bash ${AGENT}/orchestrator-mcp-headers" '
+    (.mcpServers | keys) == ["orchestrator"] and
+    .mcpServers.orchestrator == {type: "http", url: $url, headersHelper: $helper}' "${cfg}" > /dev/null ||
+    fail "mcp-config: unexpected orchestrator configuration: $(cat "${cfg}")"
+grep -qF "a-runner-token" "${cfg}" && fail "mcp-config: wrote the runner's token to the configuration"
+grep -q "Bearer" "${ORCH}/log" && fail "mcp-config: sent the token when it checked for the MCP server"
+# The helper, run as Claude Code runs it, in a shell
+helper="$(jq -r .mcpServers.orchestrator.headersHelper "${cfg}")"
+got="$(CLAUDE_AGENT_SESSION_TOKEN_FILE="${work}/runner-token" bash -c "${helper}")" ||
+    fail "orchestrator-mcp-headers: failed with the token file"
+[[ "${got}" == '{"Authorization":"Bearer a-runner-token"}' ]] || fail "orchestrator-mcp-headers: printed ${got}"
+for file in "" "${work}/no-such-token"; do
+    CLAUDE_AGENT_SESSION_TOKEN_FILE="${file}" bash -c "${helper}" > "${work}/out" 2> /dev/null &&
+        fail "orchestrator-mcp-headers: succeeded with the token file '${file}'"
+    [[ -s "${work}/out" ]] && fail "orchestrator-mcp-headers: printed headers without a token"
+done
+# An older server, without the MCP server: none, a notice, not a warning
+echo 404 > "${ORCH}/status"
+got="$(orch_config env 2> "${work}/err")" || fail "mcp-config: failed with an older orchestration server"
+[[ -z "${got}" && ! -e "${cfg}" ]] || fail "mcp-config: configured an orchestration server without an MCP server"
+grep -q "::notice::.*has no MCP server" "${work}/err" || fail "mcp-config: didn't say the server has no MCP server"
+echo 401 > "${ORCH}/status"
+# Turned off, or no token file, or not an http(s) URL: none
+got="$(orch_config env CLAUDE_AGENT_ORCHESTRATOR_MCP=false 2> "${work}/err")" || fail "mcp-config: failed turned off"
+[[ -z "${got}" && ! -e "${cfg}" && ! -s "${work}/err" ]] || fail "mcp-config: configured the orchestrator turned off"
+got="$(orch_config env CLAUDE_AGENT_SESSION_TOKEN_FILE= 2> "${work}/err")" || fail "mcp-config: failed without a token file"
+[[ -z "${got}" && ! -e "${cfg}" ]] || fail "mcp-config: configured the orchestrator without a token file"
+got="$(orch_config env CLAUDE_AGENT_SESSION_STORE_URL=not-a-url 2> "${work}/err")" || fail "mcp-config: failed with a bad URL"
+[[ -z "${got}" && ! -e "${cfg}" ]] || fail "mcp-config: configured the orchestrator at not-a-url"
+grep -q "isn't an http(s) URL" "${work}/err" || fail "mcp-config: didn't warn not-a-url isn't an http(s) URL"
+# With New Relic too: both
+got="$(env CLAUDE_AGENT_SESSION_STORE_URL="${ORCH_URL}" CLAUDE_AGENT_SESSION_TOKEN_FILE="${work}/runner-token" \
+    "${MCP}" "${cfg}" 2> "${work}/err")" || fail "mcp-config: failed with New Relic and the orchestrator"
+jq -e '(.mcpServers | keys) == ["newrelic", "orchestrator"]' "${cfg}" > /dev/null ||
+    fail "mcp-config: New Relic and the orchestrator don't give both servers: $(cat "${cfg}")"
+kill "${orch_pid}" 2> /dev/null || true
 
 echo "--- observability-line"
 "${MCP}" "${cfg}" > /dev/null

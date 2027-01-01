@@ -14,6 +14,8 @@ what the agent read, so their contents are never logged.
                                              activities.py, issue #204
   GET  /v1/activities[?format=text]          the activities the scheduler knows: running, queued, paused and
   GET  /v1/activities/<owner>/<repo>/<number>  recently done, for humans and agents, no token, see activities.py
+  POST /mcp                                  the MCP server's tools for the agent, issue #259, authorised as the
+                                             actions are, for the repository the token maps to, see mcp_server.py
 """
 
 import hashlib
@@ -211,7 +213,10 @@ MAX_ACTION_BYTES = 16 * 1024
 MAX_EVENT_BYTES = 4 * 1024
 
 
-def make_handler(config: Config, store: SessionStore, reviewer: TokenReviewer, actions=None, events=None):
+MAX_MCP_BYTES = 64 * 1024
+
+
+def make_handler(config: Config, store: SessionStore, reviewer: TokenReviewer, actions=None, events=None, mcp=None):
     max_bytes = config.max_session_mb * 1024 * 1024
 
     class Handler(BaseHTTPRequestHandler):
@@ -273,7 +278,57 @@ def make_handler(config: Config, store: SessionStore, reviewer: TokenReviewer, a
                 return None
             return owner, repo, number
 
+        def _mcp(self):
+            """The MCP server, issue #259: the token is checked here, before the SDK sees the request, and maps to
+            the one repository its tools act for."""
+            if mcp is None:
+                self._reply(404, "the MCP server isn't on on this server")
+                return
+            auth = self.headers.get("Authorization", "")
+            identity = reviewer.review(auth[7:].strip()) if auth.startswith("Bearer ") and len(auth) >= 8 else None
+            target = config.repository_for(*identity) if identity else None
+            if not target:
+                # Without a token, INFO: mcp-config asks that way on every run, to tell this server has an MCP server
+                log.log(logging.WARNING if auth else logging.INFO, "refused %s %s for %s", self.command,
+                        self.path.split("?", 1)[0], ":".join(identity) if identity else
+                        "an invalid token" if auth else "no token")
+                self.close_connection = True
+                if identity:
+                    self._reply(403, "this token's namespace and ServiceAccount don't serve a repository")
+                else:
+                    self._reply(401, "a runner's valid token for the session store's audience is required")
+                return
+            body = b""
+            if self.command == "POST":
+                try:
+                    length = int(self.headers.get("Content-Length", ""))
+                except ValueError:
+                    self.close_connection = True
+                    self._reply(411, "Content-Length is required")
+                    return
+                if length <= 0 or length > MAX_MCP_BYTES:
+                    self.close_connection = True
+                    self._reply(400 if length <= 0 else 413, "the body must be a JSON-RPC message of at most 64KB")
+                    return
+                body = self.rfile.read(length)
+            status, headers, data = mcp.handle(self.command, self.path, list(self.headers.items()), body, target)
+            self.send_response(status)
+            for k, v in headers:
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_DELETE(self):  # noqa: N802
+            if self.path.split("?", 1)[0] == "/mcp":
+                self._mcp()
+                return
+            self._reply(405, "method not allowed")
+
         def do_GET(self):  # noqa: N802
+            if self.path.split("?", 1)[0] == "/mcp":
+                self._mcp()
+                return
             if self.path == "/healthz":
                 self._reply(200, "ok")
                 return
@@ -303,6 +358,9 @@ def make_handler(config: Config, store: SessionStore, reviewer: TokenReviewer, a
                 _remove(path)
 
         def do_POST(self):  # noqa: N802
+            if self.path.split("?", 1)[0] == "/mcp":
+                self._mcp()
+                return
             if self.path.startswith("/v1/events/"):
                 self._event()
                 return
@@ -439,8 +497,8 @@ def make_handler(config: Config, store: SessionStore, reviewer: TokenReviewer, a
 
 
 def serve(config: Config, store: SessionStore, reviewer: TokenReviewer, port: Optional[int] = None, actions=None,
-          events=None):
+          events=None, mcp=None):
     server = ThreadingHTTPServer(("", config.listen_port if port is None else port),
-                                 make_handler(config, store, reviewer, actions, events))
+                                 make_handler(config, store, reviewer, actions, events, mcp))
     server.daemon_threads = True
     return server

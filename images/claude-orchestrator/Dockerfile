@@ -12,7 +12,8 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-compile -r requirements.txt
 COPY claude_orchestrator ./claude_orchestrator
-# The server's own version, which it checks against the one a self-merge releases, issue #253
+# The server's own version, which it checks against the one a self-merge releases, issue #253, and the
+# version the MCP server reports, issue #259
 COPY VERSION ./VERSION
 
 RUN useradd --uid 10001 --user-group --no-create-home --home-dir /nonexistent orchestrator \

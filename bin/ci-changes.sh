@@ -34,7 +34,8 @@
 # kind includes the kind-storage chart's script and storage classes, which bin/kind-cluster.sh runs too.
 # claude_orchestrator is the Claude agent's orchestration server and session store, images/claude-orchestrator, its
 # chart, local-cluster/apps/claude-orchestrator, and the agent's session client, which bin/ci-claude-orchestrator.sh
-# runs against it, .github/actions/claude-agent/agent-session and cluster-action, and the test of its recovery actions'
+# runs against it, .github/actions/claude-agent/agent-session and cluster-action, and mcp-config and
+# orchestrator-mcp-headers, issue #259, and the test of its recovery actions'
 # RBAC and admission policy against a real API server, bin/test/claude-orchestrator-admission-test.sh.
 # claude_orchestrator_build is for the CD workflow, which
 # builds and pushes its image when images/claude-orchestrator or cd.yaml changes.
@@ -76,5 +77,5 @@ echo "arc_runner_build=$(changed '^(images/arc-runner/|\.github/workflows/cd\.ya
 echo "commit_status=$(check '^(local-cluster/bases/flux/alerts\.yaml$|local-cluster/templates/namespace/|local-cluster/resourcesets/apps\.yaml$|bin/secrets\.sh$|bin/lib\.sh$|bin/test/eso-template/)')"
 echo "helm_release_wait=$(check '^(local-cluster/resourcesets/apps\.yaml$|local-cluster/templates/helm-release[^/]*/|resources/flux-instance\.yaml$)')"
 echo "core_charts=$(check '^(local-cluster/core/charts/|bin/test/kind-storage-test\.sh$)')"
-echo "claude_orchestrator=$(check '^(images/claude-orchestrator/|local-cluster/apps/claude-orchestrator/|\.github/actions/claude-agent/(agent-session|cluster-action|agent-activities)$|bin/test/claude-orchestrator-admission-test\.sh$)')"
+echo "claude_orchestrator=$(check '^(images/claude-orchestrator/|local-cluster/apps/claude-orchestrator/|\.github/actions/claude-agent/(agent-session|cluster-action|agent-activities|mcp-config|orchestrator-mcp-headers)$|bin/test/claude-orchestrator-admission-test\.sh$)')"
 echo "claude_orchestrator_build=$(changed '^(images/claude-orchestrator/|\.github/workflows/cd\.yaml$)')"

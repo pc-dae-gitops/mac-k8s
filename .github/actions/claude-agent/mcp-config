@@ -34,6 +34,14 @@
 # tools change anything. The user's read-only role is the real guard rail: a User key can't be made read only by the
 # client, as a Grafana Viewer token is, so the key must be a read-only user's.
 #
+# The orchestration server's own, issue #259: its tools, cluster_action, activities, activity, issue_context,
+# recent_actions and daily_digest, at <CLAUDE_AGENT_SESSION_STORE_URL>/mcp, the same server and token as cluster-action
+# and agent-session. Its headersHelper, orchestrator-mcp-headers, reads the runner's projected token from
+# CLAUDE_AGENT_SESSION_TOKEN_FILE when Claude Code connects, it is never written to the file. Only when the server
+# answers /mcp, an older one has no MCP server and the agent uses the scripts. CLAUDE_AGENT_ORCHESTRATOR_MCP=false
+# leaves it out. Claude Code defers MCP tools, only their names and the server's instructions are in each request,
+# until the agent searches for one.
+#
 # Problems are warnings, so the agent still runs, without the server, when the stack is misconfigured.
 
 set -euo pipefail
@@ -128,7 +136,36 @@ function newrelic() {
     }'
 }
 
-for name in grafana newrelic; do
+# orchestrator: the orchestration server's configuration, or nothing when the runner has none or it has no MCP server
+function orchestrator() {
+    local url="${CLAUDE_AGENT_SESSION_STORE_URL:-}" token_file="${CLAUDE_AGENT_SESSION_TOKEN_FILE:-}"
+    [[ -n "${url}" && -n "${token_file}" && "${CLAUDE_AGENT_ORCHESTRATOR_MCP:-}" != false ]] || return 0
+    if [[ ! "${url}" =~ ^https?://[^[:space:]]+$ ]]; then
+        warn "CLAUDE_AGENT_SESSION_STORE_URL, ${url}, isn't an http(s) URL, the agent has no orchestrator MCP server"
+        return 0
+    fi
+    local helper
+    helper="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/orchestrator-mcp-headers"
+    if [[ ! -r "${helper}" ]]; then
+        warn "${helper} is missing, the agent has no orchestrator MCP server"
+        return 0
+    fi
+    # Without a token a server with the MCP server answers 401, an older one 404
+    local code
+    code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 -X POST -H 'Content-Type: application/json' \
+        --data '{}' "${url%/}/mcp" 2> /dev/null || true)"
+    if [[ "${code}" != 401 ]]; then
+        echo "::notice::the orchestration server answered ${code:-nothing} for /mcp, it has no MCP server, the agent uses cluster-action and agent-activities" >&2
+        return 0
+    fi
+    jq -n --arg url "${url%/}/mcp" --arg helper "bash $(printf '%q' "${helper}")" '{
+        type: "http",
+        url: $url,
+        headersHelper: $helper
+    }'
+}
+
+for name in grafana newrelic orchestrator; do
     server="$("${name}")"
     [[ -n "${server}" ]] || continue
     servers="$(jq -c --arg name "${name}" --argjson server "${server}" '. + {($name): $server}' <<< "${servers}")"
