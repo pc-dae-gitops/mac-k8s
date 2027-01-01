@@ -213,6 +213,39 @@ config:
       uninstall-without-hooks: [HelmRelease]
       delete-custom-resources: [HelmRelease]
       delete-orphaned: [PushSecret, Job]
+  # The alert context bundle, issue #251: before the scheduler starts the agent on an issue labelled alertLabel, the
+  # server posts a notice on it with what the agent's first tool calls would otherwise gather, from the alert's labels:
+  # the pods involved, their restarts and last termination, the namespace's events, or the node's, the involved
+  # containers' warning and error log lines, redacted, the Ready conditions of the namespace's HelmReleases and
+  # Kustomizations, and the pull requests merged recently on the repositories above and repositories here. enabled
+  # adds a read-only ClusterRole: list pods, events, HelmReleases and Kustomizations, and get pods' logs, no Secrets.
+  # Releases before 0.20.0 ignore it. See the image's README, "The alert context bundle"
+  contextBundle:
+    enabled: true
+    # Posted before the first run on an alert issue, and again before a later run once the last is this many minutes
+    # old, 0 for only before the first run
+    refreshMinutes: 30
+    # Each section is cut to this many characters, 200 to 10000
+    maxSectionChars: 4000
+    # Events in the last eventsMinutes, at most maxEvents after de-duplicating them
+    eventsMinutes: 60
+    maxEvents: 25
+    # At most maxPods pods are listed, and the logs of logPods of them read: the last logLines warning and error lines
+    # of each container's last logTailLines lines, and of its previous instance when it restarted
+    maxPods: 10
+    logPods: 3
+    logLines: 20
+    logTailLines: 500
+    # Namespaces whose pods' logs it never reads
+    skipLogsNamespaces: [vault, external-secrets]
+    # The pull requests merged in the last mergesHours, at most maxMerges per repository, on the repositories above and
+    # these app repositories, owner/name. The orchestrator App must be installed on them
+    mergesHours: 24
+    maxMerges: 15
+    repositories: []
+    # This cluster's name, e.g. k8s-paul-carlton-pauls-macbook-air: an alert whose cluster, clusterName or
+    # k8s.cluster.name label names another cluster gets only the merges. "" doesn't check
+    cluster: ""
 
 # The scheduler, issue #204, which starts the agent's runs for the events the notify job sends, in priority order, when
 # the cluster has room, after CI/CD. Rendered into its own ConfigMap, claude-orchestrator-scheduler, which the server

@@ -11,7 +11,9 @@
 # get and delete on its kinds and its own admission rule, issue #242, that config.json leaves out the
 # default kinds and allowed and that every earlier release from 0.8.0 loads it, bin/ci-claude-orchestrator-compat.sh,
 # and its test, issue #183, that the chart renders giveUpIssues and LOG_FORMAT json, refuses another logFormat, and that
-# the server with LOG_FORMAT=json logs one JSON object per line, issue #252, and runs
+# the server with LOG_FORMAT=json logs one JSON object per line, issue #252, that the alert context bundle's
+# ClusterRole only reads pods, their logs, events, HelmReleases and Kustomizations and that the chart's contextBundle is
+# the server's, issue #251, and runs
 # bin/test/claude-orchestrator-admission-test.sh, which checks the RBAC and admission policy against a real API server.
 # Checks the image's version, images/claude-orchestrator/VERSION, is the
 # chart's appVersion, and, given a base commit, that a change to the image raises it, with bin/ci-arc-runner-version.sh,
@@ -171,11 +173,48 @@ echo "--- the scheduler in the chart, issue #204"
 [[ "$(yq 'select(.kind == "ClusterRole" and (.metadata.name | test("-scheduler$"))) | .rules | to_json(0)' "${work}/default.yaml")" == \
     '[{"apiGroups":[""],"resources":["nodes"],"verbs":["get","list"]},{"apiGroups":[""],"resources":["pods"],"verbs":["list"]}]' ]] ||
     fail "the scheduler's ClusterRole grants more than reading nodes and listing pods"
-[[ "$(yq ea '[select(.kind == "ClusterRole")] | length' "${work}/default.yaml")" == 2 ]] ||
-    fail "the chart renders a ClusterRole other than the TokenReview and scheduler ones by default"
+[[ "$(yq ea '[select(.kind == "ClusterRole")] | length' "${work}/default.yaml")" == 3 ]] ||
+    fail "the chart renders a ClusterRole other than the TokenReview, scheduler and context bundle ones by default"
 [[ "$(helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator --set scheduler.readCluster=false |
-    yq ea '[select(.kind == "ClusterRole" or .kind == "ClusterRoleBinding")] | length')" == 2 ]] ||
+    yq ea '[select((.kind == "ClusterRole" or .kind == "ClusterRoleBinding") and (.metadata.name | test("-scheduler$")))] | length')" == 0 ]] ||
     fail "scheduler.readCluster=false still renders the scheduler's ClusterRole"
+
+echo "--- the alert context bundle in the chart, issue #251"
+# Its ClusterRole only lists pods, events, HelmReleases and Kustomizations and reads pods' logs, only when enabled
+[[ "$(yq 'select(.kind == "ClusterRole" and (.metadata.name | test("-context$"))) | .rules | to_json(0)' "${work}/default.yaml")" == \
+    '[{"apiGroups":[""],"resources":["pods","events"],"verbs":["list"]},{"apiGroups":[""],"resources":["pods/log"],"verbs":["get"]},{"apiGroups":["helm.toolkit.fluxcd.io"],"resources":["helmreleases"],"verbs":["list"]},{"apiGroups":["kustomize.toolkit.fluxcd.io"],"resources":["kustomizations"],"verbs":["list"]}]' ]] ||
+    fail "the context bundle's ClusterRole grants more than listing pods, events, HelmReleases and Kustomizations and reading pods' logs"
+[[ "$(yq 'select(.kind == "ClusterRoleBinding" and (.metadata.name | test("-context$"))) | .subjects | to_json(0)' "${work}/default.yaml")" == \
+    '[{"kind":"ServiceAccount","name":"claude-orchestrator","namespace":"claude-orchestrator"}]' ]] ||
+    fail "the context bundle's ClusterRole isn't bound to the server's ServiceAccount alone"
+[[ "$(helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator --set config.contextBundle.enabled=false |
+    yq ea '[select(.metadata.name | test("-context$"))] | length')" == 0 ]] ||
+    fail "config.contextBundle.enabled=false still renders the context bundle's ClusterRole"
+# The chart's defaults are the server's, and a custom value reaches it
+yq 'select(.kind == "ConfigMap" and .metadata.name == "claude-orchestrator") | .data["config.json"]' "${work}/default.yaml" \
+    > "${work}/default-config.json"
+helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator \
+    --set 'config.contextBundle.repositories[0]=pc-dae-voters/voters' --set config.contextBundle.cluster=kind-local |
+    yq 'select(.kind == "ConfigMap" and .metadata.name == "claude-orchestrator") | .data["config.json"]' \
+    > "${work}/context-config.json"
+helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator --set config.contextBundle.logLines=-1 |
+    yq 'select(.kind == "ConfigMap" and .metadata.name == "claude-orchestrator") | .data["config.json"]' \
+    > "${work}/bad-context-config.json"
+(cd "${IMAGE_DIR}" && "${work}/venv/bin/python" -I -c '
+import sys
+sys.path.insert(0, ".")
+from claude_orchestrator import config
+from claude_orchestrator.context import BundleConfig
+assert config.load(sys.argv[1]).context_bundle == BundleConfig(), "the chart contextBundle defaults differ from the server defaults"
+b = config.load(sys.argv[2]).context_bundle
+assert (b.repositories, b.cluster) == (["pc-dae-voters/voters"], "kind-local"), b
+try:
+    config.load(sys.argv[3])
+    raise SystemExit("the server takes contextBundle.logLines -1")
+except ValueError:
+    pass
+' "${work}/default-config.json" "${work}/context-config.json" "${work}/bad-context-config.json") ||
+    fail "the chart's contextBundle isn't what the server loads, or an invalid one is taken"
 # Its rules, a ConfigMap of their own mounted as a directory, so a change reaches the server without a restart, and
 # the server loads them
 yq 'select(.kind == "ConfigMap" and .metadata.name == "claude-orchestrator-scheduler") | .data["scheduler.json"]' \

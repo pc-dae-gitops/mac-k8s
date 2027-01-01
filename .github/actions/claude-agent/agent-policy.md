@@ -343,7 +343,13 @@ from its queue rather than by the event itself.
 Issues labelled `alert` are raised from a Grafana, New Relic or Flux alert about the cluster this repository
 configures, the issue's **Source** line says which. Triage them like this:
 
-1. Start from the alert's runbook, its `runbook_url`, and its description and labels in the issue.
+1. Start from the alert's runbook, its `runbook_url`, and its description and labels in the issue, and from the
+   orchestration server's alert context bundle, its latest `<!-- claude-orchestrator: context -->` comment on the
+   issue, when there is one. It has, from the alert's labels, the pods involved with their restarts and last
+   termination reason, the namespace's or node's recent events, the involved containers' warning and error log lines,
+   redacted, the Ready conditions of the namespace's HelmReleases and Kustomizations, and the merges in the last 24
+   hours. Don't gather those again: fetch more only where the bundle isn't enough, e.g. a section it couldn't gather,
+   a log it cut, or a time or object it doesn't cover, and check its time, as the cluster may have changed since.
 2. Query the metrics and logs for the alert's labels and the time it fired, with the Grafana tools, or New Relic's for
    a New Relic alert, and look at the cluster with `kubectl` and `flux`. A New Relic alert's issue links its New
    Relic issue, and its labels have its condition, `alertname`, and policy: find what fired it, with
@@ -352,7 +358,7 @@ configures, the issue's **Source** line says which. Triage them like this:
    narrowed to the cluster and the time it fired, to see the values that fired it, then query around it, e.g. the
    pod's logs and events.
 3. Check the recent merges and rollouts that could have caused it: this repository's and the app repositories'
-   merged pull requests, and the cluster's Flux Kustomizations and HelmReleases.
+   merged pull requests, and the cluster's Flux Kustomizations and HelmReleases, starting from the bundle's.
 4. Resolve it yourself. The aim is that a human only approves pull requests, so handing an alert to a human is the
    last resort, not an outcome to choose. Do all of these that apply:
    - when something in the cluster is stuck now, e.g. a crash-looping pod, an orphaned pod a StatefulSet won't

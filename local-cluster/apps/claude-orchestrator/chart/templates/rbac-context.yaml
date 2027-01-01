@@ -1,0 +1,39 @@
+{{- if (.Values.config.contextBundle | default dict).enabled }}
+# The alert context bundle, issue #251: the pods involved in an alert, their logs and the namespace's events, and the
+# Ready conditions of the HelmReleases and Kustomizations. Read only, no Secrets, ConfigMaps or other kinds, and no get
+# on anything but a pod's log
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Release.Namespace }}-{{ include "claude-orchestrator.name" . }}-context
+  labels:
+    {{- include "claude-orchestrator.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "events"]
+    verbs: ["list"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: ["helm.toolkit.fluxcd.io"]
+    resources: ["helmreleases"]
+    verbs: ["list"]
+  - apiGroups: ["kustomize.toolkit.fluxcd.io"]
+    resources: ["kustomizations"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Release.Namespace }}-{{ include "claude-orchestrator.name" . }}-context
+  labels:
+    {{- include "claude-orchestrator.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ .Release.Namespace }}-{{ include "claude-orchestrator.name" . }}-context
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "claude-orchestrator.name" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

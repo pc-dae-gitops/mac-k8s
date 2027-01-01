@@ -31,9 +31,10 @@
 # comment gets a review and with which model, reviewer-model's requested model, submit-review's record that it posted,
 # action.yml's review file permission, and claude-reviewer.yaml's cancel on approval, and that the merge job's
 # wait-pr-checks, new-comments and the agent's authorise leave the reviewer's runs and requests alone. Checks
-# agent-policy.md lets the agent close and reopen issues and pull requests, but never merge or approve.
+# agent-policy.md lets the agent close and reopen issues and pull requests, but never merge or approve, and that its
+# alert triage starts from the orchestrator's alert context bundle, issue #251.
 # Usage: bin/ci-claude-actions.sh
-# Version: 2.17
+# Version: 2.18
 
 set -euo pipefail
 
@@ -759,7 +760,7 @@ else
         fail "action.yml: Run Claude doesn't get restrict_untrusted_prs from pr-trust, defaulting to true"
 fi
 
-echo "--- agent-policy.md: self healing, issues #143 and #163"
+echo "--- agent-policy.md: self healing, issues #143 and #163, and the alert context bundle, issue #251"
 # Humans only approve pull requests: the policy must keep telling the agent to heal alerts itself and hand over last
 policy="$(tr -s ' \n' ' ' < "${AGENT}/agent-policy.md")"
 for rule in \
@@ -773,7 +774,9 @@ for rule in \
     "with \`delete-custom-resources\` first" \
     "\`delete-orphaned\` a PushSecret or Job that a HelmRelease or Kustomization that no longer exists left behind" \
     "until each one is \`already gone\`, then run \`uninstall-without-hooks\`" \
-    "\`push-branch --rebased\` then requests a review again from each human who reviewed it"; do
+    "\`push-branch --rebased\` then requests a review again from each human who reviewed it" \
+    "from the orchestration server's alert context bundle" \
+    "Don't gather those again: fetch more only where the bundle isn't enough"; do
     grep -qF -- "${rule}" <<< "${policy}" || fail "agent-policy.md no longer says: ${rule}"
 done
 

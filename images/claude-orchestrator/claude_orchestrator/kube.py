@@ -1,4 +1,5 @@
-"""A small Kubernetes API client, for the recovery actions, issue #136: GET, a JSON merge PATCH and DELETE, with the
+"""A small Kubernetes API client, for the recovery actions, issue #136: GET, a plain text GET for pods' logs, issue
+#251, a JSON merge PATCH and DELETE, with the
 server's own ServiceAccount token, read afresh each request as the kubelet rotates it.
 
 The transport is a function, so the tests use a fake API server instead of a cluster.
@@ -13,6 +14,8 @@ import urllib.request
 from typing import Callable, Optional, Tuple
 
 SA_DIR = "/var/run/secrets/kubernetes.io/serviceaccount"
+# The key a plain text answer, e.g. a pod's log, comes under from the transport
+TEXT = "_text"
 
 # (method, path, body, content type) -> (status, parsed JSON body or None)
 Transport = Callable[[str, str, Optional[dict], str], Tuple[int, Optional[dict]]]
@@ -41,6 +44,9 @@ def in_cluster_transport(method: str, path: str, body: Optional[dict], content_t
     try:
         with urllib.request.urlopen(request, timeout=30, context=context) as r:
             raw = r.read()
+            if raw and "json" not in (r.headers.get("Content-Type") or "application/json"):
+                # A pod's log, issue #251, is plain text
+                return r.status, {TEXT: raw.decode("utf-8", errors="replace")}
             return r.status, json.loads(raw) if raw else None
     except urllib.error.HTTPError as e:
         raw = e.read() or b""
@@ -76,6 +82,15 @@ class Kube:
         if params:
             path += "?" + urllib.parse.urlencode(params)
         return self._call("GET", path)
+
+    def text(self, path: str, params: Optional[dict] = None) -> str:
+        """A plain text GET, e.g. a pod's log, issue #251."""
+        if params:
+            path += "?" + urllib.parse.urlencode(params)
+        data = self._call("GET", path)
+        if isinstance(data, dict) and TEXT in data:
+            return data[TEXT]
+        return json.dumps(data) if data is not None else ""
 
     def merge_patch(self, path: str, patch: dict) -> Optional[dict]:
         return self._call("PATCH", path, patch, "application/merge-patch+json")

@@ -15,12 +15,14 @@
 #   Namespace, of a custom resource that isn't a Helm release's, of a PushSecret without Flux's labels or whose
 #   deletionPolicy is Delete, and anything in a denied namespace, so the policy holds
 #   even if the server's code gets it wrong
+# - the alert context bundle's read-only RBAC, issue #251, lets it list pods, events, HelmReleases and Kustomizations
+#   and read pods' logs, and nothing more: no Secrets, ConfigMaps, watches, event creates, exec or node proxy
 # - with a config.actions.allowed of its own, issue #166, that adds a kind, a cert-manager Certificate, to delete, and
 #   turns suspend, resume and uninstall-without-hooks off, the RBAC and policy the chart renders from it let the new
 #   kind's delete through, and refuse what it turned off, delete-custom-resources' and delete-orphaned's deletes too
 # Installs envtest with bin/ci-tools.sh. Needs helm, yq, openssl and python3 with the server's code.
 # Usage: bin/test/claude-orchestrator-admission-test.sh
-# Version: 1.6
+# Version: 1.7
 
 set -euo pipefail
 
@@ -568,6 +570,20 @@ refused "reading a Secret through a PushSecret's RBAC" get secrets -n voters
 refused "deleting every pod" delete pods --all -n voters --wait=false --dry-run=server
 refused "creating a pod" run evil -n voters --image evil:1
 refused "reading a Secret" get secret creds -n voters
+# The alert context bundle's read-only RBAC, issue #251: pods' logs, events, HelmReleases and Kustomizations, and no
+# more, whatever it is bound with
+refused "listing Secrets everywhere" get secrets -A
+refused "reading a ConfigMap" get configmaps -n voters
+for check in "get pods --subresource=log -n voters" "list events -A" "list helmreleases.helm.toolkit.fluxcd.io -A" \
+    "list kustomizations.kustomize.toolkit.fluxcd.io -A" "list pods -A"; do
+    # shellcheck disable=SC2086 # the words are kubectl's arguments
+    [[ "$(as_sa auth can-i ${check} 2> /dev/null)" == yes ]] || fail "the context bundle can't ${check}"
+done
+for check in "get secrets -n voters" "list secrets -A" "get configmaps -n voters" "list configmaps -A" \
+    "create events -n voters" "watch events -n voters" "get nodes --subresource=proxy" "create pods --subresource=exec -n voters"; do
+    # shellcheck disable=SC2086 # the words are kubectl's arguments
+    [[ "$(as_sa auth can-i ${check} 2> /dev/null)" == no ]] || fail "the server's ServiceAccount can ${check}"
+done
 refused "updating a Deployment" replace -f <(k get deployment web -n voters -o yaml | sed 's/replicas: 2/replicas: 4/')
 k get pod lone -n voters > /dev/null 2>&1 || fail "the pod nothing recreates is gone"
 k get secret creds -n voters > /dev/null 2>&1 || fail "the Secret is gone"
