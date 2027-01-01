@@ -24,7 +24,9 @@
 # and that the chart's default imageTag is latest, which the configuration repositories override, issue #153.
 # Installs hadolint and kubeconform with bin/ci-tools.sh. Needs python3, helm, yq and jq.
 # Usage: bin/ci-claude-orchestrator.sh [<base commit> [<head commit>]]
-# Version: 1.12
+# Checks the self rollout check's settings reach the server, and its Role only gets the server's own HelmRelease,
+# issue #253.
+# Version: 1.13
 
 set -euo pipefail
 
@@ -67,6 +69,7 @@ config:
       merge: true
       selfPaths:
         - local-cluster/apps/claude-orchestrator/
+      selfVersionFile: images/claude-orchestrator/VERSION
       versionFiles:
         - images/*/VERSION
     - repo: pc-dae-voters/voters
@@ -106,6 +109,10 @@ assert (c.merge_wait_minutes, c.merge_give_up_minutes) == (60, 360), \
     "the chart must set mergeWaitMinutes 60 and mergeGiveUpMinutes 360, issue #165"
 assert [r.self_paths for r in c.repositories] == [["local-cluster/apps/claude-orchestrator/"], []], \
     "the repositories selfPaths must reach the server, issue #165"
+assert (c.rollout_check, c.rollout_timeout_minutes, c.rollout_helm_release) == ("self", 90, "claude-orchestrator"), \
+    "the chart must set rolloutCheck self, rolloutTimeoutMinutes 90 and rolloutHelmRelease claude-orchestrator, issue #253"
+assert [r.self_version_file for r in c.repositories] == ["images/claude-orchestrator/VERSION"] * 2, \
+    "the repositories selfVersionFile must reach the server, and default to images/claude-orchestrator/VERSION, issue #253"
 assert [r.version_files for r in c.repositories] == [["images/*/VERSION"], ["VERSION", "*/VERSION"]], \
     "the repositories versionFiles must reach the server, and default to every VERSION file, issue #182"
 assert [r.components_file for r in c.repositories] == [".github/merge-components.json", "ci/components.json"], \
@@ -172,6 +179,26 @@ version="$(tr -d '[:space:]' < "${IMAGE_DIR}/VERSION")"
     '[{"apiGroups":["authentication.k8s.io"],"resources":["tokenreviews"],"verbs":["create"]}]' ]] ||
     fail "the ClusterRole grants more than creating TokenReviews"
 
+echo "--- the self rollout check in the chart, issue #253"
+# Its Role gets only the server's own HelmRelease, in its own namespace, and only with rolloutCheck self
+[[ "$(yq 'select(.kind == "Role" and .metadata.name == "claude-orchestrator-rollout") | .metadata.namespace + " " + (.rules | to_json(0))' "${work}/default.yaml")" == \
+    'claude-orchestrator [{"apiGroups":["helm.toolkit.fluxcd.io"],"resources":["helmreleases"],"resourceNames":["claude-orchestrator"],"verbs":["get"]}]' ]] ||
+    fail "the rollout Role doesn't get only the claude-orchestrator HelmRelease in the server's namespace"
+[[ "$(yq 'select(.kind == "RoleBinding" and .metadata.name == "claude-orchestrator-rollout") | .subjects[0].name + "," + .roleRef.name' "${work}/default.yaml")" == \
+    "claude-orchestrator,claude-orchestrator-rollout" ]] || fail "the rollout RoleBinding isn't the server's"
+for setting in config.rolloutCheck=agent config.rolloutHelmRelease=; do
+    [[ "$(helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator --set "${setting}" |
+        yq ea '[select(.metadata.name == "claude-orchestrator-rollout")] | length')" == 0 ]] ||
+        fail "${setting} still renders the rollout Role"
+done
+if helm template x "${CHART}" --set config.rolloutCheck=both > /dev/null 2>&1; then
+    fail "the chart renders rolloutCheck both, only self or agent"
+fi
+# The image has its VERSION, which the server checks against the version a self-merge releases
+grep -q '^COPY VERSION ./VERSION$' "${IMAGE_DIR}/Dockerfile" ||
+    fail "the Dockerfile doesn't copy VERSION into the image, the server can't tell its own version"
+grep -qx VERSION "${IMAGE_DIR}/.dockerignore" && fail ".dockerignore leaves VERSION out of the image"
+
 echo "--- the scheduler in the chart, issue #204"
 # Its ClusterRole only reads nodes and lists pods, and only with readCluster
 [[ "$(yq 'select(.kind == "ClusterRole" and (.metadata.name | test("-scheduler$"))) | .rules | to_json(0)' "${work}/default.yaml")" == \
@@ -188,15 +215,16 @@ echo "--- the alert context bundle in the chart, issue #251"
 [[ "$(yq 'select(.kind == "ClusterRole" and (.metadata.name | test("-context$"))) | .rules | to_json(0)' "${work}/default.yaml")" == \
     '[{"apiGroups":[""],"resources":["pods","events"],"verbs":["list"]},{"apiGroups":["helm.toolkit.fluxcd.io"],"resources":["helmreleases"],"verbs":["list"]},{"apiGroups":["kustomize.toolkit.fluxcd.io"],"resources":["kustomizations"],"verbs":["list"]}]' ]] ||
     fail "the context bundle's ClusterRole grants more than listing pods, events, HelmReleases and Kustomizations"
-# Pods' logs: no Role by default, and with logNamespaces one Role and RoleBinding in each, get pods/log and no more
-[[ "$(yq ea '[select(.kind == "Role" or .kind == "RoleBinding")] | length' "${work}/default.yaml")" == 0 ]] ||
+# Pods' logs: no Role by default, and with logNamespaces one Role and RoleBinding in each, get pods/log and no more.
+# The self rollout check's own Role and RoleBinding, claude-orchestrator-rollout, are checked in its section, issue #253
+[[ "$(yq ea '[select((.kind == "Role" or .kind == "RoleBinding") and .metadata.name != "claude-orchestrator-rollout")] | length' "${work}/default.yaml")" == 0 ]] ||
     fail "the chart grants reading pods' logs without config.contextBundle.logNamespaces"
 helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator \
     --set 'config.contextBundle.logNamespaces={voters,web}' > "${work}/logs.yaml" || fail "helm template with logNamespaces"
-[[ "$(yq 'select(.kind == "Role") | .metadata.namespace + ":" + (.rules | to_json(0))' "${work}/logs.yaml" | grep -v '^---$' | paste -sd ' ')" == \
+[[ "$(yq 'select(.kind == "Role" and .metadata.name != "claude-orchestrator-rollout") | .metadata.namespace + ":" + (.rules | to_json(0))' "${work}/logs.yaml" | grep -v '^---$' | paste -sd ' ')" == \
     'voters:[{"apiGroups":[""],"resources":["pods/log"],"verbs":["get"]}] web:[{"apiGroups":[""],"resources":["pods/log"],"verbs":["get"]}]' ]] ||
     fail "config.contextBundle.logNamespaces doesn't render a Role with only get pods/log in exactly each of them"
-[[ "$(yq 'select(.kind == "RoleBinding") | .metadata.namespace + ":" + (.subjects | to_json(0))' "${work}/logs.yaml" | grep -v '^---$' | paste -sd ' ')" == \
+[[ "$(yq 'select(.kind == "RoleBinding" and .metadata.name != "claude-orchestrator-rollout") | .metadata.namespace + ":" + (.subjects | to_json(0))' "${work}/logs.yaml" | grep -v '^---$' | paste -sd ' ')" == \
     'voters:[{"kind":"ServiceAccount","name":"claude-orchestrator","namespace":"claude-orchestrator"}] web:[{"kind":"ServiceAccount","name":"claude-orchestrator","namespace":"claude-orchestrator"}]' ]] ||
     fail "the logNamespaces' RoleBindings aren't each bound to the server's ServiceAccount alone"
 kubeconform -strict -summary -kubernetes-version "${KUBERNETES_VERSION}" "${work}/logs.yaml" || fail "kubeconform with logNamespaces"

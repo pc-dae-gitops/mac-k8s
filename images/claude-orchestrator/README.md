@@ -1,5 +1,5 @@
 **Classification:** Internal
-**Document Status:** Draft v0.12
+**Document Status:** Draft v0.13
 **Review Status:** Unreviewed AI output
 
 # Claude orchestration server
@@ -145,11 +145,32 @@ open pull requests the agent opened:
      that fails meanwhile nudges the agent, as above.
    - It doesn't wait for the Claude reviewer's runs, `reviewerWorkflow`, from 0.18.0, issue #235: the approval cancels
      the review in progress, and a cancelled run would otherwise be rerun as transient.
-   - When the merged pull request touched one of the repository's `selfPaths`, the server's own release, it raises an
-     issue labelled `claude` once the merge's runs are watched, asking the agent to check the new server rolled out:
-     its HelmRelease is `Ready`, its pod runs the new image, its startup log lines are there, and the merges in
-     progress before the restart carry on. So an agent, not only the server that may just have been replaced, confirms
-     the new one works.
+   - When the pull request touches one of the repository's `selfPaths`, the server's own release, the new server
+     checks its own rollout, issue #253, with `rolloutCheck: self`, the default:
+     - before merging, the server records in `/data/state.json` what it expects: the files, and the version the merge
+       releases, the repository's `selfVersionFile`, by default `images/claude-orchestrator/VERSION`, at the approved
+       commit and then the merge commit
+     - each merge poll after that, the server, the new one once it has replaced the one that merged, checks that it
+       runs that version or a later one, from the `VERSION` file its image copies, that its HelmRelease,
+       `rolloutHelmRelease` in its own namespace, is `Ready` at its latest generation and was released since the merge,
+       or that the server started since it, and that it has advanced each merge in progress the state file had when it
+       started
+     - when they all pass, it posts a `merge rollout-ok` notice on the pull request, "rolled out x.y.z, N merges
+       resumed", and no agent runs
+     - only when the version runs but the rest hasn't passed within 10 minutes, or the version hasn't rolled out
+       `rolloutTimeoutMinutes` after the merge, 90 by default to allow for CD and Flux image automation raising the
+       pinned `imageTag`, it raises an issue labelled `claude` with what failed and what passed, asking the agent to
+       check the new server rolled out and works
+     - a restart mid-check carries on from the state file, and doesn't post the notice or raise the issue twice: it
+       looks for the notice's marker, and lists the issues updated since the merge for the issue's. A merge the new
+       server finds refused as the pull request is merged already, at the approved commit, carries on as merged
+     - when the new server never starts it can't report: the configuration repository's Flux alert for the
+       `claude-orchestrator` namespace's HelmRelease, which waits for the pod to be ready, and New Relic's
+       `KubePodNotReady` and `KubePodCrashLooping` alerts cover that
+
+     With `rolloutCheck: agent` it raises the issue after every such merge, once the merge's runs are watched, as
+     before issue #253, asking the agent to check: its HelmRelease is `Ready`, its pod runs the new image, its startup
+     log lines are there, and the merges in progress before the restart carry on.
 4. **A pull request with merge conflicts, for a repository with `watch` on.** This is a pull request from the agent's
    `claude/` branches, approved or not, that GitHub reports `mergeable: false` for, i.e. `CONFLICTING`.
    - When GitHub is still working it out, `mergeable: null`, i.e. `UNKNOWN`, it looks again on the next poll.
@@ -222,6 +243,7 @@ and `exception`. The events:
 | `merge_give_up` | A merge gave up at `mergeGiveUpMinutes` |
 | `rerun_give_up` | An agent run still queued or failing after `maxReruns` |
 | `still_firing_give_up` | An alert still firing after `alertRenudgeMax` nudges |
+| `rollout_check_failed` | The self rollout check after a self-merge failed, or timed out, and it raised the rollout issue, issue #253 |
 | `give_up_issue`, `give_up_capped` | It raised a give-up issue, or didn't, for `giveUpIssues.maxPerDay` |
 | `poll_exception` | An unexpected exception in a poll, a merge, or the scheduler, with its traceback |
 | `github_error`, `kube_error` | A warning or error about a failed GitHub or Kubernetes API call |
@@ -625,6 +647,7 @@ The chart's `config` values become `/etc/claude-orchestrator/config.json`. The m
 | `pollSeconds`, `mergePollSeconds` | `300`, `60` | How often it polls, and how often it moves merges in progress on |
 | `nudgeAfterMinutes`, `lookbackHours` | `15`, `72` | How long a comment can go unanswered, and how far back it looks |
 | `reviewerWorkflow` | `claude-review.yaml` | The repositories' workflow that calls `claude-reviewer.yaml`. A merge doesn't wait for its runs, or rerun them: an approval cancels the review in progress, issue #235, and a review is advice, not a check. `""` waits for them like any other run |
+| `rolloutCheck`, `rolloutTimeoutMinutes`, `rolloutHelmRelease` | `self`, `90`, `claude-orchestrator` | How a merge touching a repository's `selfPaths` is checked, issue #253: `self`, the new server checks its version, its HelmRelease and the resumed merges and raises an issue only when that fails or the version hasn't rolled out in `rolloutTimeoutMinutes`, or `agent`, an issue after every such merge. The chart adds a Role that only gets `rolloutHelmRelease` in its namespace, `""` skips that check. `repositories[].selfVersionFile`, by default `images/claude-orchestrator/VERSION`, is the file whose text at the merge commit is the version the merge releases |
 | `maxReruns`, `mergeWaitMinutes`, `mergeWatchMinutes` | `2`, `60`, `60` | As the merge job's inputs. `maxReruns` also caps the reruns of a queued run |
 | `mergeGiveUpMinutes` | `360` | How long after an approval runs still going make it give up waiting, at least `mergeWaitMinutes`. Past `mergeWaitMinutes` it only posts a notice. A merge that gave up still merges once its runs pass |
 | `queuedRerunMinutes` | `10` | How long the agent's run for an unanswered comment can have a job queued before it is cancelled and rerun. `0` turns it off |
@@ -746,12 +769,12 @@ make test                      # pytest in a virtual environment
 | AI Platform | Claude Code, through claude-code-action in GitHub Actions |
 | Human Accountable | Paul Carlton |
 | Date of Generation | 22 December 2026, updated 23, 26, 27, 28 and 29 December 2026 and 01 January 2027 |
-| Document Status | Draft v0.12 |
+| Document Status | Draft v0.13 |
 | Review Status | Unreviewed AI output |
 | Classification | Internal |
 | Intended Audience and Distribution Scope | The maintainers of pc-dae-gitops/mac-k8s and its configuration repositories |
 | Personal Data | No |
-| Known Limitations | Tested with recorded GitHub API responses, a local session store, and a read-only dry run against pc-dae-gitops/mac-k8s. Not yet run in the cluster or with the orchestrator GitHub App, which doesn't exist yet. The RUNNER_PREFIX checks are tested with recorded API responses, not with servers running in both clusters. The recovery actions are tested with a fake Kubernetes API, and their RBAC and admission policy against envtest's kube-apiserver with stand-in Flux CRDs, not yet in the kind or EKS cluster. The scheduler, issue #204, is tested with recorded GitHub API responses and a fake Kubernetes API, and `claude-agent.yaml`'s dispatched runs with a stubbed `gh`, not yet with a real `workflow_dispatch`. The give-up issues and JSON logs, issue #252, are tested with recorded GitHub API responses and the server run once without credentials, not yet in the cluster, and New Relic's parsing of the JSON lines is inferred from Flux's JSON logs there, which it does parse. The alert context bundle, issue #251, is tested with recorded Kubernetes and GitHub API responses, and its RBAC against envtest's kube-apiserver, not yet in a cluster; its redaction is pattern based, so a credential in an unusual form may get through. The daily review, issue #250, is tested with recorded sample transcripts, recorded GitHub and NerdGraph responses and one real Claude Code transcript, not yet in the cluster or against New Relic; its runs per issue are estimated from gaps of over 30 minutes in a session's transcript, as the session store keeps one transcript per issue or pull request, and the observability queries' attributes, e.g. `lastTerminatedExitReason`, are New Relic's Kubernetes integration's as documented, not checked against the account |
+| Known Limitations | Tested with recorded GitHub API responses, a local session store, and a read-only dry run against pc-dae-gitops/mac-k8s. Not yet run in the cluster or with the orchestrator GitHub App, which doesn't exist yet. The RUNNER_PREFIX checks are tested with recorded API responses, not with servers running in both clusters. The recovery actions are tested with a fake Kubernetes API, and their RBAC and admission policy against envtest's kube-apiserver with stand-in Flux CRDs, not yet in the kind or EKS cluster. The scheduler, issue #204, is tested with recorded GitHub API responses and a fake Kubernetes API, and `claude-agent.yaml`'s dispatched runs with a stubbed `gh`, not yet with a real `workflow_dispatch`. The give-up issues and JSON logs, issue #252, are tested with recorded GitHub API responses and the server run once without credentials, not yet in the cluster, and New Relic's parsing of the JSON lines is inferred from Flux's JSON logs there, which it does parse. The alert context bundle, issue #251, is tested with recorded Kubernetes and GitHub API responses, and its RBAC against envtest's kube-apiserver, not yet in a cluster; its redaction is pattern based, so a credential in an unusual form may get through. The daily review, issue #250, is tested with recorded sample transcripts, recorded GitHub and NerdGraph responses and one real Claude Code transcript, not yet in the cluster or against New Relic; its runs per issue are estimated from gaps of over 30 minutes in a session's transcript, as the session store keeps one transcript per issue or pull request, and the observability queries' attributes, e.g. `lastTerminatedExitReason`, are New Relic's Kubernetes integration's as documented, not checked against the account. The self rollout check, issue #253, is tested with recorded GitHub API responses and a fake Kubernetes API, not yet through a real self-merge |
 
 ## Input Document Register
 
@@ -781,4 +804,6 @@ make test                      # pytest in a virtual environment
 | IDR-023 | Issue #250, "Orchestrator daily review: digest of agent activity, token use and an observability sweep, for one low-priority agent run", raised from issue #249 and approved there by Paul Carlton | Conversation | pc-dae-gitops/mac-k8s, the Claude agent | 01 January 2027 | Internal | The daily review's digest, its comparison, its issue, the scheduler class, its configuration and its tests |
 | IDR-024 | The agent's own Claude Code transcript for issue #250 | Conversation | The Claude agent's run on the runner | 01 January 2027 | Internal | Checking the transcript reader and the command shapes against Claude Code's real JSONL format, only counts and shapes were looked at |
 | IDR-025 | `.github/actions/claude-agent/nr-query` and `select-model` | Source code | pc-dae-gitops/mac-k8s | 01 January 2027 | Internal | The NerdGraph query the sweep makes, and the `model:<name>` label the daily issue carries |
+| IDR-026 | Issue #253, "Orchestrator: verify its own rollout after a self-merge, and start an agent only when the check fails", raised from #249 | Conversation | pc-dae-gitops/mac-k8s, the Claude agent, approved by Paul Carlton on #249 | 01 January 2027 | Internal | The self rollout check's design, its settings and the cases its tests cover |
+| IDR-027 | The kind cluster's `claude-orchestrator` HelmRelease, pod and Flux Alerts, and New Relic's alert incidents | Cluster state | `kubectl` in the kind cluster and `nr-query`, read only | 01 January 2027 | Internal | The HelmRelease's name, conditions and history, and that Flux and New Relic alerts already cover a server that never starts |
 | IDR-005 | AI Training Data / General Knowledge | AI Training Data / General Knowledge | Anthropic | June 2026 | Public | GitHub's REST API, including `workflow_dispatch`, Kubernetes TokenReviews, RBAC, ValidatingAdmissionPolicy and CEL, Flux's reconcile annotations and Python's standard library |

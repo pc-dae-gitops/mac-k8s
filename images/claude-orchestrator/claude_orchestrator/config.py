@@ -13,6 +13,10 @@ NAMESPACE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 DEFAULT_VERSION_FILES = ("VERSION", "*/VERSION")
 # The repository's file, read from its base branch, that groups its files into components, issue #189
 DEFAULT_COMPONENTS_FILE = ".github/merge-components.json"
+# The file, at the merge commit, whose text is the server's version a self-merge releases, issue #253
+DEFAULT_SELF_VERSION_FILE = "images/claude-orchestrator/VERSION"
+# How a self-merge's rollout is checked, issue #253: the new server checks itself, or an agent run does
+ROLLOUT_CHECKS = ("self", "agent")
 
 
 def valid_repo_part(part: str) -> bool:
@@ -35,6 +39,10 @@ class Repository:
     # pins its imageTag. Once a pull request touching one is merged and its runs on the default branch are watched, an
     # issue asks the agent to check the new orchestrator rolled out and works, issue #165
     self_paths: List[str] = field(default_factory=list)
+    # The file, read at the merge commit, whose text is the server version a merge touching a selfPath releases, issue
+    # #253. When the repository hasn't got it, e.g. a configuration repository, only the HelmRelease and the merges
+    # are checked
+    self_version_file: str = DEFAULT_SELF_VERSION_FILE
     # Glob patterns, fnmatch's, where * also matches /, of the repository's image version files. Before merging, a pull
     # request that changes one the base branch has also changed since the pull request's merge base isn't merged, as its
     # version checks ran against a base without that release, and the agent is asked to rebase it, issue #182
@@ -291,6 +299,14 @@ class Config:
     merge_wait_minutes: int = 60
     merge_give_up_minutes: int = 360
     merge_watch_minutes: int = 60
+    # After merging a pull request that touches a selfPath, issue #253: self, the server records the version it
+    # expects, and the new server checks its own version, its HelmRelease and that it resumed the merges in progress,
+    # posting a notice on the pull request, and raises an issue for the agent only when a check fails, or the version
+    # hasn't rolled out rollout_timeout_minutes after the merge. agent, an issue asks the agent to check it every time
+    rollout_check: str = "self"
+    rollout_timeout_minutes: int = 90
+    # The server's own HelmRelease, in its own namespace, whose Ready condition the self check reads. "" skips it
+    rollout_helm_release: str = "claude-orchestrator"
     settle_polls: int = 4
     transient_pattern: str = (
         r"runner has received a shutdown signal|lost communication with the server|runner .*(lost|went offline)|"
@@ -360,6 +376,9 @@ _KEYS = {
     "mergeWaitMinutes": "merge_wait_minutes",
     "mergeGiveUpMinutes": "merge_give_up_minutes",
     "mergeWatchMinutes": "merge_watch_minutes",
+    "rolloutCheck": "rollout_check",
+    "rolloutTimeoutMinutes": "rollout_timeout_minutes",
+    "rolloutHelmRelease": "rollout_helm_release",
     "settlePolls": "settle_polls",
     "transientPattern": "transient_pattern",
     "dataDir": "data_dir",
@@ -401,6 +420,12 @@ def parse(data: dict) -> Config:
         self_paths = item.get("selfPaths") or []
         if not isinstance(self_paths, list) or not all(isinstance(x, str) and x.strip() for x in self_paths):
             raise ValueError(f"repository {repo}'s selfPaths must be a list of paths")
+        self_version_file = item.get("selfVersionFile")
+        if self_version_file is None:
+            self_version_file = DEFAULT_SELF_VERSION_FILE
+        if (not isinstance(self_version_file, str) or not self_version_file.strip()
+                or ".." in self_version_file.split("/")):
+            raise ValueError(f"repository {repo}'s selfVersionFile must be a path in the repository")
         version_files = item.get("versionFiles")
         if version_files is None:
             version_files = list(DEFAULT_VERSION_FILES)
@@ -426,6 +451,7 @@ def parse(data: dict) -> Config:
                 watch=bool(item.get("watch", True)),
                 merge=bool(item.get("merge", False)),
                 self_paths=[x.strip().lstrip("/") for x in self_paths],
+                self_version_file=self_version_file.strip().lstrip("/"),
                 version_files=[x.strip().lstrip("/") for x in version_files],
                 components_file=components_file.strip().lstrip("/"),
                 events_namespace=events_namespace,
@@ -453,6 +479,14 @@ def parse(data: dict) -> Config:
     if config.merge_give_up_minutes < config.merge_wait_minutes:
         raise ValueError(f"mergeGiveUpMinutes, {config.merge_give_up_minutes}, is less than mergeWaitMinutes, "
                          f"{config.merge_wait_minutes}")
+    if config.rollout_check not in ROLLOUT_CHECKS:
+        raise ValueError(f"rolloutCheck must be one of {', '.join(ROLLOUT_CHECKS)}, not {config.rollout_check!r}")
+    value = config.rollout_timeout_minutes
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise ValueError(f"rolloutTimeoutMinutes must be a whole number above 0, not {value!r}")
+    if not isinstance(config.rollout_helm_release, str) or (
+            config.rollout_helm_release and not NAMESPACE.match(config.rollout_helm_release)):
+        raise ValueError(f"rolloutHelmRelease {config.rollout_helm_release!r} isn't a HelmRelease name, or \"\"")
     if not isinstance(config.events_audience, str) or not config.events_audience.strip():
         raise ValueError("eventsAudience is empty")
     if config.events_audience == config.session_audience:

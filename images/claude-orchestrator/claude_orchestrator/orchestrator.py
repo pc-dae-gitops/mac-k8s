@@ -17,7 +17,12 @@ Each poll, for every open issue with the agent's label and every open pull reque
   rerunning transient failures, not merge when the base branch has changed an image version file the pull request also changes since its merge base, issue #182, or a file or component, by the
   repository's componentsFile, it also changes, issue #189, asking the agent to rebase, merge with
   the approved commit as the head, watch the runs on the default branch, raising an issue for the agent when one fails,
-  and report the merge on the issues the closed issues were raised from
+  and report the merge on the issues the closed issues were raised from. After merging a pull request that touches
+  the repository's selfPaths, the server's own release, the new server checks it rolled out, issue #253: its own
+  version against the one recorded before the merge, its HelmRelease's Ready condition and that it resumed the merges
+  recorded in the state file, posting a notice on the pull request, and raises an issue for the agent only when a
+  check fails, or the version hasn't rolled out within rollout_timeout_minutes. With rollout_check agent an issue asks
+  the agent to check every time, as before
 - a pull request from the agent's branches that conflicts with its base branch, and has no agent run going for it: a
   nudge asking the agent to rebase and resolve the conflicts, once per head and base commit pair, issue #135, and not
   again for a new base once the agent has answered a nudge for the same head, issue #140. A merge in progress for its
@@ -46,6 +51,7 @@ from typing import Callable, Dict, List, Optional
 
 from .config import Config, Repository, runner_prefix
 from .github import GitHub, GitHubError
+from .kube import KubeError
 
 log = logging.getLogger(__name__)
 
@@ -65,6 +71,41 @@ STILL_FIRING_NUDGE = f"{MARKER}: nudge still-firing "
 STILL_FIRING_NOTICE = f"{MARKER}: notice still-firing -->"
 # An issue it raises for the agent when it gives up, issue #252, <!-- claude-give-up: <kind> <owner/repo>#<number> -->
 GIVE_UP_MARKER = "<!-- claude-give-up: "
+
+# The merge phases a restarted server carries on with, the merges it must resume, issue #253
+IN_PROGRESS = ("agent", "checks", "merge", "watch")
+HELM_RELEASES = "/apis/helm.toolkit.fluxcd.io/v2"
+# Once the expected version runs, how long the HelmRelease and the resumed merges have to pass, issue #253
+ROLLOUT_SETTLE_SECONDS = 600
+VERSION_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "VERSION")
+
+
+def own_version() -> str:
+    """The running server's version: CLAUDE_ORCHESTRATOR_VERSION, else the VERSION file the image copies next to the
+    package, "" when neither is there, e.g. running from a checkout without it."""
+    value = os.environ.get("CLAUDE_ORCHESTRATOR_VERSION", "").strip()
+    if value:
+        return value
+    try:
+        with open(VERSION_FILE, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def version_key(value: str) -> Optional[tuple]:
+    """x.y.z as a tuple of numbers, for comparing, None when it isn't one."""
+    m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)$", (value or "").strip())
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def at_least(running: str, expected: str) -> bool:
+    """Whether the running version is the expected one or a later release, which includes it."""
+    if running == expected:
+        return True
+    r, e = version_key(running), version_key(expected)
+    return bool(r and e and r >= e)
+
 
 CLOSING_ISSUES = """query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
@@ -130,7 +171,7 @@ class State:
 class Orchestrator:
     def __init__(self, config: Config, client: Callable[[str], GitHub], state: State,
                  clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
-                 activities=None):
+                 activities=None, kube=None, namespace: str = "", version: Optional[str] = None):
         self.config = config
         # The scheduler's activities, issue #204: a comment it holds in its queue isn't nudged about
         self.activities = activities
@@ -147,6 +188,15 @@ class Orchestrator:
         self._logged: set = set()
         # Each repository's RUNNER_PREFIX when last read, so a change is logged once
         self._where: Dict[str, str] = {}
+        # The self rollout check, issue #253: the Kubernetes API, to read its own HelmRelease, the namespace it runs in,
+        # its own version, when it started, and the merges in progress the state file had then, which it must resume
+        self.kube = kube
+        self.namespace = namespace
+        self.version = own_version() if version is None else version
+        self.started = clock()
+        self._to_resume = {k for k, m in state.merges.items()
+                           if m.get("phase") in IN_PROGRESS or (m.get("phase") == "failed" and m.get("timed_out"))}
+        self._resumed: set = set()
         # The daily review's event log, issue #250, review.EventLog, or None
         self.recorder = None
 
@@ -1054,9 +1104,11 @@ class Orchestrator:
                 if not managed[m["repo"].lower()] or key not in self.state.merges:
                     continue
                 self.advance(gh, m)
+                self._resumed.add(key)
             except Exception:  # noqa: BLE001
                 log.exception("advancing the merge of %s failed", key, extra={"event": "poll_exception"})
             self.state.save()
+        self.check_rollouts(managed)
 
     def advance(self, gh: GitHub, m: Dict) -> None:
         if m["phase"] == "failed":
@@ -1331,13 +1383,19 @@ class Orchestrator:
             self.report_stale_base(gh, m, stale)
             m.update(phase="failed", timed_out=False)
             return
+        # Before merging, as the merge may replace this server, issue #253
+        self.expect_rollout(gh, m)
         try:
             # sha: only the approved commit is merged, as gh pr merge --match-head-commit
             result = self._act(f"merge {repo}#{number} at {sha}", gh.send, "PUT",
                                f"/repos/{repo}/pulls/{number}/merge", {"merge_method": "squash", "sha": sha})
         except GitHubError as e:
+            refused = str(e)
+            result = self.already_merged(gh, m, e)
+        if result is False:
+            m.pop("rollout", None)
             self.comment(gh, repo, number, "merge",
-                         f"Approved by @{m['approver']}, but it can't be merged yet:\n\n```\n{e}\n```\n\n"
+                         f"Approved by @{m['approver']}, but it can't be merged yet:\n\n```\n{refused}\n```\n\n"
                          f"Approve it again once that's fixed, or merge it yourself.")
             m.update(phase="failed", timed_out=False)
             return
@@ -1349,9 +1407,25 @@ class Orchestrator:
                      f"Merged after @{m['approver']}'s approval, once every workflow run on {sha} had passed.")
         m["merge_sha"] = (result or {}).get("sha", "")
         m.update(phase="watch", deadline=self.clock() + self.config.merge_watch_minutes * 60, settled=False, empty=0,
-                 merged_at=self.clock())
+                 merged_at=(result or {}).get("merged_at") or self.clock())
+        self.merged_rollout(gh, m)
         if self.config.dry_run:
             m["phase"] = "done"
+
+    def already_merged(self, gh: GitHub, m: Dict, error: GitHubError):
+        """When the merge was refused as the pull request is merged already, at the approved commit, e.g. by this
+        server before a restart that lost the state it saved after, issue #253: the merge's result, so it carries on
+        as merged. Otherwise False, the merge failed."""
+        try:
+            pull = gh.get(f"/repos/{m['repo']}/pulls/{m['number']}")
+        except GitHubError as e:
+            log.warning("couldn't read %s#%s after its merge was refused: %s", m["repo"], m["number"], e)
+            return False
+        if pull.get("merged") and (pull.get("head") or {}).get("sha") == m["sha"]:
+            log.info("%s#%s was merged already at %s, carrying on: %s", m["repo"], m["number"], m["sha"], error)
+            # When it really merged, before the restart, not now, for the rollout check's HelmRelease release time
+            return {"sha": pull.get("merge_commit_sha") or "", "merged_at": parse_time(pull.get("merged_at"))}
+        return False
 
     def components(self, gh: GitHub, repo: str, path: str, ref: str) -> Dict[str, List["re.Pattern"]]:
         """The repository's components, issue #189, from its componentsFile at ref: {"components": {name: regex or
@@ -1511,44 +1585,262 @@ class Orchestrator:
         else:
             outcome = "Every workflow run the merge started on the default branch passed."
         self.report_merge(gh, m, outcome)
-        self.verify_rollout(gh, m)
+        if self.config.rollout_check == "agent":
+            self.verify_rollout(gh, m)
         m["phase"] = "done"
 
-    def verify_rollout(self, gh: GitHub, m: Dict) -> None:
-        """When the merged pull request touched the orchestrator's own release, the repository's selfPaths, raises an
-        issue for the agent to check the new orchestrator rolled out and works, issue #165. The server that merged it
-        may just have been replaced, so an agent, not only the server, confirms the new one works."""
+    # --- the server's own rollout after a self-merge, issues #165 and #253
+
+    def touched_self_paths(self, gh: GitHub, m: Dict) -> List[str]:
+        """The pull request's files under the repository's selfPaths, the server's own release. Raises GitHubError."""
         repository = self.config.repository(m["repo"])
         if not repository or not repository.self_paths:
-            return
-        repo, number = m["repo"], m["number"]
+            return []
+        files = [f.get("filename", "") for f in gh.paginate(f"/repos/{m['repo']}/pulls/{m['number']}/files")]
+        return sorted({f for f in files for p in repository.self_paths
+                       if f == p.rstrip("/") or f.startswith(p.rstrip("/") + "/")})
+
+    def read_version(self, gh: GitHub, repo: str, ref: str) -> str:
+        """The repository's selfVersionFile at ref, "" when it hasn't got one. Raises GitHubError otherwise."""
+        repository = self.config.repository(repo)
+        path = repository.self_version_file if repository else ""
+        if not path or not ref:
+            return ""
         try:
-            files = [f.get("filename", "") for f in gh.paginate(f"/repos/{repo}/pulls/{number}/files")]
-            touched = sorted({f for f in files for p in repository.self_paths
-                              if f == p.rstrip("/") or f.startswith(p.rstrip("/") + "/")})
+            content = gh.get(f"/repos/{repo}/contents/{urllib.parse.quote(path)}", {"ref": ref})
+        except GitHubError as e:
+            if e.status == 404:
+                return ""
+            raise
+        try:
+            return base64.b64decode((content or {}).get("content") or "").decode().strip()
+        except (ValueError, UnicodeDecodeError):
+            return ""
+
+    def expect_rollout(self, gh: GitHub, m: Dict) -> None:
+        """Before merging a pull request that touches the server's own release, records in the state file what the new
+        server should find, issue #253: the files, the version the approved commit sets, and by when. The merge may
+        replace this server, the new one reads it from the state file and checks itself, see check_rollout. Nothing
+        with rollout_check agent, or in a dry run."""
+        m.pop("rollout", None)
+        if self.config.rollout_check != "self" or self.config.dry_run:
+            return
+        try:
+            touched = self.touched_self_paths(gh, m)
             if not touched:
                 return
-            if m.get("rollout_issue"):
+            version = self.read_version(gh, m["repo"], m["sha"])
+        except GitHubError as e:
+            # Still checked, by an agent, as it was before issue #253
+            log.warning("couldn't work out %s#%s's rollout, an agent will check it: %s", m["repo"], m["number"], e)
+            m["rollout"] = {"status": "agent"}
+            self.state.save()
+            return
+        now = self.clock()
+        m["rollout"] = {"status": "pending", "files": touched, "version": version, "since": now,
+                        "deadline": now + self.config.rollout_timeout_minutes * 60}
+        log.info("%s#%s changes the server's own release, expecting version %s to roll out", m["repo"], m["number"],
+                 version or "(none, no version file)")
+        self.state.save()
+
+    def merged_rollout(self, gh: GitHub, m: Dict) -> None:
+        """After the merge, the expected version from the merge commit, as the squash merge may differ from the
+        approved commit, and the merge commit. When the rollout couldn't be worked out, an agent checks it."""
+        r = m.get("rollout")
+        if not r:
+            return
+        if r.get("status") == "agent":
+            self.verify_rollout(gh, m)
+            r["status"] = "raised"
+            return
+        r["merge_sha"] = m.get("merge_sha", "")
+        # A merge made before a restart: its rollout counts from when it merged, not from this server's retry
+        if m.get("merged_at") and m["merged_at"] < r.get("since", m["merged_at"]):
+            r.update(since=m["merged_at"], deadline=m["merged_at"] + self.config.rollout_timeout_minutes * 60)
+        try:
+            version = self.read_version(gh, m["repo"], r["merge_sha"])
+            if version:
+                r["version"] = version
+        except GitHubError as e:
+            log.warning("couldn't read %s's version at %s, expecting %s: %s", m["repo"], r["merge_sha"],
+                        r.get("version"), e)
+        self.state.save()
+
+    def check_rollouts(self, managed: Dict[str, bool]) -> None:
+        """Checks each self-merge's rollout that is still pending, in the repositories this server manages."""
+        for key, m in list(self.state.merges.items()):
+            r = m.get("rollout") or {}
+            # Recorded before the merge, checked only once it merged
+            if r.get("status") != "pending" or not m.get("merged_at"):
+                continue
+            try:
+                gh = self.client(m["repo"])
+                # A finished merge's repository isn't looked at by advance_merges
+                if m["repo"].lower() not in managed:
+                    managed[m["repo"].lower()] = self.manages(gh, m["repo"])
+                if not managed[m["repo"].lower()]:
+                    continue
+                self.check_rollout(gh, m, managed)
+            except Exception:  # noqa: BLE001
+                log.exception("checking the rollout of %s failed", key, extra={"event": "poll_exception"})
+            self.state.save()
+
+    def helm_release_check(self, m: Dict) -> tuple:
+        """(passed, what it found) for the server's own HelmRelease: Ready at its latest generation, and released
+        since the merge, or this server started since it. Passed, not checked, with no Kubernetes API or
+        rolloutHelmRelease."""
+        name = self.config.rollout_helm_release
+        if not name or self.kube is None or not self.namespace:
+            return True, "not checked, no Kubernetes API or rolloutHelmRelease"
+        where = f"HelmRelease {self.namespace}/{name}"
+        try:
+            hr = self.kube.get(f"{HELM_RELEASES}/namespaces/{self.namespace}/helmreleases/{name}") or {}
+        except KubeError as e:
+            return False, f"{where} couldn't be read: {e}"
+        generation = (hr.get("metadata") or {}).get("generation")
+        status = hr.get("status") or {}
+        ready = next((c for c in status.get("conditions") or [] if c.get("type") == "Ready"), None)
+        if not ready:
+            return False, f"{where} has no Ready condition yet"
+        message = (ready.get("message") or "").strip()
+        if ready.get("status") != "True":
+            return False, f"{where} isn't Ready, {ready.get('reason', '')}: {message}"
+        if generation is not None and ready.get("observedGeneration") not in (None, generation):
+            return False, f"{where} hasn't reconciled its latest generation, {generation}, yet"
+        history = status.get("history") or []
+        deployed = parse_time((history[0] or {}).get("lastDeployed")) if history else 0.0
+        # merged_at is saved after the merge, the rollout's since just before it, issue #253
+        merged = m.get("merged_at") or (m.get("rollout") or {}).get("since") or 0.0
+        if history and deployed < merged and self.started <= merged:
+            return False, (f"{where} was last released at {history[0].get('lastDeployed')}, before the merge, and "
+                           f"this server started before it, so the merge hasn't been applied yet")
+        return True, f"{where} is Ready: {message}"
+
+    def waiting_to_resume(self, managed: Dict[str, bool]) -> List[str]:
+        """The merges in progress the state file had when this server started that it hasn't advanced since, of the
+        repositories it manages and merges for, as the others aren't its to resume."""
+        waiting = []
+        for key in sorted(self._to_resume):
+            m = self.state.merges.get(key)
+            repository = self.config.repository(m["repo"]) if m else None
+            if (m and key not in self._resumed and repository and repository.merge
+                    and managed.get(m["repo"].lower(), False)):
+                waiting.append(key)
+        return waiting
+
+    def check_rollout(self, gh: GitHub, m: Dict, managed: Optional[Dict[str, bool]] = None) -> None:
+        """The self check of a self-merge's rollout, issue #253, each merge poll until it passes or fails: this
+        server's version is the one recorded before the merge, or later, its HelmRelease is Ready, and it has resumed
+        the merges the state file had when it started. Passed, a notice on the pull request, with no agent run.
+        Failed, an issue for the agent, with what failed: when the version runs but the rest hasn't passed within
+        ROLLOUT_SETTLE_SECONDS, or the version hasn't rolled out by the deadline, rollout_timeout_minutes after the
+        merge. A server restarting mid-check carries on from the state file."""
+        r = m["rollout"]
+        now = self.clock()
+        expected = r.get("version") or ""
+        checks = []
+        if expected:
+            ok = bool(self.version) and at_least(self.version, expected)
+            checks.append((ok, f"it runs {self.version or 'an unknown version'}, the merge releases {expected}"))
+        version_ok = all(ok for ok, _ in checks)
+        checks.append(self.helm_release_check(m))
+        waiting = self.waiting_to_resume(managed if managed is not None else {m["repo"].lower(): True})
+        resumed = len(self._to_resume) - len(waiting)
+        checks.append((not waiting, f"it resumed {resumed} of the {len(self._to_resume)} merges in progress the "
+                                    f"state file had when it started" + (f", not yet {', '.join(waiting)}"
+                                                                          if waiting else "")))
+        if all(ok for ok, _ in checks):
+            self.report_rollout(gh, m, expected, resumed, [what for _, what in checks])
+            r.update(status="ok", checked=now)
+            self.record("rollout-ok", ref=f"{m['repo']}#{m['number']}", what=expected)
+            return
+        if version_ok:
+            r.setdefault("seen", now)
+            if now - r["seen"] < ROLLOUT_SETTLE_SECONDS and now < r["deadline"]:
                 return
+        elif now < r["deadline"]:
+            return
+        failed = [what for ok, what in checks if not ok]
+        passed = [what for ok, what in checks if ok]
+        log.warning("%s#%s's rollout check failed: %s", m["repo"], m["number"], "; ".join(failed),
+                    extra={"event": "rollout_check_failed"})
+        self.raise_rollout_issue(gh, m, r.get("files") or [], failed, passed)
+        r.update(status="failed", checked=now)
+        self.record("rollout-failed", ref=f"{m['repo']}#{m['number']}", what=expected)
+
+    def report_rollout(self, gh: GitHub, m: Dict, version: str, resumed: int, found: List[str]) -> None:
+        """The notice on the merged pull request that the self check passed, once, by its marker, so a restart
+        between posting it and saving the state doesn't post it again."""
+        repo, number = m["repo"], m["number"]
+        kind = f"merge rollout-ok {(m.get('merge_sha') or m['sha'])[:12]}"
+        comments = gh.paginate(f"/repos/{repo}/issues/{number}/comments")
+        if any(c["user"]["login"] == self.config.orchestrator_bot
+               and (c.get("body") or "").startswith(f"{MARKER}: {kind} -->") for c in comments):
+            return
+        what = f"rolled out {version}" if version else "rolled out"
+        listing = "\n".join(f"- {f}" for f in found)
+        self.comment(gh, repo, number, kind,
+                     f"The orchestration server {what}, {resumed} merge{'' if resumed == 1 else 's'} resumed. This "
+                     f"changed its own release, and the new server checked itself:\n\n{listing}\n\nNo agent run "
+                     f"was needed.", f"post the rollout notice on {repo}#{number}: {what}, {resumed} merges resumed")
+
+    def verify_rollout(self, gh: GitHub, m: Dict) -> None:
+        """With rollout_check agent, when the merged pull request touched the orchestrator's own release, the
+        repository's selfPaths, raises an issue for the agent to check the new orchestrator rolled out and works,
+        issue #165."""
+        try:
+            touched = self.touched_self_paths(gh, m)
+        except GitHubError as e:
+            log.warning("couldn't read %s#%s's files for the rollout check: %s", m["repo"], m["number"], e)
+            return
+        if touched:
+            self.raise_rollout_issue(gh, m, touched)
+
+    def raise_rollout_issue(self, gh: GitHub, m: Dict, touched: List[str], failed: Optional[List[str]] = None,
+                            passed: Optional[List[str]] = None) -> None:
+        """An issue for the agent to check the server's rollout, once per merge: every time with rollout_check agent,
+        or, failed given, when the self check failed, with what it found."""
+        repo, number = m["repo"], m["number"]
+        if m.get("rollout_issue"):
+            return
+        try:
             marker = f"<!-- claude-rollout-check: {repo}#{number} -->"
+            title = f"Verify the Claude orchestrator's rollout after merging #{number}"
+            # Raised already, by a server that restarted before saving the state. The issues updated since the merge,
+            # not the search API, which indexes new issues with a delay, nor by label, which is added after
+            since = (m.get("rollout") or {}).get("since") or m.get("merged_at") or m.get("started") or 0
+            recent = gh.get(f"/repos/{repo}/issues", {"state": "all", "since": iso(since), "sort": "created",
+                                                      "direction": "desc", "per_page": 100}) or []
+            for found in recent:
+                if (not found.get("pull_request") and found.get("title") == title
+                        and marker in (found.get("body") or "")):
+                    m["rollout_issue"] = found["html_url"]
+                    return
             listing = "\n".join(f"- `{f}`" for f in touched[:20])
             if len(touched) > 20:
                 listing += f"\n- and {len(touched) - 20} more"
-            title = f"Verify the Claude orchestrator's rollout after merging #{number}"
             body = (f"#{number}, merged as {m.get('merge_sha') or 'its merge commit'}, changed the Claude "
-                    f"orchestration server's own release:\n\n{listing}\n\nThe server that merged it may since have "
-                    f"been replaced, so check the new one rolled out and works, read only:\n\n"
-                    f"- its HelmRelease is `Ready`, `flux get hr -A | grep claude-orchestrator`, once Flux has applied "
-                    f"the merge\n"
-                    f"- its pod runs the image tag the change set, and has restarted since the merge, `kubectl get pods "
-                    f"-A -l app.kubernetes.io/name=claude-orchestrator -o wide` and the pod's image\n"
-                    f"- its log has the startup lines, `watching ...` and, with the recovery actions on, `recovery "
-                    f"actions on ...`, and no tracebacks since\n"
-                    f"- the merges in progress recorded in `/data` before the restart carry on: the pull requests "
-                    f"approved before it are merged or still being watched, see their orchestrator comments\n\n"
-                    f"Comment with what you found. When something is wrong, fix it with a pull request, or a "
-                    f"recovery action, or raise an issue on the repository it belongs to, following your policy.\n\n"
-                    f"---\nRaised by the Claude orchestration server.\n{marker}\n")
+                    f"orchestration server's own release:\n\n{listing or '- its selfPaths'}\n\n")
+            if failed is not None:
+                body += ("The server checked its own rollout, and it failed:\n\n" +
+                         "\n".join(f"- {f}" for f in failed) + "\n\n")
+                if passed:
+                    body += "These passed:\n\n" + "\n".join(f"- {p}" for p in passed) + "\n\n"
+                body += ("Find out why, read only, and check the new server rolled out and works:\n\n")
+            else:
+                body += ("The server that merged it may since have been replaced, so check the new one rolled out "
+                         "and works, read only:\n\n")
+            body += (f"- its HelmRelease is `Ready`, `flux get hr -A | grep claude-orchestrator`, once Flux has "
+                     f"applied the merge\n"
+                     f"- its pod runs the image tag the change set, and has restarted since the merge, `kubectl get "
+                     f"pods -A -l app.kubernetes.io/name=claude-orchestrator -o wide` and the pod's image\n"
+                     f"- its log has the startup lines, `watching ...` and, with the recovery actions on, `recovery "
+                     f"actions on ...`, and no tracebacks since\n"
+                     f"- the merges in progress recorded in `/data` before the restart carry on: the pull requests "
+                     f"approved before it are merged or still being watched, see their orchestrator comments\n\n"
+                     f"Comment with what you found. When something is wrong, fix it with a pull request, or a "
+                     f"recovery action, or raise an issue on the repository it belongs to, following your policy.\n\n"
+                     f"---\nRaised by the Claude orchestration server.\n{marker}\n")
             issue = self._act(f"raise an issue on {repo}: {title}", gh.send, "POST", f"/repos/{repo}/issues",
                               {"title": title, "body": self.safe(body)})
             if not issue:
@@ -1557,9 +1849,10 @@ class Orchestrator:
             self.state.save()
             # After it is opened, so the agent starts once, on the issue being opened
             gh.send("POST", f"/repos/{repo}/issues/{issue['number']}/labels", {"labels": [self.config.label]})
+            why = ("its check of the new server failed, " if failed is not None else "")
             self.comment(gh, repo, number, "merge rollout",
-                         f"This changed the orchestration server's own release, {issue['html_url']} asks the Claude "
-                         f"agent to check the new server rolled out and works.")
+                         f"This changed the orchestration server's own release, {why}{issue['html_url']} asks the "
+                         f"Claude agent to check the new server rolled out and works.")
         except GitHubError as e:
             log.warning("couldn't raise the rollout check for %s#%s: %s", repo, number, e)
 
