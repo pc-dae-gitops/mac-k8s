@@ -409,7 +409,7 @@ run. `agent-policy.md`'s alert triage tells the agent to start from it, and fetc
 - `bin/ci-claude-orchestrator.sh` checks the ClusterRole's and the Roles' rules, and that there is no Role by default,
   and the admission test checks with `kubectl auth can-i` that the server's ServiceAccount can do that, and read logs
   only in its `logNamespaces`, and no more.
-- Releases before 0.20.0 ignore `contextBundle` in `config.json`, so a configuration repository pinning an older
+- Releases before 0.21.0 ignore `contextBundle` in `config.json`, so a configuration repository pinning an older
   `imageTag` still starts.
 
 ## The recovery actions API

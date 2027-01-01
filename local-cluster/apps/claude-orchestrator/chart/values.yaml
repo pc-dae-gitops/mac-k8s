@@ -220,7 +220,7 @@ config:
   # HelmReleases and Kustomizations, and the pull requests merged recently on the repositories above and repositories
   # here. enabled adds a read-only ClusterRole, list pods, events, HelmReleases and Kustomizations, no Secrets, and a
   # Role in each of logNamespaces to get its pods' logs. It reads the cluster only once cluster is set. Releases
-  # before 0.20.0 ignore it. See the image's README, "The alert context bundle"
+  # before 0.21.0 ignore it. See the image's README, "The alert context bundle"
   contextBundle:
     enabled: true
     # Posted before the first run on an alert issue, and again before a later run once the last is this many minutes
