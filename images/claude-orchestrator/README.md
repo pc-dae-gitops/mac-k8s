@@ -336,9 +336,12 @@ its last good rules when the new ones are invalid.
   `readCluster: false` it doesn't read the cluster, and only `maxRuns` limits the runs.
 - **CPU,** issue #260. No new run starts while the Ready nodes' CPU use, from the metrics-server's `metrics.k8s.io`, as
   `kubectl top node` shows it, over their allocatable CPU, is at or above `maxNodeCpu`, `70%` by default, nor until it
-  has stayed below it for `cpuCalmSeconds`, 30, so a moment's dip doesn't start a run into a burst. Queued runs then
-  wait as `node CPU busy: 78% used, new runs wait below 70%`. Runs already going keep going. When the metrics aren't
-  there, e.g. no metrics-server, CPU limits nothing, and `maxNodeCpu: ""` turns the limit off. The status API's and
+  has stayed below it for `cpuCalmSeconds`, 30, so a moment's dip doesn't start a run into a burst. Each run it has
+  started that has no pod yet, or starts in the same tick, counts as `agentCpu`, 500m, on top of the reading, as the
+  reading doesn't show its CPU yet, so one reading just under the limit doesn't start several runs. Queued runs then
+  wait as `node CPU busy: 78% used, new runs wait below 70%`. Runs already going keep going. A Ready node without
+  metrics yet, e.g. one that has just joined, is left out of the figure, and the capacity line names it. When no node
+  has metrics, e.g. no metrics-server, CPU limits nothing, and `maxNodeCpu: ""` turns the limit off. The status API's and
   `agent-activities`' capacity line shows the CPU use next to the memory.
 - **CI/CD holds.** No new run starts while:
   - a CI/CD job on the cluster's runners, in a repository it manages, has waited `ciQueuedSeconds` for a runner. The

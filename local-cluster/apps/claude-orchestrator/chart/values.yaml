@@ -318,12 +318,14 @@ scheduler:
   agentMemory: 1536Mi
   reserveMemory: 2560Mi
   # Issue #260: no new run starts while the Ready nodes' CPU use, from the metrics-server, over their allocatable CPU, is
-  # at or above maxNodeCpu, by default "70%", nor until it has stayed below it for cpuCalmSeconds, by default 30. Runs
-  # already going keep going, and without CPU metrics CPU limits nothing. "" turns it off. Left out here, as a server
-  # before 0.23.0 refuses scheduler rules with a key it doesn't know and falls back to its defaults, e.g. maxRuns 2:
-  # set them in the configuration repository once it runs 0.23.0 or later, e.g.
+  # at or above maxNodeCpu, by default "70%", nor until it has stayed below it for cpuCalmSeconds, by default 30, counting
+  # agentCpu, by default 500m, for each run starting whose CPU the reading doesn't show yet. Runs already going keep
+  # going, and without CPU metrics CPU limits nothing. maxNodeCpu "" turns it off. Left out here, as a server
+  # before 0.25.0 refuses scheduler rules with a key it doesn't know and falls back to its defaults, e.g. maxRuns 2:
+  # set them in the configuration repository once it runs 0.25.0 or later, e.g.
   # maxNodeCpu: "70%"
   # cpuCalmSeconds: 30
+  # agentCpu: 500m
   # Each class is tried in order, the first whose match fits an activity is its class, so the last must match
   # everything, match: {}. match takes labels, any of them, pullRequest, true or false, authors, the issue or pull
   # request's author, and titleRegex. A higher priority runs first, and work already being addressed, an activity the
