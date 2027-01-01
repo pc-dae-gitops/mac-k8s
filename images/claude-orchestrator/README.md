@@ -193,6 +193,8 @@ open pull requests the agent opened:
      was raised for, e.g. the run and its attempt. The same event again does nothing. A new one nudges the agent on the
      issue while it is open, reopens it and nudges the agent when it closed less than `giveUpIssues.reopenHours` ago,
      as the alert workflow reopens an alert's issue, #245, and otherwise raises a new issue.
+   - The label is what starts the agent, so a label that fails is tried again each poll until it is added. A recorded
+     issue that has been deleted or transferred, a 404, is replaced with a new one.
    - At most `giveUpIssues.maxPerDay` issues, reopens and nudges a day, UTC. Past it, the notice is still posted,
      without a link, and the log has a `give_up_capped` warning.
    - `giveUpIssues.kinds.<kind>: false` turns a kind off, `giveUpIssues.enabled: false` all of them. A give-up on an

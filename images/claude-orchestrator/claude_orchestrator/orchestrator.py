@@ -197,11 +197,22 @@ class Orchestrator:
         records = self.state.data.setdefault("giveUps", {})
         record = records.get(fingerprint)
         if record and record.get("event") == event:
+            self.label_give_up(gh, fingerprint)
             return record.get("url")
         text = f"{evidence}\n\nGave up at {iso(self.clock())}."
         try:
+            issue = None
             if record and record.get("issue"):
-                issue = gh.get(f"/repos/{repo}/issues/{record['issue']}")
+                try:
+                    issue = gh.get(f"/repos/{repo}/issues/{record['issue']}")
+                except GitHubError as e:
+                    # Deleted or transferred, it raises a new one. Anything else may be transient, it tries again on
+                    # the next give-up, as the record's event is unchanged
+                    if e.status not in (404, 410):
+                        raise
+                    log.info("%s, the %s give-up issue for %s#%s, is gone, raising a new one", record.get("url"),
+                             kind, repo, number)
+            if issue is not None:
                 closed = parse_time(issue.get("closed_at"))
                 recent = closed and self.clock() - closed < settings.reopen_hours * 3600
                 if issue.get("state") == "open" or recent:
@@ -217,7 +228,9 @@ class Orchestrator:
                                  f"nudge {issue['html_url']}, {kind} gave up again on {repo}#{number}")
                     if self.config.dry_run:
                         return None
-                    self.count_give_up(fingerprint, event, record["issue"], issue["html_url"])
+                    self.count_give_up(fingerprint, repo, event, record["issue"], issue["html_url"],
+                                       record.get("labelled", True))
+                    self.label_give_up(gh, fingerprint)
                     return issue["html_url"]
             if not self.give_up_allowed(repo, number, kind):
                 return None
@@ -233,14 +246,12 @@ class Orchestrator:
                                 {"title": title, "body": self.safe(body)})
             if not created:
                 return None
-            self.count_give_up(fingerprint, event, created["number"], created["html_url"])
+            # Recorded unlabelled, so a failed label is tried again, see label_give_up
+            self.count_give_up(fingerprint, repo, event, created["number"], created["html_url"], False)
             log.info("raised %s for the %s give-up on %s#%s", created["html_url"], kind, repo, number,
                      extra={"event": "give_up_issue"})
-            try:
-                # After it is opened, so the agent starts once, on the issue being opened
-                gh.send("POST", f"/repos/{repo}/issues/{created['number']}/labels", {"labels": [self.config.label]})
-            except GitHubError as e:
-                log.warning("couldn't label %s: %s", created["html_url"], e)
+            # After it is opened, so the agent starts once, on the issue being labelled
+            self.label_give_up(gh, fingerprint)
             return created["html_url"]
         except GitHubError as e:
             log.warning("couldn't raise the %s give-up issue for %s#%s: %s", kind, repo, number, e)
@@ -257,12 +268,40 @@ class Orchestrator:
                     "giveUpIssues.maxPerDay cap", kind, repo, number, count, extra={"event": "give_up_capped"})
         return False
 
-    def count_give_up(self, fingerprint: str, event: str, issue: int, url: str) -> None:
+    def label_give_up(self, gh: GitHub, fingerprint: str) -> bool:
+        """Labels a give-up issue its record says isn't labelled yet, as the label starts the agent. A failure is tried
+        again on the next give-up for it, or the next poll, see retry_give_up_labels. True when it is labelled."""
+        record = (self.state.data.get("giveUps") or {}).get(fingerprint)
+        if not record or record.get("labelled", True) or self.config.dry_run:
+            return bool(record)
+        repo = record.get("repo") or fingerprint.split(" ", 1)[1].rsplit("#", 1)[0]
+        try:
+            gh.send("POST", f"/repos/{repo}/issues/{record['issue']}/labels", {"labels": [self.config.label]})
+        except GitHubError as e:
+            log.warning("couldn't label %s, trying again next poll: %s", record.get("url"), e)
+            return False
+        record["labelled"] = True
+        self.state.save()
+        return True
+
+    def retry_give_up_labels(self, managed: Dict[str, bool]) -> None:
+        """Labels the give-up issues whose label failed, in the repositories this server manages."""
+        for fingerprint, record in list((self.state.data.get("giveUps") or {}).items()):
+            repo = record.get("repo")
+            if record.get("labelled", True) or not repo or not managed.get(repo.lower()):
+                continue
+            try:
+                self.label_give_up(self.client(repo), fingerprint)
+            except Exception:  # noqa: BLE001 - one record mustn't stop the poll
+                log.exception("labelling %s failed", record.get("url"), extra={"event": "poll_exception"})
+
+    def count_give_up(self, fingerprint: str, repo: str, event: str, issue: int, url: str, labelled: bool) -> None:
         day = iso(self.clock())[:10]
         today = self.state.data.get("giveUpsDay") or {}
         count = today.get("count", 0) if today.get("day") == day else 0
         self.state.data["giveUpsDay"] = {"day": day, "count": count + 1}
         self.state.data.setdefault("giveUps", {})[fingerprint] = {"event": event, "issue": issue, "url": url,
+                                                                 "repo": repo, "labelled": labelled,
                                                                  "at": iso(self.clock())}
         self.state.save()
 
@@ -388,6 +427,7 @@ class Orchestrator:
             except Exception:  # noqa: BLE001 - one repository's failure mustn't stop the others
                 managed.setdefault(repository.repo.lower(), False)
                 log.exception("polling %s failed", repository.repo, extra={"event": "poll_exception"})
+        self.retry_give_up_labels(managed)
         self.advance_merges(managed)
 
     def poll_repository(self, repository: Repository) -> None:

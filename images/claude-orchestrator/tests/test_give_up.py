@@ -306,3 +306,71 @@ def test_give_up_settings_default_on():
     settings = parse({"repositories": []}).give_up_issues
     assert settings.enabled and settings.max_per_day == 10 and settings.reopen_hours == 24
     assert all(settings.on(k) for k in ("merge", "queuedRerun", "failedRerun", "stillFiring"))
+
+
+# --- review of #255: a failed label is retried, a gone issue is replaced
+
+
+def test_a_failed_label_is_retried_on_the_next_poll():
+    fake = FakeGitHub()
+    still_firing(fake)
+    # Fails when it raises the issue, and again when the poll retries it at its end
+    fake.on("POST", f"{R}/issues/999/labels", {"message": "Server Error"}, status=500)
+    fake.on("POST", f"{R}/issues/999/labels", {"message": "Server Error"}, status=500)
+    fake.on("POST", f"{R}/issues/999/labels", [{"name": "claude"}])
+    o, _ = make(fake)
+    o.poll()
+    assert len(raised(fake)) == 1 and labelled(fake) == [f"{R}/issues/999/labels"] * 2
+    record = o.state.data["giveUps"][f"stillfiring {REPO}#1".lower()]
+    assert record["labelled"] is False
+
+    # The notice was posted, so the still-firing path doesn't call again: the poll retries the label itself
+    fake.requests.clear()
+    notice = comment(40, ORCHESTRATOR, "2026-12-22T12:00:00Z", fake_notice(), "Bot")
+    still_firing(fake, [notice])
+    o.poll()
+    assert raised(fake) == [] and labelled(fake) == [f"{R}/issues/999/labels"]
+    assert record["labelled"] is True
+
+    # Labelled, it isn't labelled again
+    fake.requests.clear()
+    o.poll()
+    assert labelled(fake) == []
+
+
+def fake_notice():
+    return "<!-- claude-orchestrator: notice still-firing -->\nThe alert on #1 is still firing."
+
+
+def test_the_same_event_retries_a_failed_label():
+    fake = FakeGitHub()
+    failed_run(fake)
+    o, _ = make(fake)
+    with_record(o, event="run-100-3")
+    o.state.data["giveUps"][f"failedrerun {REPO}#1".lower()].update(labelled=False, repo=REPO)
+    url = o.raise_give_up(fake.client(), REPO, 1, "failedRerun", "run-100-3", "t", "e")
+    assert url.endswith("/issues/50") and labelled(fake) == [f"{R}/issues/50/labels"]
+
+
+@pytest.mark.parametrize("status_", [404, 410])
+def test_a_deleted_or_transferred_issue_is_replaced(status_):
+    fake = FakeGitHub()
+    failed_run(fake)
+    fake.replace("GET", f"{R}/issues/50", {"message": "Not Found"}, status=status_)
+    o, _ = make(fake)
+    with_record(o)
+    o.poll()
+    assert len(raised(fake)) == 1
+    assert o.state.data["giveUps"][f"failedrerun {REPO}#1".lower()]["issue"] == 999
+
+
+def test_an_issue_it_cant_read_for_now_is_tried_again_later():
+    fake = FakeGitHub()
+    failed_run(fake)
+    fake.replace("GET", f"{R}/issues/50", {"message": "Server Error"}, status=500)
+    o, _ = make(fake)
+    with_record(o)
+    o.poll()
+    assert raised(fake) == []
+    # The record is unchanged, so the next give-up tries again
+    assert o.state.data["giveUps"][f"failedrerun {REPO}#1".lower()]["event"] == "run-99-3"
