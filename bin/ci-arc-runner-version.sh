@@ -7,9 +7,11 @@
 # workflow's release on main doesn't reuse a version already on Docker Hub, see Image versions in
 # .github/actions/claude-agent/agent-policy.md.
 # IMAGE_DIR, VALUES and VALUES_KEY check another image the same way, e.g. bin/ci-claude-orchestrator.sh's
-# images/claude-orchestrator, whose chart's appVersion is its version.
+# images/claude-orchestrator, whose chart's appVersion is its version. A base that isn't on the default branch,
+# DEFAULT_BRANCH_REF, origin/main by default, e.g. a branch's previous push, is replaced by the branch's merge base with
+# it, so a branch's second push isn't compared with a version its first push already raised.
 # Usage: bin/ci-arc-runner-version.sh [<base commit> [<head commit>]]
-# Version: 1.2
+# Version: 1.3
 
 set -euo pipefail
 
@@ -42,6 +44,20 @@ echo "ok ${VALUES}'s ${VALUES_KEY} is ${version}"
 if [[ -z "${BASE}" || "${BASE}" =~ ^0+$ ]] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
     echo "no base commit, not checking that the version was raised"
     exit 0
+fi
+
+# A push to a branch other than the default one has its previous push as its base, which may already have raised the
+# version, so a second push that changes the image again would fail, issue #251. When the base isn't on the default
+# branch, compare with the commit the branch left it at, its merge base with it, as the pull request's check does.
+# DEFAULT_BRANCH_REF, by default origin/main, which a fetch-depth 0 checkout has. Without it, the base is used as given
+default_ref="${DEFAULT_BRANCH_REF:-origin/main}"
+if git rev-parse -q --verify "${default_ref}^{commit}" > /dev/null &&
+    ! git merge-base --is-ancestor "${BASE}" "${default_ref}" 2> /dev/null; then
+    fork="$(git merge-base "${default_ref}" "${HEAD}" 2> /dev/null || true)"
+    if [[ -n "${fork}" ]]; then
+        echo "the base ${BASE} isn't on ${default_ref}, comparing with the branch's merge base with it, ${fork}"
+        BASE="${fork}"
+    fi
 fi
 
 # Not the tests either, they aren't in the image, see its .dockerignore
