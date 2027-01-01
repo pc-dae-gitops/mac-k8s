@@ -61,6 +61,10 @@ someone sets one, issue #183. Releases before 0.10.0 reject config.actions.allow
 {{- end -}}
 {{- end -}}
 {{- end -}}
+{{- /* The daily review, issue #250, only while it is enabled, so a release before 0.21.0 sees the config it did */ -}}
+{{- if not (and (kindIs "map" $config.dailyReview) $config.dailyReview.enabled) -}}
+{{- $_ := unset $config "dailyReview" -}}
+{{- end -}}
 {{- $_ := set $config "dataDir" "/data" -}}
 {{- $_ := set $config "listenPort" (int .Values.service.port) -}}
 {{- toPrettyJson $config -}}

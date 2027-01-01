@@ -19,6 +19,12 @@ imagePullSecretName: ""
 # runs. No installation IDs, the server looks each repository's up
 githubAppSecret: claude-orchestrator-github-app
 
+# Optional: a Secret holding a read-only New Relic user's API key, for the daily review's observability sweep, issue
+# #250, as the server's NEW_RELIC_API_KEY. Without it, or with name "", the sweep doesn't run
+newRelicApiKeySecret:
+  name: ""
+  key: new_relic_api_key
+
 # The volume for the sessions and the merges in progress
 storageClass: ""
 storageSize: 2Gi
@@ -140,6 +146,30 @@ config:
   # repository's events are refused, and its agent runs directly. Releases before 0.17.0 reject it, set it only once
   # the pinned imageTag is 0.17.0 or later
   repositories: []
+  # The daily review, issue #250: once a day, at time, UTC, the server builds a digest of the last 24 hours in code:
+  # the agent's token use per issue, pull request, repository and scheduler class, its most common Bash command shapes,
+  # repeated tool-call sequences and largest tool outputs, from the session store's transcripts, its own events,
+  # cluster-action calls, nudges, reruns, approve-again comments and merge give-ups, and, with newRelic's accountId and
+  # cluster and newRelicApiKeySecret, a New Relic sweep of error logs, restarts, OOMKills, Pending pods, incidents and
+  # PVC usage. It compares it with the previous day's and opens an issue labelled daily-review, or updates the one still
+  # open, for one agent run, with model as a model:<name> label, that raises at most maxIssues issues for the patterns
+  # worth acting on, then closes it. The scheduler gets a daily-review class at priority, below issue's 100, unless its
+  # classes already have one, so it only runs when there is room. dryRun logs the digest and opens no issue, as the
+  # server's own dryRun does. repo is where its issue is opened, one of repositories, the first when "". Left out of
+  # config.json while enabled is false, so releases before 0.21.0 see no change. See images/claude-orchestrator/README.md
+  dailyReview:
+    enabled: false
+    time: "06:00"
+    maxIssues: 3
+    model: sonnet
+    priority: 50
+    dryRun: false
+    repo: ""
+    newRelic:
+      accountId: ""
+      region: US
+      # The cluster's name in New Relic: clusterName on the Kubernetes samples, cluster_name on logs
+      cluster: ""
   # The recovery actions API, issue #136: the agent's cluster-action asks the server to restart a Deployment,
   # StatefulSet or DaemonSet, delete something Flux or a controller recreates, reconcile a Flux object, force a
   # HelmRelease, suspend and resume a Kustomization or HelmRelease, or clear a HelmRelease stuck uninstalling, never to

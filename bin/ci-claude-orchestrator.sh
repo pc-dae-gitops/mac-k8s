@@ -16,6 +16,9 @@
 # logNamespaces, none by default, with a Role in each, and that the chart's contextBundle is the server's, issue #251,
 # and runs
 # bin/test/claude-orchestrator-admission-test.sh, which checks the RBAC and admission policy against a real API server.
+# Checks the daily review, issue #250: config.dailyReview is left out of config.json while it is off, the server loads
+# it when it is on, its scheduler class is below issue, and newRelicApiKeySecret gives the server an optional
+# NEW_RELIC_API_KEY.
 # Checks the image's version, images/claude-orchestrator/VERSION, is the
 # chart's appVersion, and, given a base commit, that a change to the image raises it, with bin/ci-arc-runner-version.sh,
 # and that the chart's default imageTag is latest, which the configuration repositories override, issue #153.
@@ -285,6 +288,58 @@ assert c.events_repository_for("claude-a-b", "claude-runner-sa") is None
 ' "${work}/events-config.json") || fail "the server doesn't map the eventsNamespace's runners to their repository"
 [[ "$(yq 'select(.kind == "Service") | .spec.type' "${work}/default.yaml")" == ClusterIP ]] ||
     fail "the session store isn't cluster-internal"
+
+echo "--- the daily review in the chart, issue #250"
+# Off by default, and then left out of config.json, so an earlier release sees no change
+[[ "$(yq 'select(.kind == "ConfigMap" and .metadata.name == "claude-orchestrator") | .data["config.json"]' \
+    "${work}/default.yaml" | jq 'has("dailyReview")')" == false ]] ||
+    fail "config.json has dailyReview while config.dailyReview.enabled is false"
+grep -qx NEW_RELIC_API_KEY <<< "$(yq 'select(.kind == "StatefulSet") | .spec.template.spec.containers[0].env[].name' \
+    "${work}/default.yaml")" && fail "the server gets NEW_RELIC_API_KEY without newRelicApiKeySecret.name"
+helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator -f "${work}/repos.yaml" \
+    --set config.dailyReview.enabled=true --set config.dailyReview.maxIssues=2 \
+    --set config.dailyReview.newRelic.accountId=8638414 --set config.dailyReview.newRelic.region=EU \
+    --set config.dailyReview.newRelic.cluster=kind --set newRelicApiKeySecret.name=claude-newrelic \
+    > "${work}/review.yaml" || fail "helm template with config.dailyReview.enabled"
+kubeconform -strict -summary -kubernetes-version "${KUBERNETES_VERSION}" "${work}/review.yaml" ||
+    fail "kubeconform with config.dailyReview.enabled"
+[[ "$(yq 'select(.kind == "StatefulSet") | .spec.template.spec.containers[0].env[] | select(.name == "NEW_RELIC_API_KEY") |
+    .valueFrom.secretKeyRef | .name + "," + .key + "," + (.optional | tostring)' "${work}/review.yaml")" == \
+    "claude-newrelic,new_relic_api_key,true" ]] ||
+    fail "newRelicApiKeySecret doesn't give the server an optional NEW_RELIC_API_KEY from its Secret"
+yq 'select(.kind == "ConfigMap" and .metadata.name == "claude-orchestrator") | .data["config.json"]' "${work}/review.yaml" \
+    > "${work}/review-config.json"
+yq 'select(.kind == "ConfigMap" and .metadata.name == "claude-orchestrator-scheduler") | .data["scheduler.json"]' \
+    "${work}/review.yaml" > "${work}/review-scheduler.json"
+(cd "${IMAGE_DIR}" && "${PYTHON:-python3}" -c '
+import json, sys
+sys.path.insert(0, ".")
+from claude_orchestrator import config
+from claude_orchestrator.scheduler import parse_rules, with_daily_review
+c = config.load(sys.argv[1])
+r = c.daily_review
+assert (r.enabled, r.time, r.max_issues, r.model, r.priority, r.dry_run) == (True, "06:00", 2, "sonnet", 50, False), r
+assert (r.newrelic_account, r.newrelic_region, r.newrelic_cluster) == ("8638414", "EU", "kind"), r
+rules = with_daily_review(parse_rules(json.load(open(sys.argv[2]))), c)
+classes = [(k["name"], k["priority"]) for k in rules["classes"]]
+assert classes == [("alert", 300), ("pull-request", 200), ("daily-review", 50), ("issue", 100)], classes
+' "${work}/review-config.json" "${work}/review-scheduler.json") ||
+    fail "the server doesn't load the chart's dailyReview, or its scheduler class isn't below issue"
+if helm template x "${CHART}" -f "${work}/repos.yaml" --set config.dailyReview.enabled=true \
+    --set config.dailyReview.time=6am > "${work}/bad-review.yaml" 2> /dev/null; then
+    yq 'select(.kind == "ConfigMap" and .metadata.name == "claude-orchestrator") | .data["config.json"]' \
+        "${work}/bad-review.yaml" > "${work}/bad-review.json"
+    (cd "${IMAGE_DIR}" && "${PYTHON:-python3}" -c '
+import sys
+sys.path.insert(0, ".")
+from claude_orchestrator import config
+try:
+    config.load(sys.argv[1])
+except ValueError:
+    sys.exit(0)
+sys.exit(1)
+' "${work}/bad-review.json") || fail "the server takes a dailyReview.time of 6am"
+fi
 
 echo "--- the recovery actions in the chart"
 helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator -f "${work}/repos.yaml" \

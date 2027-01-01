@@ -65,6 +65,17 @@ spec:
             {{- end }}
             - name: LOG_FORMAT
               value: {{ .Values.logFormat | default "text" | quote }}
+            {{- with .Values.newRelicApiKeySecret }}
+            {{- if .name }}
+            # The daily review's observability sweep, issue #250, optional
+            - name: NEW_RELIC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .name }}
+                  key: {{ .key | default "new_relic_api_key" }}
+                  optional: true
+            {{- end }}
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

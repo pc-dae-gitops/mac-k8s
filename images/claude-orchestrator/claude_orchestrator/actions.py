@@ -178,6 +178,8 @@ class Actions:
             self.denied.add(namespace)
         self.limits = RateLimiter(self.settings.max_per_hour, self.settings.max_per_object, clock,
                                   self.settings.per_object_window_minutes)
+        # The daily review's event log, issue #250, review.EventLog, or None
+        self.recorder = None
 
     @property
     def dry_run(self) -> bool:
@@ -196,6 +198,12 @@ class Actions:
         obj = f"{request.get('kind', '?')} {request.get('namespace', '?')}/{request.get('name', '?')}"
         log.info("action %s %s for %s#%s: %d %s", request.get("action", "?"), obj, repository.repo, number, status,
                  answer["message"])
+        if self.recorder is not None:
+            # For the daily review, issue #250: the call, never the request's reason
+            kind = request["_kind"].kind if request.get("_kind") else request.get("kind", "?")
+            self.recorder.record("cluster-action", action=str(request.get("action", "?"))[:40],
+                                 object=f"{kind}/{request.get('namespace', '?')}/{request.get('name', '?')}"[:160],
+                                 status=status, dryRun=bool(self.dry_run), ref=f"{repository.repo}#{number}")
         return status, answer
 
     def parse(self, raw: bytes) -> Dict:

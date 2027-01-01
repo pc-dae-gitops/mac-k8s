@@ -214,11 +214,47 @@ class GiveUpIssues:
         return self.enabled and self.kinds.get(kind, True)
 
 
+# The daily review's issue label, and its scheduler class's name, issue #250
+DAILY_REVIEW_LABEL = "daily-review"
+HHMM = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
+MODEL_NAME = re.compile(r"^[a-z0-9][a-z0-9.-]{0,39}$")
+LABEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._:-]{0,49}$")
+
+
+@dataclass
+class DailyReview:
+    """The daily review, issue #250: a digest of the last day's agent activity, the server's events and an
+    observability sweep, built in code, for one low-priority agent run. Off unless enabled, see review.py."""
+
+    enabled: bool = False
+    # When it runs each day, HH:MM, UTC
+    time: str = "06:00"
+    # The most issues the agent may raise from one review, in its instructions
+    max_issues: int = 3
+    # The agent's model for the review, a name from claude-agent.yaml's models, put on the issue as a model:<name>
+    # label, "" for the workflow's default
+    model: str = "sonnet"
+    # The scheduler class it adds, before the last class, when the rules have none named daily-review: below issue's
+    # 100, so the review only runs when there is room
+    priority: int = 50
+    # Logs the digest and opens no issue. The server's own dryRun makes it one too
+    dry_run: bool = False
+    # The repository its issue is opened on, one of repositories, the first when empty
+    repo: str = ""
+    label: str = DAILY_REVIEW_LABEL
+    # New Relic, for the observability sweep, only run when the account and the NEW_RELIC_API_KEY environment
+    # variable are set. cluster is the cluster's name in New Relic, clusterName, or cluster_name on logs
+    newrelic_account: str = ""
+    newrelic_region: str = "US"
+    newrelic_cluster: str = ""
+
+
 @dataclass
 class Config:
     repositories: List[Repository]
     actions: Actions = field(default_factory=Actions)
     give_up_issues: GiveUpIssues = field(default_factory=GiveUpIssues)
+    daily_review: DailyReview = field(default_factory=DailyReview)
     agent_bot: str = "pc-dae-claude-agent[bot]"
     orchestrator_bot: str = "pc-dae-claude-orchestrator[bot]"
     trigger_phrase: str = "@claude"
@@ -398,7 +434,8 @@ def parse(data: dict) -> Config:
         )
     kwargs = {"actions": parse_actions(data.get("actions") or {}),
               "give_up_issues": parse_give_up_issues(data.get("giveUpIssues") or {}),
-              "context_bundle": parse_bundle(data.get("contextBundle"))}
+              "context_bundle": parse_bundle(data.get("contextBundle")),
+              "daily_review": parse_daily_review(data.get("dailyReview") or {}, repos)}
     for key, attr in _KEYS.items():
         if key in data and data[key] is not None:
             kwargs[attr] = data[key]
@@ -518,6 +555,51 @@ def parse_actions(data: dict) -> Actions:
         if not isinstance(value, int) or isinstance(value, bool) or value < 1:
             raise ValueError(f"actions.{key} must be a whole number above 0, not {value!r}")
     return actions
+
+
+_DAILY_REVIEW_KEYS = {"enabled": "enabled", "time": "time", "maxIssues": "max_issues", "model": "model",
+                      "priority": "priority", "dryRun": "dry_run", "repo": "repo", "label": "label"}
+_NEWRELIC_KEYS = {"accountId": "newrelic_account", "region": "newrelic_region", "cluster": "newrelic_cluster"}
+
+
+def parse_daily_review(data: dict, repos: List[Repository]) -> DailyReview:
+    """config.dailyReview, issue #250, checked, so a typo stops the server rather than being ignored."""
+    if not isinstance(data, dict):
+        raise ValueError("dailyReview must be an object")
+    unknown = set(data) - set(_DAILY_REVIEW_KEYS) - {"newRelic"}
+    if unknown:
+        raise ValueError(f"dailyReview has unknown keys {sorted(unknown)}")
+    kwargs = {attr: data[key] for key, attr in _DAILY_REVIEW_KEYS.items() if data.get(key) is not None}
+    newrelic = data.get("newRelic") or {}
+    if not isinstance(newrelic, dict) or set(newrelic) - set(_NEWRELIC_KEYS):
+        raise ValueError(f"dailyReview.newRelic may only have {sorted(_NEWRELIC_KEYS)}")
+    kwargs.update({attr: str(newrelic[key]) for key, attr in _NEWRELIC_KEYS.items() if newrelic.get(key) is not None})
+    review = DailyReview(**kwargs)
+    for key in ("enabled", "dry_run"):
+        if not isinstance(getattr(review, key), bool):
+            raise ValueError(f"dailyReview.{key} must be true or false")
+    if not isinstance(review.time, str) or not HHMM.match(review.time):
+        raise ValueError(f"dailyReview.time {review.time!r} isn't HH:MM, UTC, e.g. 06:00")
+    if not isinstance(review.max_issues, int) or isinstance(review.max_issues, bool) or not 0 <= review.max_issues <= 20:
+        raise ValueError(f"dailyReview.maxIssues must be a whole number from 0 to 20, not {review.max_issues!r}")
+    if not isinstance(review.priority, int) or isinstance(review.priority, bool):
+        raise ValueError(f"dailyReview.priority must be a whole number, not {review.priority!r}")
+    if not isinstance(review.model, str) or (review.model and not MODEL_NAME.match(review.model)):
+        raise ValueError(f"dailyReview.model {review.model!r} isn't a model's name, e.g. sonnet, or \"\"")
+    if not isinstance(review.label, str) or not LABEL_NAME.match(review.label):
+        raise ValueError(f"dailyReview.label {review.label!r} isn't a label's name")
+    if review.repo and not any(r.repo.lower() == str(review.repo).lower() for r in repos):
+        raise ValueError(f"dailyReview.repo {review.repo} isn't one of repositories")
+    if review.enabled and not repos:
+        raise ValueError("dailyReview is enabled, but there are no repositories to open its issue on")
+    if review.newrelic_account and not re.match(r"^[0-9]{1,12}$", review.newrelic_account):
+        raise ValueError(f"dailyReview.newRelic.accountId {review.newrelic_account!r} isn't an account's ID")
+    review.newrelic_region = review.newrelic_region.upper()
+    if review.newrelic_region not in ("US", "EU"):
+        raise ValueError(f"dailyReview.newRelic.region {review.newrelic_region!r} isn't US or EU")
+    if not re.match(r"^[A-Za-z0-9._-]{0,100}$", review.newrelic_cluster):
+        raise ValueError(f"dailyReview.newRelic.cluster {review.newrelic_cluster!r} isn't a cluster's name")
+    return review
 
 
 def parse_kinds(data) -> Dict[str, Kind]:

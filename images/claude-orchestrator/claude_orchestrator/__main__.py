@@ -2,7 +2,8 @@
 APIs and the scheduler that starts the agent's runs, issue #204, and the poll loop.
 
 usage: python -m claude_orchestrator [--config <file>] [--once]
-Environment: GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY, the orchestrator GitHub App's, from its Secret. Without them only
+Environment: GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY, the orchestrator GitHub App's, from its Secret, and, for the
+daily review's observability sweep, issue #250, NEW_RELIC_API_KEY, a read-only user's key, optional. Without them only
 the session store runs, the poll loop logs that it can't start. For a dry run from a laptop, --once --dry-run with a
 GITHUB_TOKEN that can read the repositories polls once with it, e.g. GITHUB_TOKEN="$(gh auth token)".
 """
@@ -22,7 +23,8 @@ from .activities import Activities, Events, Managed
 from .github import AppAuth, GitHub
 from .kube import Kube, own_namespace
 from .orchestrator import Orchestrator, State
-from .scheduler import Scheduler
+from .review import DailyReview, EventLog, NewRelic, next_time
+from .scheduler import Scheduler, classify
 from .sessions import SessionStore, TokenReviewer, serve
 
 log = logging.getLogger("claude_orchestrator")
@@ -76,6 +78,10 @@ def main(argv=None) -> int:
                           merges=lambda: list(holder["state"].merges.values()) if "state" in holder else [],
                           managed=managed)
     events = Events(TokenReviewer(config.events_audience), activities, managed, scheduler)
+    # The daily review, issue #250: the poll and the recovery actions record their events for it
+    review_settings = config.daily_review
+    recorder = EventLog(os.path.join(config.data_dir, "daily-review", "events.jsonl")) \
+        if review_settings.enabled and not args.once else None
     if not args.once:
         if config.actions.enabled and auth:
             # Its own GitHub clients, the HTTP server's threads don't share the poll's
@@ -87,6 +93,7 @@ def main(argv=None) -> int:
                 return action_clients[repo.lower()]
 
             actions = Actions(config, Kube(), action_client, own_namespace())
+            actions.recorder = recorder
             log.info("recovery actions on, dry run %s, denied namespaces %s", actions.dry_run,
                      ", ".join(sorted(actions.denied)))
         elif config.actions.enabled:
@@ -119,8 +126,31 @@ def main(argv=None) -> int:
 
     orchestrator = Orchestrator(config, client, State(os.path.join(config.data_dir, "state.json")),
                                 activities=activities)
+    orchestrator.recorder = recorder
     state = orchestrator.state
     holder["state"] = state
+    if recorder is not None:
+        def activity_class(repo: str, number: int) -> str:
+            a = activities.get(repo, number)
+            return classify(scheduler.rules, a)["name"] if a and a.get("enriched") else "unknown"
+
+        key = os.environ.get("NEW_RELIC_API_KEY", "").strip()
+        newrelic = NewRelic(int(review_settings.newrelic_account), review_settings.newrelic_region, key) \
+            if key and review_settings.newrelic_account and review_settings.newrelic_cluster else None
+        # Its own GitHub clients, it runs in its own thread
+        review_clients = {}
+
+        def review_client(repo: str) -> GitHub:
+            if repo.lower() not in review_clients:
+                review_clients[repo.lower()] = GitHub(config.github_api, lambda: auth.token(repo))
+            return review_clients[repo.lower()]
+
+        review = DailyReview(config, review_client, store.directory, activity_class, newrelic, events=recorder)
+        log.info("daily review on, next at %s, %s, observability sweep %s", next_time(time.time(), review_settings.time),
+                 "a dry run" if review.dry_run else f"opening its issue on "
+                 f"{review_settings.repo or config.repositories[0].repo}",
+                 "on" if newrelic else "off, it needs NEW_RELIC_API_KEY and dailyReview.newRelic's accountId and cluster")
+        threading.Thread(target=review.loop, args=(stop,), name="daily-review", daemon=True).start()
     if not args.once:
         log.info("scheduler %s, events API on for %s", "starting the agent's runs" if scheduler.dispatching() else
                  "off, the agent runs directly: dryRun, rules.enabled false or no GitHub App",
