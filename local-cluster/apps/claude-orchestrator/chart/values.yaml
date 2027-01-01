@@ -30,6 +30,12 @@ resources:
   limits:
     memory: 256Mi
 
+# The server's log format, LOG_FORMAT, issue #252: json, one JSON object per line with time, level, logger, message
+# and, on warnings and errors, a stable event, e.g. merge_give_up, github_error or poll_exception, and a traceback in
+# exception, which New Relic parses into attributes to alert on, or text, one line per message as before. An image
+# older than 0.20.0 ignores it and logs text
+logFormat: json
+
 # Extra environment, e.g. HTTPS_PROXY and NO_PROXY behind a corporate proxy, or LOG_LEVEL: DEBUG
 extraEnv: []
 
@@ -86,6 +92,22 @@ config:
   # on the head commit
   mergeWaitMinutes: 60
   mergeGiveUpMinutes: 360
+  # Issues for the agent when the server gives up, issue #252: on a merge still waiting mergeGiveUpMinutes after its
+  # approval, merge, an agent run's job still queued after maxReruns, queuedRerun, an agent run still failing after
+  # maxReruns, failedRerun, or an alert still firing after alertRenudgeMax nudges, stillFiring. Each still posts its
+  # notice, which links the issue. The issue is labelled label and carries the origin marker of the issue or pull
+  # request it gave up on, so the agent reports back there. One issue per kind and issue or pull request: a later give-up
+  # nudges the agent on it while it is open, reopens it when it closed less than reopenHours ago, else raises a new one.
+  # At most maxPerDay issues, reopens and nudges a day, UTC. kinds turns each off, enabled false all of them
+  giveUpIssues:
+    enabled: true
+    maxPerDay: 10
+    reopenHours: 24
+    kinds:
+      merge: true
+      queuedRerun: true
+      failedRerun: true
+      stillFiring: true
   mergeWatchMinutes: 60
   sessionAudience: claude-session-store
   # The arc-runners chart's agent-session sends sessions of up to 50MB uncompressed, CLAUDE_AGENT_SESSION_MAX_MB

@@ -8,7 +8,7 @@ import pytest
 from claude_orchestrator.config import parse
 from claude_orchestrator.orchestrator import NOTICE, Orchestrator, State, parse_time
 
-from .fake import AGENT, ORCHESTRATOR, REPO, FakeGitHub, comment, issue, run, status, user
+from .fake import API, AGENT, ORCHESTRATOR, REPO, FakeGitHub, comment, issue, run, status, user
 
 NOW = parse_time("2026-12-22T12:00:00Z")
 SHA = "a" * 40
@@ -263,9 +263,11 @@ def test_a_run_rerun_max_reruns_times_gets_the_notice_saying_so():
     held_back(fake, [AUTHORISED, job(2, "claude / agent")], attempt=3)
     o, _ = make(fake)
     o.poll()
-    [(method, path, body)] = fake.writes()
+    # It raises an issue for the agent, issue #252, and the notice links it
+    raised, label, (method, path, body) = fake.writes()
+    assert raised[:2] == ("POST", f"{R}/issues") and label[1] == f"{R}/issues/999/labels"
     assert (method, path) == ("POST", f"{R}/issues/1/comments")
-    assert "queued, attempt 3" in body["body"]
+    assert "queued, attempt 3" in body["body"] and f"look into it on {API}/created" in body["body"]
     assert "has been queued since 2026-12-22T11:00:10Z, in attempt 3" in body["body"]
     assert "won't again" in body["body"] and "runner scale set" in body["body"]
 

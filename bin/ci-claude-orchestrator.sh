@@ -10,14 +10,15 @@
 # allowed, and that the chart and the server both refuse an invalid one, issue #166, that delete-orphaned grants only
 # get and delete on its kinds and its own admission rule, issue #242, that config.json leaves out the
 # default kinds and allowed and that every earlier release from 0.8.0 loads it, bin/ci-claude-orchestrator-compat.sh,
-# and its test, issue #183, and runs
+# and its test, issue #183, that the chart renders giveUpIssues and LOG_FORMAT json, refuses another logFormat, and that
+# the server with LOG_FORMAT=json logs one JSON object per line, issue #252, and runs
 # bin/test/claude-orchestrator-admission-test.sh, which checks the RBAC and admission policy against a real API server.
 # Checks the image's version, images/claude-orchestrator/VERSION, is the
 # chart's appVersion, and, given a base commit, that a change to the image raises it, with bin/ci-arc-runner-version.sh,
 # and that the chart's default imageTag is latest, which the configuration repositories override, issue #153.
 # Installs hadolint and kubeconform with bin/ci-tools.sh. Needs python3, helm, yq and jq.
 # Usage: bin/ci-claude-orchestrator.sh [<base commit> [<head commit>]]
-# Version: 1.10
+# Version: 1.11
 
 set -euo pipefail
 
@@ -103,11 +104,30 @@ assert [r.version_files for r in c.repositories] == [["images/*/VERSION"], ["VER
     "the repositories versionFiles must reach the server, and default to every VERSION file, issue #182"
 assert [r.components_file for r in c.repositories] == [".github/merge-components.json", "ci/components.json"], \
     "the repositories componentsFile must reach the server, and default to .github/merge-components.json, issue #189"
+g = c.give_up_issues
+assert (g.enabled, g.max_per_day, g.reopen_hours) == (True, 10, 24), "the chart must set giveUpIssues, issue #252"
+assert g.kinds == {"merge": True, "queuedRerun": True, "failedRerun": True, "stillFiring": True}, g.kinds
 assert [(r.repo, r.namespace, r.merge) for r in c.repositories] == [
     ("pc-dae-gitops/mac-k8s", "claude-pc-dae-gitops-mac-k8s", True),
     ("pc-dae-voters/voters", "claude-pc-dae-voters-voters", False)], c.repositories
 ' "${work}/config.json") || fail "the chart's config.json isn't one the server loads, or not as expected"
 
+# The log format, issue #252: json by default, text when set, nothing else
+[[ "$(yq 'select(.kind == "StatefulSet") | .spec.template.spec.containers[0].env[] | select(.name == "LOG_FORMAT") |
+    .value' "${work}/repos-out.yaml")" == json ]] || fail "the chart must set LOG_FORMAT json by default, issue #252"
+[[ "$(helm template x "${CHART}" --set logFormat=text | yq 'select(.kind == "StatefulSet") |
+    .spec.template.spec.containers[0].env[] | select(.name == "LOG_FORMAT") | .value')" == text ]] ||
+    fail "logFormat=text must set LOG_FORMAT text"
+if helm template x "${CHART}" --set logFormat=xml > /dev/null 2>&1; then
+    fail "the chart must refuse logFormat xml"
+fi
+# The server logs JSON lines with LOG_FORMAT=json: without the App's credentials it logs an error and exits 1
+(cd "${IMAGE_DIR}" && env -u GITHUB_APP_ID -u GITHUB_APP_PRIVATE_KEY -u GITHUB_TOKEN LOG_FORMAT=json \
+    "${work}/venv/bin/python" -m claude_orchestrator --config "${work}/config.json" --once \
+    > /dev/null 2> "${work}/json.log") && fail "the server polled without the App's credentials"
+jq -e -s 'length > 0 and all(.[]; has("time") and has("level") and has("logger") and has("message")) and
+    any(.[]; .level == "ERROR" and .event == "no_github_app")' "${work}/json.log" > /dev/null ||
+    { cat "${work}/json.log" >&2; fail "LOG_FORMAT=json didn't log JSON lines with time, level, logger, message and event"; }
 [[ "$(yq '.config | has("runnerPrefix")' "${CHART}/values.yaml")" == true ]] ||
     fail "values.yaml doesn't declare config.runnerPrefix, aws-eks-voters' bin/ci-apps.sh relies on it"
 # The EKS cluster's server

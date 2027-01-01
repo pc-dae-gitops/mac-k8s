@@ -1,5 +1,5 @@
 **Classification:** Internal
-**Document Status:** Draft v0.9
+**Document Status:** Draft v0.10
 **Review Status:** Unreviewed AI output
 
 # Claude orchestration server
@@ -178,10 +178,53 @@ open pull requests the agent opened:
      broken up, saying a human should look, and doesn't nudge about it again. `alertRenudgeMax: 0` turns it off.
    - In a dry run, it logs `dry run, would nudge <repo>#<number>, its alert still firing at <time> since the agent
      answered at <time>`.
+6. **An issue for the agent when it gives up, issue #252.** The aim is that a human only approves pull requests, so
+   each give-up also raises an issue for the agent, as well as its notice, which links the issue:
+   - `merge`: a merge still waiting for the agent's runs or the workflow runs `mergeGiveUpMinutes` after its approval,
+     or still unable to compare the pull request with its base branch by then.
+   - `queuedRerun`: an agent run's job still queued after `maxReruns` cancels and reruns, or one it couldn't cancel.
+   - `failedRerun`: an agent run still failing after `maxReruns` reruns. The agent is nudged on the item as before.
+   - `stillFiring`: an alert still firing after `alertRenudgeMax` nudges.
+   - The issue is raised on the repository of the issue or pull request it gave up on, labelled `label`, with the
+     evidence, the runs and times, and its `<!-- claude-origin: <repo>#<number> -->` marker, so the agent reports back
+     there with `report-origin`, and a `<!-- claude-give-up: <kind> <repo>#<number> -->` marker. Like the other issues
+     it raises, it doesn't mention the trigger phrase: its author starts the agent.
+   - One issue per kind and issue or pull request, its fingerprint, recorded in `/data/state.json` with the event it
+     was raised for, e.g. the run and its attempt. The same event again does nothing. A new one nudges the agent on the
+     issue while it is open, reopens it and nudges the agent when it closed less than `giveUpIssues.reopenHours` ago,
+     as the alert workflow reopens an alert's issue, #245, and otherwise raises a new issue.
+   - The label is what starts the agent, so a label that fails is tried again each poll until it is added. A recorded
+     issue that has been deleted or transferred, a 404, is replaced with a new one.
+   - At most `giveUpIssues.maxPerDay` issues, reopens and nudges a day, UTC. Past it, the notice is still posted,
+     without a link, and the log has a `give_up_capped` warning.
+   - `giveUpIssues.kinds.<kind>: false` turns a kind off, `giveUpIssues.enabled: false` all of them. A give-up on an
+     issue that is itself a give-up issue never raises another.
+   - In a dry run, it logs `dry run, would raise an issue on <repo>: <title>`.
 
 The merges in progress are kept in `/data/state.json`, so a restart carries on. Everything else comes from GitHub's
 markers each poll. The GET requests are conditional on their last ETag, so the repeated polls barely touch the rate
 limit.
+
+### Its logs
+
+`LOG_FORMAT=json`, the chart's `logFormat: json` default, logs one JSON object per line, issue #252: `time`, UTC with
+milliseconds, `level`, `logger` and `message`, and on warnings and errors a stable `event`, and an exception's traceback
+in `exception`, in the same line. New Relic parses a JSON line into attributes, so its alerts can use `level`, `event`
+and `exception`. The events:
+
+| Event | When |
+| --- | --- |
+| `merge_give_up` | A merge gave up at `mergeGiveUpMinutes` |
+| `rerun_give_up` | An agent run still queued or failing after `maxReruns` |
+| `still_firing_give_up` | An alert still firing after `alertRenudgeMax` nudges |
+| `give_up_issue`, `give_up_capped` | It raised a give-up issue, or didn't, for `giveUpIssues.maxPerDay` |
+| `poll_exception` | An unexpected exception in a poll, a merge, or the scheduler, with its traceback |
+| `github_error`, `kube_error` | A warning or error about a failed GitHub or Kubernetes API call |
+| `no_github_app`, `config_error` | No App credentials, or a `LOG_FORMAT` it doesn't know, when it logs text |
+| `<module>_warning`, `<module>_error` | Any other warning or error, by its module, e.g. `scheduler_warning` |
+
+`LOG_FORMAT=text`, or unset, logs `<time> <level> <logger>: <message>` as before. `LOG_LEVEL` sets the level, `INFO` by
+default.
 
 ### Its comments
 
@@ -479,6 +522,8 @@ The chart's `config` values become `/etc/claude-orchestrator/config.json`. The m
 | `mergeGiveUpMinutes` | `360` | How long after an approval runs still going make it give up waiting, at least `mergeWaitMinutes`. Past `mergeWaitMinutes` it only posts a notice. A merge that gave up still merges once its runs pass |
 | `queuedRerunMinutes` | `10` | How long the agent's run for an unanswered comment can have a job queued before it is cancelled and rerun. `0` turns it off |
 | `alertLabel`, `alertRenudgeMinutes`, `alertRenudgeMax` | `alert`, `60`, `3` | Alert issues still firing this long after the agent answered are nudged, up to this many times per issue, then a notice asks a human to look. `alertRenudgeMax: 0` turns it off |
+| `giveUpIssues.enabled`, `maxPerDay`, `reopenHours` | `true`, `10`, `24` | Issues for the agent when it gives up, see "What it does each poll" item 6: at most `maxPerDay` a day, reopening one closed less than `reopenHours` ago |
+| `giveUpIssues.kinds` | `{merge, queuedRerun, failedRerun, stillFiring}`, all `true` | Turns each kind of give-up issue on or off |
 | `actions.enabled`, `actions.dryRun` | `false`, `true` | The recovery actions API, and whether it only says what it would do |
 | `actions.deniedNamespaces` | the system's, Flux's, Vault's, External Secrets' and Kyverno's | Namespaces it never acts in, as well as its own and the runners'. A list of your own must still name the seven defaults |
 | `actions.kinds` | the 14 kinds above | Each kind the actions may name: `{api, plural, aliases}` |
@@ -490,6 +535,9 @@ The chart's `config` values become `/etc/claude-orchestrator/config.json`. The m
 The App's ID and private key come from the `claude-orchestrator-github-app` Secret, in its `github_app_id` and
 `github_app_private_key` keys. It needs no installation IDs, as it looks each repository's installation up with the
 App's JWT. Without the Secret, only the session store runs.
+
+The chart's `logFormat`, `json` by default or `text`, sets `LOG_FORMAT`, see "Its logs". The chart refuses any other
+value. An image older than 0.20.0 ignores it and logs text.
 
 ## Deploying it
 
@@ -578,13 +626,13 @@ make test                      # pytest in a virtual environment
 | AI Model | Claude Opus 5.5 (`claude-opus-5-5`) |
 | AI Platform | Claude Code, through claude-code-action in GitHub Actions |
 | Human Accountable | Paul Carlton |
-| Date of Generation | 22 December 2026, updated 23, 26, 27, 28 and 29 December 2026 |
-| Document Status | Draft v0.9 |
+| Date of Generation | 22 December 2026, updated 23, 26, 27, 28 and 29 December 2026 and 01 January 2027 |
+| Document Status | Draft v0.10 |
 | Review Status | Unreviewed AI output |
 | Classification | Internal |
 | Intended Audience and Distribution Scope | The maintainers of pc-dae-gitops/mac-k8s and its configuration repositories |
 | Personal Data | No |
-| Known Limitations | Tested with recorded GitHub API responses, a local session store, and a read-only dry run against pc-dae-gitops/mac-k8s. Not yet run in the cluster or with the orchestrator GitHub App, which doesn't exist yet. The RUNNER_PREFIX checks are tested with recorded API responses, not with servers running in both clusters. The recovery actions are tested with a fake Kubernetes API, and their RBAC and admission policy against envtest's kube-apiserver with stand-in Flux CRDs, not yet in the kind or EKS cluster. The scheduler, issue #204, is tested with recorded GitHub API responses and a fake Kubernetes API, and `claude-agent.yaml`'s dispatched runs with a stubbed `gh`, not yet with a real `workflow_dispatch` |
+| Known Limitations | Tested with recorded GitHub API responses, a local session store, and a read-only dry run against pc-dae-gitops/mac-k8s. Not yet run in the cluster or with the orchestrator GitHub App, which doesn't exist yet. The RUNNER_PREFIX checks are tested with recorded API responses, not with servers running in both clusters. The recovery actions are tested with a fake Kubernetes API, and their RBAC and admission policy against envtest's kube-apiserver with stand-in Flux CRDs, not yet in the kind or EKS cluster. The scheduler, issue #204, is tested with recorded GitHub API responses and a fake Kubernetes API, and `claude-agent.yaml`'s dispatched runs with a stubbed `gh`, not yet with a real `workflow_dispatch`. The give-up issues and JSON logs, issue #252, are tested with recorded GitHub API responses and the server run once without credentials, not yet in the cluster, and New Relic's parsing of the JSON lines is inferred from Flux's JSON logs there, which it does parse |
 
 ## Input Document Register
 
@@ -607,4 +655,6 @@ make test                      # pytest in a virtual environment
 | IDR-016 | Issue #202, "Orchestrator and agent: dismiss an approval a rebase carried over and re-request the reviewer's review", raised from pc-dae-gitops/aws-eks-voters#377 | Conversation | pc-dae-gitops/mac-k8s, the Claude agent | 29 December 2026 | Internal | Dismissing carried-over approvals and requesting the approvers' reviews again with the approve-again comment, and its tests |
 | IDR-017 | Issue #204, "Design for orchestrator driven agent management" | Conversation | pc-dae-gitops/mac-k8s, Paul Carlton | 29 December 2026 | Internal | The events API, the activities, the scheduler's priorities, capacity and CI/CD holds, pausing, the status API and the fallback |
 | IDR-018 | Closed pull requests #177 and #193, the earlier designs for queueing the agent's runs and an intake events API | Source code | pc-dae-gitops/mac-k8s, the Claude agent | 29 December 2026 | Internal | The events API's TokenReview mapping, the arc-runners chart's projected token and the notify client, reused here |
+| IDR-019 | Issue #252, "Orchestrator: raise issues for the agent on give-ups, JSON logs, and an alert on Orchestrator errors", raised from #249, point 3 of its proposal, approved by Paul Carlton | Conversation | pc-dae-gitops/mac-k8s, the Claude agent and Paul Carlton | 01 January 2027 | Internal | The give-up kinds, the fingerprint, cap and per-kind switches, the JSON log fields and events, and the alert |
+| IDR-020 | New Relic Log attributes of the `claude-orchestrator` namespace and of the cluster's JSON logs, `nr-query` | Observability data | New Relic account 8638414, read only | 01 January 2027 | Internal | That the orchestrator's lines have only `message` today, and that New Relic parses a JSON line's `level` |
 | IDR-005 | AI Training Data / General Knowledge | AI Training Data / General Knowledge | Anthropic | June 2026 | Public | GitHub's REST API, including `workflow_dispatch`, Kubernetes TokenReviews, RBAC, ValidatingAdmissionPolicy and CEL, Flux's reconcile annotations and Python's standard library |

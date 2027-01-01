@@ -341,7 +341,7 @@ class Scheduler:
             try:
                 self.tick()
             except Exception:  # noqa: BLE001 - keep scheduling
-                log.exception("the scheduler's tick failed")
+                log.exception("the scheduler's tick failed", extra={"event": "poll_exception"})
             self.wake.wait(self.rules["tickSeconds"])
             self.wake.clear()
 
@@ -358,7 +358,7 @@ class Scheduler:
                     elif not a.get("enriched"):
                         self.enrich(key, a)
                 except Exception:  # noqa: BLE001 - one activity's failure mustn't stop the others
-                    log.exception("the scheduler couldn't update %s", key)
+                    log.exception("the scheduler couldn't update %s", key, extra={"event": "poll_exception"})
             snapshot = self.activities.snapshot()
             queued = [a for a in snapshot.values() if a["state"] == QUEUED]
             self.capacity = self.capacity_reader.read(self.rules) if self.capacity_reader else \

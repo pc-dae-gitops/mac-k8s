@@ -190,10 +190,33 @@ class Actions:
         return None
 
 
+# The give-ups that raise an issue for the agent, issue #252, by their giveUpIssues.kinds key
+GIVE_UP_KINDS = ("merge", "queuedRerun", "failedRerun", "stillFiring")
+
+
+@dataclass
+class GiveUpIssues:
+    """Issues for the agent when the server gives up, issue #252: a merge still waiting mergeGiveUpMinutes after its
+    approval, merge, an agent run's job still queued after maxReruns, queuedRerun, an agent run still failing after
+    maxReruns, failedRerun, and an alert still firing after alertRenudgeMax nudges, stillFiring. Each still posts its
+    notice, which links the issue. One issue per kind and issue or pull request: a give-up while it is open nudges the
+    agent on it, one that closed less than reopen_hours ago is reopened, and at most max_per_day issues, reopens and
+    nudges are raised a day, UTC."""
+
+    enabled: bool = True
+    max_per_day: int = 10
+    reopen_hours: int = 24
+    kinds: Dict[str, bool] = field(default_factory=lambda: {k: True for k in GIVE_UP_KINDS})
+
+    def on(self, kind: str) -> bool:
+        return self.enabled and self.kinds.get(kind, True)
+
+
 @dataclass
 class Config:
     repositories: List[Repository]
     actions: Actions = field(default_factory=Actions)
+    give_up_issues: GiveUpIssues = field(default_factory=GiveUpIssues)
     agent_bot: str = "pc-dae-claude-agent[bot]"
     orchestrator_bot: str = "pc-dae-claude-orchestrator[bot]"
     trigger_phrase: str = "@claude"
@@ -369,7 +392,8 @@ def parse(data: dict) -> Config:
                 events_service_account=events_service_account,
             )
         )
-    kwargs = {"actions": parse_actions(data.get("actions") or {})}
+    kwargs = {"actions": parse_actions(data.get("actions") or {}),
+              "give_up_issues": parse_give_up_issues(data.get("giveUpIssues") or {})}
     for key, attr in _KEYS.items():
         if key in data and data[key] is not None:
             kwargs[attr] = data[key]
@@ -403,6 +427,44 @@ def parse(data: dict) -> Config:
     if not RUNNER_PREFIX.match(config.runner_prefix):
         raise ValueError(f"runnerPrefix {config.runner_prefix!r} isn't a runner prefix, e.g. local or aws")
     return config
+
+
+def whole(value, minimum: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= minimum
+
+
+def parse_give_up_issues(data: dict) -> GiveUpIssues:
+    """config.giveUpIssues, issue #252: {enabled, maxPerDay, reopenHours, kinds: {merge, queuedRerun, failedRerun,
+    stillFiring}}, each key optional."""
+    if not isinstance(data, dict):
+        raise ValueError("giveUpIssues must be a map")
+    unknown = set(data) - {"enabled", "maxPerDay", "reopenHours", "kinds"}
+    if unknown:
+        raise ValueError(f"giveUpIssues has unknown keys: {', '.join(sorted(unknown))}")
+    result = GiveUpIssues()
+    if data.get("enabled") is not None:
+        if not isinstance(data["enabled"], bool):
+            raise ValueError(f"giveUpIssues.enabled must be true or false, not {data['enabled']!r}")
+        result.enabled = data["enabled"]
+    if data.get("maxPerDay") is not None:
+        if not whole(data["maxPerDay"], 0):
+            raise ValueError(f"giveUpIssues.maxPerDay must be a whole number, 0 or above, not {data['maxPerDay']!r}")
+        result.max_per_day = data["maxPerDay"]
+    if data.get("reopenHours") is not None:
+        if not whole(data["reopenHours"], 0):
+            raise ValueError(f"giveUpIssues.reopenHours must be a whole number, 0 or above, not "
+                             f"{data['reopenHours']!r}")
+        result.reopen_hours = data["reopenHours"]
+    kinds = data.get("kinds") or {}
+    if not isinstance(kinds, dict):
+        raise ValueError("giveUpIssues.kinds must be a map")
+    for kind, on in kinds.items():
+        if kind not in GIVE_UP_KINDS:
+            raise ValueError(f"giveUpIssues.kinds.{kind} isn't a give-up, one of {', '.join(GIVE_UP_KINDS)}")
+        if not isinstance(on, bool):
+            raise ValueError(f"giveUpIssues.kinds.{kind} must be true or false, not {on!r}")
+        result.kinds[kind] = on
+    return result
 
 
 _ACTION_KEYS = {

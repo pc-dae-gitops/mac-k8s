@@ -16,6 +16,7 @@ import threading
 import time
 
 from . import config as config_module
+from . import logs
 from .actions import Actions
 from .activities import Activities, Events, Managed
 from .github import AppAuth, GitHub
@@ -33,8 +34,15 @@ def main(argv=None) -> int:
     parser.add_argument("--once", action="store_true", help="poll once, without the session store, and exit")
     parser.add_argument("--dry-run", action="store_true", help="only log what it would do, whatever the config says")
     args = parser.parse_args(argv)
-    logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
-                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    # LOG_FORMAT=json logs one JSON object per line, issue #252. A value it doesn't know logs text, with a warning,
+    # rather than stopping the server
+    try:
+        fmt, bad_format = logs.log_format(), None
+    except ValueError as e:
+        fmt, bad_format = "text", e
+    logs.setup(os.environ.get("LOG_LEVEL", "INFO"), fmt)
+    if bad_format:
+        log.warning("%s, logging text", bad_format, extra={"event": "config_error"})
     config = config_module.load(args.config)
     if args.dry_run:
         config.dry_run = True
@@ -94,7 +102,8 @@ def main(argv=None) -> int:
         log.info("would have: %s", "; ".join(orchestrator.actions) or "nothing to do")
         return 0
     if not app_id or not key:
-        log.error("GITHUB_APP_ID or GITHUB_APP_PRIVATE_KEY isn't set, not polling GitHub, only the session store runs")
+        log.error("GITHUB_APP_ID or GITHUB_APP_PRIVATE_KEY isn't set, not polling GitHub, only the session store runs",
+                  extra={"event": "no_github_app"})
         if args.once:
             return 1
         stop.wait()
@@ -138,7 +147,7 @@ def main(argv=None) -> int:
                     state.save()
                 next_remind = now + 3600
         except Exception:  # noqa: BLE001 - keep polling
-            log.exception("poll failed")
+            log.exception("poll failed", extra={"event": "poll_exception"})
         if args.once:
             break
         stop.wait(config.merge_poll_seconds)

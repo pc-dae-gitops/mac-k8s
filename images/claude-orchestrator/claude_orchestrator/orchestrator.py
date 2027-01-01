@@ -63,6 +63,8 @@ WRITE = ("admin", "maintain", "write")
 STILL_FIRING = re.compile(r"<!-- alert-still-firing: first=(\S+) count=(\d+) -->")
 STILL_FIRING_NUDGE = f"{MARKER}: nudge still-firing "
 STILL_FIRING_NOTICE = f"{MARKER}: notice still-firing -->"
+# An issue it raises for the agent when it gives up, issue #252, <!-- claude-give-up: <kind> <owner/repo>#<number> -->
+GIVE_UP_MARKER = "<!-- claude-give-up: "
 
 CLOSING_ISSUES = """query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
@@ -173,6 +175,151 @@ class Orchestrator:
         body += f"{self.config.trigger_phrase}, {text}" if nudge else self.safe(text)
         return self._act(description or f"comment on {repo}#{number}: {kind}", gh.send, "POST",
                          f"/repos/{repo}/issues/{number}/comments", {"body": body})
+
+    # --- an issue for the agent when it gives up, issue #252
+
+    def raise_give_up(self, gh: GitHub, repo: str, number: int, kind: str, event: str, title: str,
+                      evidence: str, item: Optional[Dict] = None) -> Optional[str]:
+        """Asks the agent to look at a give-up, kind one of config.GIVE_UP_KINDS, on repo#number, with an issue,
+        labelled, whose origin marker is repo#number, so the agent reports back there. Returns the issue's URL, for the
+        notice to link, or None when it raised none: the kind is off, it is a dry run, the day's cap is reached, or
+        repo#number is itself a give-up issue, so one never raises another. One issue per kind and repo#number, the
+        fingerprint, in the state file: the same event, e.g. the same run, again does nothing, a new one nudges the
+        agent on the issue while it is open, reopens it when it closed less than reopenHours ago, and otherwise raises
+        a new issue."""
+        settings = self.config.give_up_issues
+        if not settings.on(kind):
+            return None
+        if item is not None and GIVE_UP_MARKER in (item.get("body") or ""):
+            log.info("%s#%s is a give-up issue itself, not raising another for its %s give-up", repo, number, kind)
+            return None
+        fingerprint = f"{kind} {repo}#{number}".lower()
+        records = self.state.data.setdefault("giveUps", {})
+        record = records.get(fingerprint)
+        if record and record.get("event") == event:
+            self.label_give_up(gh, fingerprint)
+            if fingerprint in records:
+                return record.get("url")
+            record = None  # the issue was gone when it labelled it, it raises a new one
+        text = f"{evidence}\n\nGave up at {iso(self.clock())}."
+        try:
+            issue = None
+            if record and record.get("issue"):
+                try:
+                    issue = gh.get(f"/repos/{repo}/issues/{record['issue']}")
+                except GitHubError as e:
+                    # Deleted or transferred, it raises a new one. Anything else may be transient, it tries again on
+                    # the next give-up, as the record's event is unchanged
+                    if e.status not in (404, 410):
+                        raise
+                    log.info("%s, the %s give-up issue for %s#%s, is gone, raising a new one", record.get("url"),
+                             kind, repo, number)
+            if issue is not None:
+                closed = parse_time(issue.get("closed_at"))
+                recent = closed and self.clock() - closed < settings.reopen_hours * 3600
+                if issue.get("state") == "open" or recent:
+                    if not self.give_up_allowed(repo, number, kind):
+                        return None
+                    if issue.get("state") != "open":
+                        self._act(f"reopen {issue['html_url']}, {kind} gave up again on {repo}#{number}", gh.send,
+                                  "PATCH", f"/repos/{repo}/issues/{record['issue']}", {"state": "open"})
+                    # Reopening doesn't start the agent, and an open issue's agent may have finished, so a nudge
+                    self.comment(gh, repo, record["issue"], f"nudge give-up {event}",
+                                 f"the orchestration server gave up again on #{number}, see below. Read the "
+                                 f"conversation, find out why, and carry on as this issue asks.\n\n{text}",
+                                 f"nudge {issue['html_url']}, {kind} gave up again on {repo}#{number}")
+                    if self.config.dry_run:
+                        return None
+                    self.count_give_up(fingerprint, repo, event, record["issue"], issue["html_url"],
+                                       record.get("labelled", True))
+                    self.label_give_up(gh, fingerprint)
+                    return issue["html_url"]
+            if not self.give_up_allowed(repo, number, kind):
+                return None
+            marker = f"{GIVE_UP_MARKER}{kind} {repo}#{number} -->"
+            body = (f"The Claude orchestration server gave up on #{number}, {kind}:\n\n{text}\n\nFind out why, from "
+                    f"the runs, the logs and the cluster, and resolve it: rerun what was transient, fix the cause with a "
+                    f"pull request, or raise an issue on the repository it belongs to, following your policy. Comment "
+                    f"on #{number} with what it means for it, and report the outcome there with `report-origin`. Only "
+                    f"what neither a recovery action nor a pull request can do is left for a human, with the commands "
+                    f"for them to run.\n\n---\nRaised by the Claude orchestration server.\n"
+                    f"<!-- claude-origin: {repo}#{number} -->\n{marker}\n")
+            created = self._act(f"raise an issue on {repo}: {title}", gh.send, "POST", f"/repos/{repo}/issues",
+                                {"title": title, "body": self.safe(body)})
+            if not created:
+                return None
+            # Recorded unlabelled, so a failed label is tried again, see label_give_up
+            self.count_give_up(fingerprint, repo, event, created["number"], created["html_url"], False)
+            log.info("raised %s for the %s give-up on %s#%s", created["html_url"], kind, repo, number,
+                     extra={"event": "give_up_issue"})
+            # After it is opened, so the agent starts once, on the issue being labelled
+            self.label_give_up(gh, fingerprint)
+            return created["html_url"]
+        except GitHubError as e:
+            log.warning("couldn't raise the %s give-up issue for %s#%s: %s", kind, repo, number, e)
+            return None
+
+    def give_up_allowed(self, repo: str, number: int, kind: str) -> bool:
+        """Whether today's cap, UTC, allows another give-up issue, reopen or nudge."""
+        day = iso(self.clock())[:10]
+        today = self.state.data.get("giveUpsDay") or {}
+        count = today.get("count", 0) if today.get("day") == day else 0
+        if count < self.config.give_up_issues.max_per_day:
+            return True
+        log.warning("not raising an issue for the %s give-up on %s#%s, %s give-up issues were raised today, the "
+                    "giveUpIssues.maxPerDay cap", kind, repo, number, count, extra={"event": "give_up_capped"})
+        return False
+
+    def label_give_up(self, gh: GitHub, fingerprint: str) -> bool:
+        """Labels a give-up issue its record says isn't labelled yet, as the label starts the agent. A failure is tried
+        again on the next give-up for it, or the next poll, see retry_give_up_labels, but a 404 or 410, the issue deleted
+        or transferred, drops the record instead. True when it is labelled."""
+        record = (self.state.data.get("giveUps") or {}).get(fingerprint)
+        if not record or record.get("labelled", True) or self.config.dry_run:
+            return bool(record)
+        repo = record.get("repo") or fingerprint.split(" ", 1)[1].rsplit("#", 1)[0]
+        try:
+            gh.send("POST", f"/repos/{repo}/issues/{record['issue']}/labels", {"labels": [self.config.label]})
+        except GitHubError as e:
+            if e.status in (404, 410):
+                # Deleted or transferred before it was labelled: the record goes, so the next give-up raises a new one
+                # and no poll tries to label it again
+                log.warning("%s, the give-up issue for %s, is gone, forgetting it: %s", record.get("url"), fingerprint,
+                            e)
+                del self.state.data["giveUps"][fingerprint]
+                self.state.save()
+                return False
+            log.warning("couldn't label %s, trying again next poll: %s", record.get("url"), e)
+            return False
+        record["labelled"] = True
+        self.state.save()
+        return True
+
+    def retry_give_up_labels(self, managed: Dict[str, bool]) -> None:
+        """Labels the give-up issues whose label failed, in the repositories this server manages."""
+        for fingerprint, record in list((self.state.data.get("giveUps") or {}).items()):
+            repo = record.get("repo")
+            if record.get("labelled", True) or not repo or not managed.get(repo.lower()):
+                continue
+            try:
+                self.label_give_up(self.client(repo), fingerprint)
+            except Exception:  # noqa: BLE001 - one record mustn't stop the poll
+                log.exception("labelling %s failed", record.get("url"), extra={"event": "poll_exception"})
+
+    def count_give_up(self, fingerprint: str, repo: str, event: str, issue: int, url: str, labelled: bool) -> None:
+        day = iso(self.clock())[:10]
+        today = self.state.data.get("giveUpsDay") or {}
+        count = today.get("count", 0) if today.get("day") == day else 0
+        self.state.data["giveUpsDay"] = {"day": day, "count": count + 1}
+        self.state.data.setdefault("giveUps", {})[fingerprint] = {"event": event, "issue": issue, "url": url,
+                                                                 "repo": repo, "labelled": labelled,
+                                                                 "at": iso(self.clock())}
+        self.state.save()
+
+    @staticmethod
+    def see(url: Optional[str]) -> str:
+        """The sentence a give-up's notice links its issue with, or nothing."""
+        return f"\n\nThe Claude agent is asked to look into it on {url}." if url else ""
 
     # --- reading
 
@@ -290,7 +437,8 @@ class Orchestrator:
                     self.poll_repository(repository)
             except Exception:  # noqa: BLE001 - one repository's failure mustn't stop the others
                 managed.setdefault(repository.repo.lower(), False)
-                log.exception("polling %s failed", repository.repo)
+                log.exception("polling %s failed", repository.repo, extra={"event": "poll_exception"})
+        self.retry_give_up_labels(managed)
         self.advance_merges(managed)
 
     def poll_repository(self, repository: Repository) -> None:
@@ -311,20 +459,22 @@ class Orchestrator:
                 if repository.watch:
                     self.check_item(gh, repo, items[number], runs, open_pulls)
             except Exception:  # noqa: BLE001
-                log.exception("checking %s#%s failed", repo, number)
+                log.exception("checking %s#%s failed", repo, number, extra={"event": "poll_exception"})
         if repository.merge:
             for p in pulls:
                 try:
                     self.check_approval(gh, repo, p)
                 except Exception:  # noqa: BLE001
-                    log.exception("checking %s#%s's approval failed", repo, p["number"])
+                    log.exception("checking %s#%s's approval failed", repo, p["number"],
+                                  extra={"event": "poll_exception"})
         if repository.watch:
             # After the approvals, so a merge in progress for a conflicting pull request is stopped
             for p in pulls:
                 try:
                     self.check_conflict(gh, repo, p, runs)
                 except Exception:  # noqa: BLE001
-                    log.exception("checking %s#%s for conflicts failed", repo, p["number"])
+                    log.exception("checking %s#%s for conflicts failed", repo, p["number"],
+                                  extra={"event": "poll_exception"})
 
     def check_item(self, gh: GitHub, repo: str, item: Dict, runs: Dict[int, Dict],
                    open_pulls: Optional[List[Dict]] = None) -> None:
@@ -334,7 +484,7 @@ class Orchestrator:
         mine = [c for c in comments if c["user"]["login"] == self.config.orchestrator_bot
                 and (c.get("body") or "").startswith(MARKER)]
         now = self.clock()
-        self.check_failed_runs(gh, repo, number, statuses, runs, mine)
+        self.check_failed_runs(gh, repo, number, statuses, runs, mine, item)
         if self.rerun_cancelled(gh, repo, number):
             # A queued run it cancelled is still cancelling, or was just rerun, which the runs listed before don't show.
             # It is rerun, not nudged
@@ -376,9 +526,20 @@ class Orchestrator:
                 why = (f"in attempt {attempt}, after the orchestration server cancelled and reran it, so it won't "
                        f"again" if attempt > self.config.max_reruns else "and the orchestration server couldn't "
                        f"cancel it")
-                text += (f" Its job {stuck['job'].get('name', '')} has been queued since "
-                         f"{stuck['job'].get('created_at')}, {why}. A human may need to check the runner scale set, "
-                         f"or cancel the run and mention the agent again.")
+                queued = (f"Its job {stuck['job'].get('name', '')} has been queued since "
+                          f"{stuck['job'].get('created_at')}, {why}.")
+                text += (f" {queued} A human may need to check the runner scale set, or cancel the run and mention "
+                         f"the agent again.")
+                log.warning("%s#%s: gave up on queued run %s, attempt %s: %s", repo, number, stuck["run"]["id"],
+                            attempt, queued, extra={"event": "rerun_give_up"})
+                url = self.raise_give_up(
+                    gh, repo, number, "queuedRerun", f"run-{stuck['run']['id']}-{attempt}",
+                    f"An agent run on #{number} is stuck queued",
+                    f"The Claude agent's [run]({stuck['run']['html_url']}) on #{number}, for the comments since "
+                    f"{handled or 'the start'}, is still queued. {queued} Check the agent's runner scale set for "
+                    f"#{number}'s repository, its listener and its runners' pods, with `kubectl` and `flux`, and "
+                    f"GitHub's view of the run, `gh run view {stuck['run']['id']}`.", item)
+                text += self.see(url)
             self.edit_notice(gh, repo, number, notice, text)
             return
         key = f"nudge {first['id']}"
@@ -433,11 +594,20 @@ class Orchestrator:
         nudged = sum(1 for c in mine if c["body"].startswith(STILL_FIRING_NUDGE))
         if nudged >= self.config.alert_renudge_max:
             if not any(c["body"].startswith(STILL_FIRING_NOTICE) for c in mine):
+                log.warning("%s#%s: its alert is still firing after %s nudges, giving up", repo, number, nudged,
+                            extra={"event": "still_firing_give_up"})
+                url = self.raise_give_up(
+                    gh, repo, number, "stillFiring", f"{comment['id']}-{count}",
+                    f"The alert on #{number} is still firing after the agent's fixes",
+                    f"The alert on #{number} is [still firing]({comment.get('html_url', '')}), last at {last}, after "
+                    f"the orchestration server nudged the Claude agent about it {nudged} times since it answered, "
+                    f"alertRenudgeMax. Read #{number}'s conversation for what was tried, find out why it didn't clear "
+                    f"the alert, from the metrics, logs and the cluster, and fix the cause another way.", item)
                 self.comment(gh, repo, number, "notice still-firing",
                              f"The alert on #{number} is [still firing]({comment.get('html_url', '')}), last at "
                              f"{last}, after the orchestration server nudged the Claude agent about it {nudged} "
                              f"times since it answered. A human should look at it: the agent's fixes haven't cleared "
-                             f"it, and it won't be nudged about this alert again.",
+                             f"it, and it won't be nudged about this alert again.{self.see(url)}",
                              f"post a notice on {repo}#{number}: still firing after {nudged} nudges, for a human")
             return
         self.comment(gh, repo, number, key,
@@ -584,7 +754,7 @@ class Orchestrator:
             self._cancelled.pop(key, None)
         return "cancelling" if cancelling else "reran" if reran else ""
 
-    def check_failed_runs(self, gh, repo, number, statuses, runs, mine) -> None:
+    def check_failed_runs(self, gh, repo, number, statuses, runs, mine, item: Optional[Dict] = None) -> None:
         """A status comment with no handled-through time, whose run failed: its finish step never ran."""
         cutoff = self.clock() - self.config.lookback_hours * 3600
         finished = {s["run"] for s in statuses if s["handled"]}
@@ -607,10 +777,20 @@ class Orchestrator:
             key = f"nudge run-{r['id']}"
             if any(c["body"].startswith(f"{MARKER}: {key} -->") for c in mine):
                 continue
+            log.warning("%s#%s: run %s ended %s after %s attempts, nudging the agent", repo, number, r["id"],
+                        r["conclusion"], attempt, extra={"event": "rerun_give_up"})
+            url = self.raise_give_up(
+                gh, repo, number, "failedRerun", f"run-{r['id']}-{attempt}",
+                f"The agent's runs on #{number} keep failing",
+                f"The Claude agent's [run]({r['html_url']}) on #{number} ended, {r['conclusion']}, after {attempt} "
+                f"attempts, before it finished its work, and the orchestration server reran it as many times as "
+                f"maxReruns allows, {self.config.max_reruns}. Read its failed jobs' logs, `gh run view {r['id']} "
+                f"--log-failed`, and find out why the agent's runs fail, e.g. the runner, the workflow or the agent's "
+                f"own tools.", item)
             self.comment(gh, repo, number, key,
                          f"your [run]({r['html_url']}) on #{number} ended, {r['conclusion']}, after {attempt} attempts, "
                          f"before it finished its work. Read the conversation, carry on with what it was doing, and "
-                         f"answer the comments from humans since your last reply.")
+                         f"answer the comments from humans since your last reply.{self.see(url)}")
 
     # --- a pull request that conflicts with its base branch, issue #135
 
@@ -856,7 +1036,7 @@ class Orchestrator:
                     continue
                 self.advance(gh, m)
             except Exception:  # noqa: BLE001
-                log.exception("advancing the merge of %s failed", key)
+                log.exception("advancing the merge of %s failed", key, extra={"event": "poll_exception"})
             self.state.save()
 
     def advance(self, gh: GitHub, m: Dict) -> None:
@@ -911,13 +1091,27 @@ class Orchestrator:
         if self.clock() < self.give_up_at(m):
             self.note_waiting(gh, m, f"the Claude agent is still working on it, or on the issue it closes:\n\n{listing}")
             return
+        url = self.give_up_merge(gh, m, f"the Claude agent was still working on it, or on the issue it closes, "
+                                        f"{self.config.merge_give_up_minutes} minutes after the approval", listing)
         self.comment(gh, repo, m["number"], "merge",
                      f"@{m['approver']} approved #{m['number']}, but it wasn't merged, as the Claude agent was still "
                      f"working on it, or on the issue it closes, {self.config.merge_give_up_minutes} minutes after the "
                      f"approval:\n\n{listing}\n\nThe orchestration server still merges it once they have finished "
                      f"and every workflow run on it has passed, while the approval stands on its head commit. Or "
-                     f"approve again, or merge it yourself.")
+                     f"approve again, or merge it yourself.{self.see(url)}")
         m.update(phase="failed", timed_out=True, resume_settled=False)
+
+    def give_up_merge(self, gh: GitHub, m: Dict, why: str, evidence: str) -> Optional[str]:
+        """A merge that gave up at mergeGiveUpMinutes, issue #252: logs it, and raises an issue for the agent."""
+        repo, number, sha = m["repo"], m["number"], m["sha"]
+        log.warning("%s#%s: gave up merging %s, as %s", repo, number, sha, why, extra={"event": "merge_give_up"})
+        return self.raise_give_up(
+            gh, repo, number, "merge", f"{sha}-{m.get('review', '')}",
+            f"The merge of #{number} gave up after {self.config.merge_give_up_minutes} minutes",
+            f"`{m['approver']}` approved #{number} at {sha}, at {iso(m.get('started') or 0)}, but it wasn't merged, "
+            f"as {why}:\n\n{evidence}\n\nThe orchestration server still merges it once every run on it has "
+            f"passed, while the approval stands. Find out what holds it up, e.g. runs queued with no runner, a stuck "
+            f"agent run or a check that never reports, and fix it, so the merge carries on.")
 
     def commit_runs(self, gh: GitHub, repo: str, sha: str) -> List[Dict]:
         return gh.get(f"/repos/{repo}/actions/runs", {"head_sha": sha, "per_page": 100}).get("workflow_runs", [])
@@ -1019,10 +1213,12 @@ class Orchestrator:
         if self.clock() < self.give_up_at(m):
             self.note_waiting(gh, m, f"workflow runs on it are still going:\n\n{listing}")
             return
+        url = self.give_up_merge(gh, m, f"workflow runs on it were still going {self.config.merge_give_up_minutes} "
+                                        f"minutes after the approval", listing)
         text = (f"@{m['approver']} approved {sha}, but it wasn't merged, as workflow runs on it were still going "
                 f"{self.config.merge_give_up_minutes} minutes after the approval:\n\n{listing}\n\nThe orchestration "
                 f"server still merges it once they have passed, while the approval stands on its head commit. Or "
-                f"approve again, or merge it yourself.")
+                f"approve again, or merge it yourself.{self.see(url)}")
         self.comment(gh, repo, number, "merge", text)
         self.note_issues(gh, m, text)
         m.update(phase="failed", timed_out=True, resume_settled=False)
@@ -1097,11 +1293,14 @@ class Orchestrator:
                 log.warning("%s#%s: couldn't compare %s with its base branch, looking again next poll: %s",
                             repo, number, sha, e)
                 return
+            url = self.give_up_merge(gh, m, f"the orchestration server still couldn't compare {sha} with its base "
+                                            f"branch {self.config.merge_give_up_minutes} minutes after the approval",
+                                     f"```\n{e}\n```")
             self.comment(gh, repo, number, "merge",
                          f"Approved by @{m['approver']}, but it wasn't merged, as the orchestration server couldn't "
                          f"compare {sha} with its base branch, to check the base hasn't released its image versions, "
                          f"or changed the files or components it changes, since its checks ran:\n\n```\n{e}\n```\n\n"
-                         f"Approve it again, or merge it yourself.")
+                         f"Approve it again, or merge it yourself.{self.see(url)}")
             m.update(phase="failed", timed_out=False)
             return
         if stale and stale["versions"]:

@@ -59,6 +59,12 @@ spec:
                   name: {{ .Values.githubAppSecret }}
                   key: github_app_private_key
                   optional: true
+            # text or json, issue #252
+            {{- if not (has (.Values.logFormat | default "text") (list "text" "json")) }}
+            {{- fail (printf "logFormat %v isn't text or json" .Values.logFormat) }}
+            {{- end }}
+            - name: LOG_FORMAT
+              value: {{ .Values.logFormat | default "text" | quote }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
