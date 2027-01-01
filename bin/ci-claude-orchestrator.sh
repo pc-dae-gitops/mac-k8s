@@ -14,7 +14,8 @@
 # the server with LOG_FORMAT=json logs one JSON object per line, issue #252, that the alert context bundle's
 # ClusterRole only lists pods, events, HelmReleases and Kustomizations, that pods' logs are read only in its
 # logNamespaces, none by default, with a Role in each, and that the chart's contextBundle is the server's, issue #251,
-# and runs
+# that the agent's mcp-config configures the server's MCP server, issue #259, whose tools list, call and refuse
+# invalid tokens, and runs
 # bin/test/claude-orchestrator-admission-test.sh, which checks the RBAC and admission policy against a real API server.
 # Checks the daily review, issue #250: config.dailyReview is left out of config.json while it is off, the server loads
 # it when it is on, its scheduler class is below issue, and newRelicApiKeySecret gives the server an optional
@@ -26,7 +27,7 @@
 # Usage: bin/ci-claude-orchestrator.sh [<base commit> [<head commit>]]
 # Checks the self rollout check's settings reach the server, and its Role only gets the server's own HelmRelease,
 # issue #253.
-# Version: 1.13
+# Version: 1.14
 
 set -euo pipefail
 
@@ -552,7 +553,9 @@ from claude_orchestrator.activities import Activities, Events, Managed
 from claude_orchestrator.config import parse
 from claude_orchestrator.scheduler import Scheduler
 from claude_orchestrator.kube import Kube
+from claude_orchestrator.mcp_server import McpServer
 from claude_orchestrator.sessions import SessionStore, TokenReviewer, serve
+from claude_orchestrator.tools import Tools
 from tests.fake import FakeGitHub
 
 deployment = "/apis/apps/v1/namespaces/voters/deployments/web"
@@ -585,8 +588,11 @@ activities.add("example/repository", 12, {"id": "e1", "event": "issues", "action
                                           "runId": 1, "runAttempt": 1})
 scheduler = Scheduler(config, activities, None)
 events = Events(TokenReviewer("claude-orchestrator-events", api), activities, Managed(config, None), scheduler)
+# The MCP server, issue #259, with the same actions, so its tools and cluster-action share the rate limit
+mcp = McpServer(Tools(config, actions=actions, events=events, scheduler=scheduler,
+                      client=lambda repo: github.client())).start()
 server = serve(config, SessionStore(sys.argv[-2]), TokenReviewer("claude-session-store", api), port=0,
-               actions=actions, events=events)
+               actions=actions, events=events, mcp=mcp)
 with open(sys.argv[-1], "w") as f:
     f.write(str(server.server_address[1]))
 server.serve_forever()
@@ -682,6 +688,50 @@ else
         --reason x > /dev/null 2>&1 || rc=$?
     [[ "${rc}" == 1 ]] || fail "cluster-action without a server exited ${rc}, not 1"
     [[ "$(wc -l < "${work}/kube.log")" == 1 ]] || fail "the refused actions wrote to the Kubernetes API"
+
+    echo "--- the agent's mcp-config and the MCP server, issue #259"
+    MCP_CONFIG="${ROOT_DIR}/.github/actions/claude-agent/mcp-config"
+    out="$(env -i PATH="${PATH}" HOME="${work}" CLAUDE_AGENT_SESSION_STORE_URL="http://127.0.0.1:${port}" \
+        CLAUDE_AGENT_SESSION_TOKEN_FILE="${work}/token" "${MCP_CONFIG}" "${work}/mcp.json" 2>&1)" ||
+        fail "mcp-config failed against the server: ${out}"
+    jq -e --arg url "http://127.0.0.1:${port}/mcp" '(.mcpServers | keys) == ["orchestrator"] and
+        .mcpServers.orchestrator.type == "http" and .mcpServers.orchestrator.url == $url and
+        (.mcpServers.orchestrator.headersHelper | endswith("orchestrator-mcp-headers"))' "${work}/mcp.json" \
+        > /dev/null 2>&1 || fail "mcp-config didn't configure the orchestrator's MCP server: $(cat "${work}/mcp.json" 2> /dev/null)"
+    grep -qF "the-runner-token" "${work}/mcp.json" 2> /dev/null && fail "mcp-config wrote the runner's token"
+    # The headers as Claude Code gets them, from the helper run in a shell
+    helper="$(jq -r .mcpServers.orchestrator.headersHelper "${work}/mcp.json" 2> /dev/null)"
+    headers="$(env -i PATH="${PATH}" CLAUDE_AGENT_SESSION_TOKEN_FILE="${work}/token" bash -c "${helper}" 2>&1)" ||
+        fail "orchestrator-mcp-headers failed: ${headers}"
+    [[ "${headers}" == '{"Authorization":"Bearer the-runner-token"}' ]] ||
+        fail "orchestrator-mcp-headers printed ${headers}"
+    function mcp() {
+        local token="$1" method="$2" params="$3"
+        jq -nc --arg method "${method}" --argjson params "${params}" \
+            '{jsonrpc: "2.0", id: 1, method: $method, params: $params}' |
+            curl -sS --max-time 20 -X POST -H "Authorization: Bearer ${token}" -H "Content-Type: application/json" \
+                -H "Accept: application/json, text/event-stream" -H "MCP-Protocol-Version: 2025-06-18" \
+                --data-binary @- -w '\n%{http_code}' "http://127.0.0.1:${port}/mcp"
+    }
+    out="$(mcp the-runner-token tools/list '{}')"
+    [[ "${out##*$'\n'}" == 200 ]] || fail "the MCP server's tools/list answered ${out}"
+    [[ "$(jq -c '[.result.tools[].name] | sort' <<< "${out%$'\n'*}" 2> /dev/null)" == \
+        '["activities","activity","cluster_action","daily_digest","issue_context","recent_actions"]' ]] ||
+        fail "the MCP server's tools/list listed: ${out}"
+    # What cluster-action did is in recent_actions, and a second restart is rate limited, with when to try again
+    out="$(mcp the-runner-token tools/call '{"name": "recent_actions", "arguments": {"namespace": "voters"}}')"
+    [[ "$(jq -r '.result.structuredContent.actions[0] | .action + " " + .name + " " + .ref' <<< "${out%$'\n'*}" \
+        2> /dev/null)" == "restart web example/repository#12" ]] || fail "recent_actions answered ${out}"
+    out="$(mcp the-runner-token tools/call '{"name": "cluster_action", "arguments": {"number": 12, "action": "restart",
+        "kind": "Deployment", "namespace": "voters", "name": "web", "reason": "again"}}')"
+    jq -e '.result.isError and .result.structuredContent.error.status == 429 and
+        (.result.structuredContent.error.retryAfter | test("^[0-9-]+T[0-9:]+Z$"))' <<< "${out%$'\n'*}" > /dev/null 2>&1 ||
+        fail "a rate-limited cluster_action answered ${out}"
+    for token in nobody another-runner-unknown; do
+        out="$(mcp "${token}" tools/list '{}')"
+        [[ "${out##*$'\n'}" == 401 ]] || fail "the MCP server answered ${out} for an invalid token"
+    done
+    [[ "$(wc -l < "${work}/kube.log")" == 1 ]] || fail "the refused MCP calls wrote to the Kubernetes API"
 fi
 
 echo "--- the image's version"

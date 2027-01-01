@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+
+# The orchestration server's MCP server's headersHelper, see mcp-config, issue #259: prints the Authorization header,
+# the runner's projected ServiceAccount token for the session store's audience, from CLAUDE_AGENT_SESSION_TOKEN_FILE, as
+# the JSON object Claude Code merges into the server's headers. Claude Code runs it when it connects, so the token is
+# read fresh, as the kubelet rotates it, and never written to the MCP configuration, which claude-code-action passes
+# on Claude Code's command line.
+# usage: orchestrator-mcp-headers
+
+set -euo pipefail
+
+token_file="${CLAUDE_AGENT_SESSION_TOKEN_FILE:-}"
+if [[ -z "${token_file}" || ! -s "${token_file}" ]]; then
+    echo "orchestrator-mcp-headers: CLAUDE_AGENT_SESSION_TOKEN_FILE isn't set or is empty" >&2
+    exit 1
+fi
+# From the file through jq's input, so the token isn't on a command line
+tr -d '\r\n' < "${token_file}" | jq -Rc '{Authorization: ("Bearer " + .)}'

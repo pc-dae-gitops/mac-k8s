@@ -1,5 +1,5 @@
 **Classification:** Internal
-**Document Status:** Draft v0.13
+**Document Status:** Draft v0.14
 **Review Status:** Unreviewed AI output
 
 # Claude orchestration server
@@ -633,6 +633,46 @@ comments and alert issues there already do. It never holds a tool's output, the 
 `kubectl get hr`, every other argument becomes `<v>`, `<n>`, `<path>` or `<url>`, and a flag's value is always a
 placeholder. To keep even those names out of a public repository, set `repo` to a private one the server watches.
 
+## The MCP server for the agent, issue #259
+
+The server also serves the agent an MCP server, at `POST /mcp` on the same port, over MCP's streamable HTTP transport
+with the Python `mcp` SDK, 2.3.0. It is stateless and answers JSON rather than SSE streams: no tool sends the client
+requests or progress, so a request needs no session and any of the server's threads can serve the next. The SDK's
+session manager runs on an asyncio loop in a thread of its own, and the standard library's HTTP server hands each
+request to it as one ASGI call, see `mcp_server.py`.
+
+**Who may use it.** The same as the recovery actions: a runner's projected ServiceAccount token for the session store's
+audience, checked with a TokenReview before the SDK sees the request, and the runner's namespace and ServiceAccount
+must map to a repository. Without a valid token it answers 401, with one whose namespace serves no repository 403.
+Every tool acts for that repository, whatever a request names. The NetworkPolicy is the one the other APIs have.
+
+**Its tools**, in `tools.py`, each with a typed input schema, and enums for the actions and kinds from the server's own
+`actions.allowed`, so the agent never calls an action the running server doesn't have:
+
+| Tool | What it does |
+| --- | --- |
+| `cluster_action` | A recovery action, through the recovery actions API's own checks, rate limits and notices. Its description holds the guidance that was in the agent's policy |
+| `activities`, `activity` | The status API: every activity, or the one an issue or pull request belongs to |
+| `issue_context` | The latest alert context bundle posted on the issue, or, with `refresh`, one gathered now and not posted, at most once a minute an issue, when `contextBundle` is on |
+| `recent_actions` | The recovery actions taken, or in a dry run that would have been, in the last 1 to 72 hours, by namespace, kind and name, newest first, with the issue that asked. Kept in memory, the last 500, since the server started |
+| `daily_digest` | The latest daily review digest, Markdown or JSON, when `dailyReview` is on |
+
+A refusal is a tool error whose structured content is `{"error": {"status", "message"}}`, with the HTTP status the
+API would answer, and, for a 429, `retryAfter`, when to try again. The recovery actions API's own 429 answers have
+`retryAfter` too. A tool that fails logs why and answers a 500 error, never a traceback.
+
+**The agent's side.** `.github/actions/claude-agent/mcp-config` adds it as the `orchestrator` server when the runner
+has `CLAUDE_AGENT_SESSION_STORE_URL` and `CLAUDE_AGENT_SESSION_TOKEN_FILE`, and the server answers `/mcp` with 401 to
+a request without a token, so an older server, which answers 404, leaves the agent with the scripts.
+`CLAUDE_AGENT_ORCHESTRATOR_MCP=false` in the runner scale set's environment leaves it out. Its `headersHelper`,
+`orchestrator-mcp-headers`, reads the token when Claude Code connects, it is never written to the configuration. The
+scripts `cluster-action`, `agent-activities` and `agent-session` still work, for humans, CI and an older server.
+
+**What it costs.** Claude Code defers MCP tools until the agent searches for one, tool search, on by default, so each
+request carries only the six tools' names and the server's instructions, a few dozen tokens. Their full definitions,
+about 6.9KB, are loaded once in a run that uses them. The recovery actions' guidance moved from the agent's policy,
+which every request carries, to `cluster_action`'s description, 2.6KB less policy in every request.
+
 ## Configuration
 
 The chart's `config` values become `/etc/claude-orchestrator/config.json`. The main ones:
@@ -769,12 +809,12 @@ make test                      # pytest in a virtual environment
 | AI Platform | Claude Code, through claude-code-action in GitHub Actions |
 | Human Accountable | Paul Carlton |
 | Date of Generation | 22 December 2026, updated 23, 26, 27, 28 and 29 December 2026 and 01 January 2027 |
-| Document Status | Draft v0.13 |
+| Document Status | Draft v0.14 |
 | Review Status | Unreviewed AI output |
 | Classification | Internal |
 | Intended Audience and Distribution Scope | The maintainers of pc-dae-gitops/mac-k8s and its configuration repositories |
 | Personal Data | No |
-| Known Limitations | Tested with recorded GitHub API responses, a local session store, and a read-only dry run against pc-dae-gitops/mac-k8s. Not yet run in the cluster or with the orchestrator GitHub App, which doesn't exist yet. The RUNNER_PREFIX checks are tested with recorded API responses, not with servers running in both clusters. The recovery actions are tested with a fake Kubernetes API, and their RBAC and admission policy against envtest's kube-apiserver with stand-in Flux CRDs, not yet in the kind or EKS cluster. The scheduler, issue #204, is tested with recorded GitHub API responses and a fake Kubernetes API, and `claude-agent.yaml`'s dispatched runs with a stubbed `gh`, not yet with a real `workflow_dispatch`. The give-up issues and JSON logs, issue #252, are tested with recorded GitHub API responses and the server run once without credentials, not yet in the cluster, and New Relic's parsing of the JSON lines is inferred from Flux's JSON logs there, which it does parse. The alert context bundle, issue #251, is tested with recorded Kubernetes and GitHub API responses, and its RBAC against envtest's kube-apiserver, not yet in a cluster; its redaction is pattern based, so a credential in an unusual form may get through. The daily review, issue #250, is tested with recorded sample transcripts, recorded GitHub and NerdGraph responses and one real Claude Code transcript, not yet in the cluster or against New Relic; its runs per issue are estimated from gaps of over 30 minutes in a session's transcript, as the session store keeps one transcript per issue or pull request, and the observability queries' attributes, e.g. `lastTerminatedExitReason`, are New Relic's Kubernetes integration's as documented, not checked against the account. The self rollout check, issue #253, is tested with recorded GitHub API responses and a fake Kubernetes API, not yet through a real self-merge |
+| Known Limitations | Tested with recorded GitHub API responses, a local session store, and a read-only dry run against pc-dae-gitops/mac-k8s. Not yet run in the cluster or with the orchestrator GitHub App, which doesn't exist yet. The RUNNER_PREFIX checks are tested with recorded API responses, not with servers running in both clusters. The recovery actions are tested with a fake Kubernetes API, and their RBAC and admission policy against envtest's kube-apiserver with stand-in Flux CRDs, not yet in the kind or EKS cluster. The scheduler, issue #204, is tested with recorded GitHub API responses and a fake Kubernetes API, and `claude-agent.yaml`'s dispatched runs with a stubbed `gh`, not yet with a real `workflow_dispatch`. The give-up issues and JSON logs, issue #252, are tested with recorded GitHub API responses and the server run once without credentials, not yet in the cluster, and New Relic's parsing of the JSON lines is inferred from Flux's JSON logs there, which it does parse. The alert context bundle, issue #251, is tested with recorded Kubernetes and GitHub API responses, and its RBAC against envtest's kube-apiserver, not yet in a cluster; its redaction is pattern based, so a credential in an unusual form may get through. The daily review, issue #250, is tested with recorded sample transcripts, recorded GitHub and NerdGraph responses and one real Claude Code transcript, not yet in the cluster or against New Relic; its runs per issue are estimated from gaps of over 30 minutes in a session's transcript, as the session store keeps one transcript per issue or pull request, and the observability queries' attributes, e.g. `lastTerminatedExitReason`, are New Relic's Kubernetes integration's as documented, not checked against the account. The self rollout check, issue #253, is tested with recorded GitHub API responses and a fake Kubernetes API, not yet through a real self-merge. The MCP server, issue #259, is tested with the SDK's own client, both its 2026 and handshake protocol versions, and with `curl` against a local server with a stub TokenReview, not yet in the cluster or from Claude Code; its token cost is estimated from the definitions' size and Claude Code's documented tool search, as the token counting API wasn't available to the agent |
 
 ## Input Document Register
 
@@ -806,4 +846,8 @@ make test                      # pytest in a virtual environment
 | IDR-025 | `.github/actions/claude-agent/nr-query` and `select-model` | Source code | pc-dae-gitops/mac-k8s | 01 January 2027 | Internal | The NerdGraph query the sweep makes, and the `model:<name>` label the daily issue carries |
 | IDR-026 | Issue #253, "Orchestrator: verify its own rollout after a self-merge, and start an agent only when the check fails", raised from #249 | Conversation | pc-dae-gitops/mac-k8s, the Claude agent, approved by Paul Carlton on #249 | 01 January 2027 | Internal | The self rollout check's design, its settings and the cases its tests cover |
 | IDR-027 | The kind cluster's `claude-orchestrator` HelmRelease, pod and Flux Alerts, and New Relic's alert incidents | Cluster state | `kubectl` in the kind cluster and `nr-query`, read only | 01 January 2027 | Internal | The HelmRelease's name, conditions and history, and that Flux and New Relic alerts already cover a server that never starts |
+| IDR-028 | Issue #259, "Orchestrator MCP server for the agent", raised from #249, point 5 of its proposal, approved by Paul Carlton, and #254, which it replaces | Conversation | pc-dae-gitops/mac-k8s, the Claude agent | 01 January 2027 | Internal | The tools, the authentication, the cost measurement and the tests |
+| IDR-029 | The Python MCP SDK, `mcp` 2.3.0, its package and documentation | Source code | PyPI, modelcontextprotocol/python-sdk | 01 January 2027 | Public | The low-level server, the stateless streamable HTTP session manager and the client the tests use |
+| IDR-030 | Claude Code's MCP documentation, "Scale with MCP tool search" and "Configure tool search", https://code.claude.com/docs/en/mcp | Web page | Anthropic | 01 January 2027 | Public | That MCP tools are deferred by default, which decides the tools' per-request cost |
+| IDR-031 | The orchestration server's notices and refusals quoted on issues, e.g. pc-dae-gitops/aws-eks-voters#270, found with GitHub's search | Conversation | pc-dae-gitops/mac-k8s, pc-dae-gitops/aws-eks-voters and pc-dae-voters/voters | 01 January 2027 | Internal | The evidence on malformed and rate-limited `cluster-action` calls |
 | IDR-005 | AI Training Data / General Knowledge | AI Training Data / General Knowledge | Anthropic | June 2026 | Public | GitHub's REST API, including `workflow_dispatch`, Kubernetes TokenReviews, RBAC, ValidatingAdmissionPolicy and CEL, Flux's reconcile annotations and Python's standard library |

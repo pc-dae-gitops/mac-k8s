@@ -1,3 +1,5 @@
 # The server's dependencies, pinned, installed into the image. The tests need pytest too, requirements-test.txt
 PyJWT[crypto]==2.15.1
 cryptography==51.0.1
+# The MCP server for the agent, issue #259: the Python MCP SDK, its streamable HTTP transport
+mcp==2.3.0

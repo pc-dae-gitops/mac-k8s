@@ -71,6 +71,10 @@ FLUX_OWNERS = (("helm.toolkit.fluxcd.io", "HelmRelease"), ("kustomize.toolkit.fl
 SUSPENDER = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([0-9]+)$")
 FIELDS = {"action", "kind", "namespace", "name", "reason"}
 MAX_REASON = 1000
+# A rate limit's refusal says when to try again, in this form
+RETRY_AFTER = re.compile(r"try again after (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)")
+# The most actions recent() keeps, issue #259
+HISTORY = 500
 
 
 # Which verbs are on, and for which kinds, is configuration, config.actions.allowed and kinds, issue #166. The verbs
@@ -180,10 +184,19 @@ class Actions:
                                   self.settings.per_object_window_minutes)
         # The daily review's event log, issue #250, review.EventLog, or None
         self.recorder = None
+        # The actions taken, or in a dry run that would have been, for the MCP server's recent_actions, issue #259
+        self.history: Deque[Dict] = deque(maxlen=HISTORY)
+        self._history_lock = threading.Lock()
 
     @property
     def dry_run(self) -> bool:
         return self.settings.dry_run or self.config.dry_run
+
+    def recent(self, since: float) -> List[Dict]:
+        """The actions taken since, newest first, without their internal time, issue #259."""
+        with self._history_lock:
+            found = [a for a in self.history if a["time"] >= since]
+        return [{k: v for k, v in a.items() if k != "time"} for a in reversed(found)]
 
     # --- the request
 
@@ -195,7 +208,17 @@ class Actions:
             status, answer = 200, self.act(repository, int(number), request)
         except Refused as e:
             status, answer = e.status, {"message": str(e)}
+            # When to try again, for a client to read rather than parse the message, issue #259
+            when = RETRY_AFTER.search(str(e)) if e.status == 429 else None
+            if when:
+                answer["retryAfter"] = when.group(1)
         obj = f"{request.get('kind', '?')} {request.get('namespace', '?')}/{request.get('name', '?')}"
+        if status == 200:
+            with self._history_lock:
+                self.history.append({"at": iso(self.clock()), "time": self.clock(), "action": answer["action"],
+                                     "kind": answer["kind"], "namespace": answer["namespace"],
+                                     "name": answer["name"], "dryRun": answer["dryRun"],
+                                     "ref": f"{repository.repo}#{number}"})
         log.info("action %s %s for %s#%s: %d %s", request.get("action", "?"), obj, repository.repo, number, status,
                  answer["message"])
         if self.recorder is not None:

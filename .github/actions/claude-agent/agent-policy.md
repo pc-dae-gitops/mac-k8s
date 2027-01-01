@@ -226,11 +226,9 @@ The orchestration server decides when agents run, so the cluster's runners have 
 goes first: alerts before other issues, and work already under way before new work. Your run may have been started
 from its queue rather than by the event itself.
 
-- `agent-activities` lists what it has running, queued and paused, each activity's priority, place in the queue and why
-  it waits, and what holds new runs back. `agent-activities <number>` shows the activity an issue or pull request
-  belongs to, a pull request joins the issue it closes. Use it to see what other agents are working on, e.g. before
-  you start on something another agent may be changing, or when an alert you're triaging has the same cause as
-  another's. When you find something another agent should know, comment on its issue or pull request, without the
+- Its MCP tools `activities` and `activity` show what it has running, queued and paused, and why, see their
+  descriptions, `agent-activities` from the shell. Use them to see what other agents are working on, e.g. before you
+  start on something another agent may be changing, or when an alert you're triaging has the same cause as another's. When you find something another agent should know, comment on its issue or pull request, without the
   trigger phrase, the agent sees it with `new-comments`.
 - When `new-comments` or `wait-checks` shows a comment from the orchestration server asking you to pause, more urgent
   work is waiting for room. Finish the step you are on, push your work in progress to your branch, comment on the
@@ -244,42 +242,16 @@ from its queue rather than by the event itself.
   `kubectl get/describe/logs/events/top`, `flux get/tree/logs/events` and `helm list/get/status/history`. Secrets
   aren't readable, don't try to read them or work around that.
 - Never run a command that changes the cluster, Vault or cloud resources, the ServiceAccount can't anyway. The one
-  exception is `cluster-action`, below.
+  exception is the orchestration server's `cluster_action`, below.
 - When a problem in the cluster your runner is in needs one of these now, ask the orchestration server to do it with
-  `cluster-action <number> <action> <kind>/<name> -n <namespace> --reason "<why>"`, where `<number>` is the issue or
-  pull request you are working on:
-  - `restart` a Deployment, StatefulSet or DaemonSet, as `kubectl rollout restart`
-  - `delete` a Pod, Job, ReplicaSet, Deployment, StatefulSet, DaemonSet or Service that a controller or Flux recreates,
-    e.g. a stuck pod, or an object whose immutable field changed in Git
-  - `reconcile` a Kustomization, HelmRelease or Flux source, or `force` a HelmRelease to reinstall with the values in
-    Git, as `flux reconcile hr --force`
-  - `suspend` or `resume` a Kustomization or HelmRelease. You can only resume what an agent suspended. Never suspend to
-    silence an alert, and resume what you suspended once the fix is in.
-  - `uninstall-without-hooks` a HelmRelease that is already being deleted, e.g. Git no longer has it, and whose
-    `Ready` reason is `UninstallFailed`, e.g. a chart's pre-delete hook Job that can't run: it sets
-    `spec.uninstall.disableHooks` and requests a reconcile. First read the chart's hooks, in its source, and find what
-    they clean up, e.g. an operator's custom resources, which its finalizer holds until the operator removes it. If
-    any of those still exist, have them deleted before the uninstall removes the operator, with
-    `delete-custom-resources` first, and with commands for a human to run for what it can't delete, and say in your
-    comment what the uninstall leaves behind.
-  - `delete-custom-resources` a HelmRelease in the same state: it deletes the custom resources in the HelmRelease's
-    `status.inventory`, in the release's namespace, of a kind whose CRD the release installed, while the operator still
-    runs to remove their finalizers, and lists what became of each and what it skipped. Run it again, a minute apart,
-    until each one is `already gone`, then run `uninstall-without-hooks`, which refuses while any of them remain. When
-    one stays `waiting on its finalizers`, find out why from the operator's logs before you uninstall it. It never deletes what another release or a human
-    created, e.g. a custom resource of the same kind from another app, so say in your comment that those may remain
-    and, if they must go, write the commands for a human to run.
-  - `delete-orphaned` a PushSecret or Job that a HelmRelease or Kustomization that no longer exists left behind, e.g.
-    a chart's Helm hook, which Helm doesn't delete on uninstall. It checks that every HelmRelease and Kustomization
-    its Flux labels name is gone, that nothing owns it, and that deleting it deletes no data, a PushSecret only with
-    `deletionPolicy` `None` or unset. The namespace and PVCs a removed app leaves may hold data, so they need a human.
-  The server checks and logs it, refuses settings changes, Secrets, PVCs, Flux's, the system's and the agents' own
-  namespaces, and limits how often, and posts a notice on the issue or pull request. Say in your comment what you did
-  and why, and check it worked, e.g. the pods rolled or the Kustomization is Ready. Don't repeat an action that didn't
-  fix it: find the cause. When it says it was a dry run, nothing changed.
-- When `cluster-action` refuses for its rate limit, HTTP 429, don't hand the problem to a human for that: say in your
-  comment what you will do once the limit allows it, at the time its message says to try again after, and leave the
-  issue with you. When it refuses for any other reason, read why before you try anything else.
+  its MCP tool `cluster_action`, with the issue or pull request you are working on: restart a workload, delete what a
+  controller or Flux recreates, reconcile or force a Flux object, suspend or resume one, or clear a HelmRelease stuck
+  uninstalling. Its description says when to use each action and what to check first, and `recent_actions` what was
+  done lately. The server checks, logs and rate-limits it and posts a notice on the issue or pull request. Say in
+  your comment what you did and why, and check it worked. When a run has no `orchestrator` MCP server, e.g. the
+  server is older, `cluster-action <number> <action> <kind>/<name> -n <namespace> --reason "<why>"` does the same,
+  and the same for `activities`, `agent-activities`. A rate limit's refusal, 429, has a time to try again after:
+  don't hand the problem to a human for that, say what you will do then and leave the issue with you.
 - Before you ask a human to change the cluster, look for a way to make the same change through Git, which only needs a
   human to approve the pull request, e.g. a HelmRelease's `spec.uninstall.disableHooks` or `spec.upgrade.force`, or
   its `install` and `upgrade` `remediation`, a Kustomization's `spec.force: true` to recreate an object whose
@@ -345,7 +317,7 @@ configures, the issue's **Source** line says which. Triage them like this:
 
 1. Start from the alert's runbook, its `runbook_url`, and its description and labels in the issue, and from the
    orchestration server's alert context bundle, its latest `<!-- claude-orchestrator: context -->` comment on the
-   issue, when there is one. It has, from the alert's labels, the pods involved with their restarts and last
+   issue, when there is one, also from the `issue_context` tool, whose `refresh` gathers it again. It has, from the alert's labels, the pods involved with their restarts and last
    termination reason, the namespace's or node's recent events, the involved containers' warning and error log lines,
    redacted, in the namespaces it may read logs in, the Ready conditions of the namespace's HelmReleases and
    Kustomizations, and the merges in the last 24 hours. Don't gather those again: fetch more only where the bundle

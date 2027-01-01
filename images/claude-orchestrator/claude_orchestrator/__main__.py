@@ -22,10 +22,12 @@ from .actions import Actions
 from .activities import Activities, Events, Managed
 from .github import AppAuth, GitHub
 from .kube import Kube, own_namespace
-from .orchestrator import Orchestrator, State
+from .mcp_server import McpServer
+from .orchestrator import Orchestrator, State, own_version
 from .review import DailyReview, EventLog, NewRelic, next_time
 from .scheduler import Scheduler, classify
 from .sessions import SessionStore, TokenReviewer, serve
+from .tools import Tools
 
 log = logging.getLogger("claude_orchestrator")
 
@@ -99,7 +101,22 @@ def main(argv=None) -> int:
         elif config.actions.enabled:
             log.error("recovery actions are turned on, but there's no GitHub App to check the issues with, so they "
                       "are off")
-        server = serve(config, store, TokenReviewer(config.session_audience), actions=actions, events=events)
+        # The MCP server for the agent, issue #259: the tools over the same port and token check. Its own GitHub
+        # clients, as the HTTP server's threads don't share the poll's
+        mcp_clients = {}
+
+        def mcp_client(repo: str) -> GitHub:
+            if repo.lower() not in mcp_clients:
+                mcp_clients[repo.lower()] = GitHub(config.github_api, lambda: auth.token(repo))
+            return mcp_clients[repo.lower()]
+
+        try:
+            mcp = McpServer(Tools(config, actions=actions, events=events, scheduler=scheduler,
+                                  client=mcp_client if auth else None), version=own_version()).start()
+        except Exception:  # noqa: BLE001 - the other APIs still run without it
+            log.exception("the MCP server couldn't start, the agent has the scripts", extra={"event": "mcp_failed"})
+            mcp = None
+        server = serve(config, store, TokenReviewer(config.session_audience), actions=actions, events=events, mcp=mcp)
         threading.Thread(target=server.serve_forever, name="session-store", daemon=True).start()
         log.info("session store listening on :%s", config.listen_port)
     if (not app_id or not key) and token and args.once and config.dry_run:
