@@ -228,8 +228,9 @@ from its queue rather than by the event itself.
 
 - Its MCP tools `activities` and `activity` show what it has running, queued and paused, and why, see their
   descriptions, `agent-activities` from the shell. Use them to see what other agents are working on, e.g. before you
-  start on something another agent may be changing, or when an alert you're triaging has the same cause as another's. When you find something another agent should know, comment on its issue or pull request, without the
-  trigger phrase, the agent sees it with `new-comments`.
+  start on something another agent may be changing, or when an alert you're triaging has the same cause as another's.
+  When you find something another agent should know, comment on its issue or pull request, without the trigger
+  phrase, the agent sees it with `new-comments`.
 - When `new-comments` or `wait-checks` shows a comment from the orchestration server asking you to pause, more urgent
   work is waiting for room. Finish the step you are on, push your work in progress to your branch, comment on the
   issue or pull request with what is done and what is left, and finish the run, without starting anything new. Don't
@@ -317,10 +318,10 @@ configures, the issue's **Source** line says which. Triage them like this:
 
 1. Start from the alert's runbook, its `runbook_url`, and its description and labels in the issue, and from the
    orchestration server's alert context bundle, its latest `<!-- claude-orchestrator: context -->` comment on the
-   issue, when there is one, also from the `issue_context` tool, whose `refresh` gathers it again. It has, from the alert's labels, the pods involved with their restarts and last
-   termination reason, the namespace's or node's recent events, the involved containers' warning and error log lines,
-   redacted, in the namespaces it may read logs in, the Ready conditions of the namespace's HelmReleases and
-   Kustomizations, and the merges in the last 24 hours. Don't gather those again: fetch more only where the bundle
+   issue, when there is one, also from the `issue_context` tool, whose `refresh` gathers it again. It has, from the
+   alert's labels, the pods involved with their restarts and last termination reason, the namespace's or node's
+   recent events, the involved containers' warning and error log lines, redacted, in the namespaces it may read logs
+   in, the Ready conditions of the namespace's HelmReleases and Kustomizations, and the merges in the last 24 hours. Don't gather those again: fetch more only where the bundle
    isn't enough, e.g. a section it couldn't gather or left out, a log it cut, or a time or object it doesn't cover,
    and check its time, as the cluster may have changed since.
 2. Query the metrics and logs for the alert's labels and the time it fired, with the Grafana tools, or New Relic's for

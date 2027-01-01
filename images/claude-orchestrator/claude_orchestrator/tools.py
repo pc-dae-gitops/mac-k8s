@@ -214,7 +214,7 @@ class Tools:
         repo = repository.repo
         gh = self.client(repo)
         if not refresh:
-            posted = self._posted_context(gh, repo, number)
+            posted = self._posted_context(gh, repo, number, self.config.orchestrator_bot)
             if posted:
                 return posted
         bundle = self.config.context_bundle
@@ -240,10 +240,15 @@ class Tools:
                 "bundle": text}
 
     @staticmethod
-    def _posted_context(gh, repo: str, number: int) -> Optional[Dict]:
-        """The latest context bundle the server posted on the issue, or None."""
+    def _posted_context(gh, repo: str, number: int, bot: str) -> Optional[Dict]:
+        """The latest context bundle the server posted on the issue, or None.
+
+        Only the server's own comments count: the marker is plain text, anyone who can comment could post one, and
+        the agent trusts the bundle rather than gathering the data again."""
         latest = None
         for c in gh.paginate(f"/repos/{repo}/issues/{number}/comments"):
+            if (c.get("user") or {}).get("login") != bot:
+                continue
             if (c.get("body") or "").startswith(CONTEXT_NOTICE):
                 latest = c
         if latest is None:
