@@ -12,15 +12,16 @@
 # default kinds and allowed and that every earlier release from 0.8.0 loads it, bin/ci-claude-orchestrator-compat.sh,
 # and its test, issue #183, that the chart renders giveUpIssues and LOG_FORMAT json, refuses another logFormat, and that
 # the server with LOG_FORMAT=json logs one JSON object per line, issue #252, that the alert context bundle's
-# ClusterRole only reads pods, their logs, events, HelmReleases and Kustomizations and that the chart's contextBundle is
-# the server's, issue #251, and runs
+# ClusterRole only lists pods, events, HelmReleases and Kustomizations, that pods' logs are read only in its
+# logNamespaces, none by default, with a Role in each, and that the chart's contextBundle is the server's, issue #251,
+# and runs
 # bin/test/claude-orchestrator-admission-test.sh, which checks the RBAC and admission policy against a real API server.
 # Checks the image's version, images/claude-orchestrator/VERSION, is the
 # chart's appVersion, and, given a base commit, that a change to the image raises it, with bin/ci-arc-runner-version.sh,
 # and that the chart's default imageTag is latest, which the configuration repositories override, issue #153.
 # Installs hadolint and kubeconform with bin/ci-tools.sh. Needs python3, helm, yq and jq.
 # Usage: bin/ci-claude-orchestrator.sh [<base commit> [<head commit>]]
-# Version: 1.11
+# Version: 1.12
 
 set -euo pipefail
 
@@ -182,8 +183,23 @@ echo "--- the scheduler in the chart, issue #204"
 echo "--- the alert context bundle in the chart, issue #251"
 # Its ClusterRole only lists pods, events, HelmReleases and Kustomizations and reads pods' logs, only when enabled
 [[ "$(yq 'select(.kind == "ClusterRole" and (.metadata.name | test("-context$"))) | .rules | to_json(0)' "${work}/default.yaml")" == \
-    '[{"apiGroups":[""],"resources":["pods","events"],"verbs":["list"]},{"apiGroups":[""],"resources":["pods/log"],"verbs":["get"]},{"apiGroups":["helm.toolkit.fluxcd.io"],"resources":["helmreleases"],"verbs":["list"]},{"apiGroups":["kustomize.toolkit.fluxcd.io"],"resources":["kustomizations"],"verbs":["list"]}]' ]] ||
-    fail "the context bundle's ClusterRole grants more than listing pods, events, HelmReleases and Kustomizations and reading pods' logs"
+    '[{"apiGroups":[""],"resources":["pods","events"],"verbs":["list"]},{"apiGroups":["helm.toolkit.fluxcd.io"],"resources":["helmreleases"],"verbs":["list"]},{"apiGroups":["kustomize.toolkit.fluxcd.io"],"resources":["kustomizations"],"verbs":["list"]}]' ]] ||
+    fail "the context bundle's ClusterRole grants more than listing pods, events, HelmReleases and Kustomizations"
+# Pods' logs: no Role by default, and with logNamespaces one Role and RoleBinding in each, get pods/log and no more
+[[ "$(yq ea '[select(.kind == "Role" or .kind == "RoleBinding")] | length' "${work}/default.yaml")" == 0 ]] ||
+    fail "the chart grants reading pods' logs without config.contextBundle.logNamespaces"
+helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator \
+    --set 'config.contextBundle.logNamespaces={voters,web}' > "${work}/logs.yaml" || fail "helm template with logNamespaces"
+[[ "$(yq 'select(.kind == "Role") | .metadata.namespace + ":" + (.rules | to_json(0))' "${work}/logs.yaml" | grep -v '^---$' | paste -sd ' ')" == \
+    'voters:[{"apiGroups":[""],"resources":["pods/log"],"verbs":["get"]}] web:[{"apiGroups":[""],"resources":["pods/log"],"verbs":["get"]}]' ]] ||
+    fail "config.contextBundle.logNamespaces doesn't render a Role with only get pods/log in exactly each of them"
+[[ "$(yq 'select(.kind == "RoleBinding") | .metadata.namespace + ":" + (.subjects | to_json(0))' "${work}/logs.yaml" | grep -v '^---$' | paste -sd ' ')" == \
+    'voters:[{"kind":"ServiceAccount","name":"claude-orchestrator","namespace":"claude-orchestrator"}] web:[{"kind":"ServiceAccount","name":"claude-orchestrator","namespace":"claude-orchestrator"}]' ]] ||
+    fail "the logNamespaces' RoleBindings aren't each bound to the server's ServiceAccount alone"
+kubeconform -strict -summary -kubernetes-version "${KUBERNETES_VERSION}" "${work}/logs.yaml" || fail "kubeconform with logNamespaces"
+if helm template x "${CHART}" --set 'config.contextBundle.logNamespaces={Bad_NS}' > /dev/null 2>&1; then
+    fail "the chart renders a logNamespaces entry that isn't a namespace name"
+fi
 [[ "$(yq 'select(.kind == "ClusterRoleBinding" and (.metadata.name | test("-context$"))) | .subjects | to_json(0)' "${work}/default.yaml")" == \
     '[{"kind":"ServiceAccount","name":"claude-orchestrator","namespace":"claude-orchestrator"}]' ]] ||
     fail "the context bundle's ClusterRole isn't bound to the server's ServiceAccount alone"
@@ -194,7 +210,8 @@ echo "--- the alert context bundle in the chart, issue #251"
 yq 'select(.kind == "ConfigMap" and .metadata.name == "claude-orchestrator") | .data["config.json"]' "${work}/default.yaml" \
     > "${work}/default-config.json"
 helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator \
-    --set 'config.contextBundle.repositories[0]=pc-dae-voters/voters' --set config.contextBundle.cluster=kind-local |
+    --set 'config.contextBundle.repositories[0]=pc-dae-voters/voters' --set config.contextBundle.cluster=kind-local \
+    --set 'config.contextBundle.logNamespaces={voters}' |
     yq 'select(.kind == "ConfigMap" and .metadata.name == "claude-orchestrator") | .data["config.json"]' \
     > "${work}/context-config.json"
 helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator --set config.contextBundle.logLines=-1 |
@@ -207,7 +224,9 @@ from claude_orchestrator import config
 from claude_orchestrator.context import BundleConfig
 assert config.load(sys.argv[1]).context_bundle == BundleConfig(), "the chart contextBundle defaults differ from the server defaults"
 b = config.load(sys.argv[2]).context_bundle
-assert (b.repositories, b.cluster) == (["pc-dae-voters/voters"], "kind-local"), b
+assert (b.repositories, b.cluster, b.log_namespaces) == (["pc-dae-voters/voters"], "kind-local", ["voters"]), b
+d = config.load(sys.argv[1]).context_bundle
+assert (d.cluster, d.log_namespaces) == ("", []), "by default the bundle must read neither the cluster nor any logs"
 try:
     config.load(sys.argv[3])
     raise SystemExit("the server takes contextBundle.logLines -1")

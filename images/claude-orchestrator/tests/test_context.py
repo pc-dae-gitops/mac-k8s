@@ -3,6 +3,7 @@ scheduler posting it, with the trigger phrase broken up, before it starts the ag
 recorded Kubernetes and GitHub API responses."""
 
 import json
+import threading
 import time
 
 import pytest
@@ -148,10 +149,12 @@ def github():
     return fake
 
 
-def builder(kube, fake=None, **bundle):
+def builder(kube, fake=None, timer=None, **bundle):
     fake = fake or github()
+    bundle = {"cluster": "kind-local", "logNamespaces": ["voters"], **bundle}
+    extra = {"timer": timer} if timer else {}
     return Builder(parse_bundle(bundle), kube, lambda repo: fake.client(), [REPO],
-                   lambda t: t.replace("@claude", "@\u200bclaude"), clock=lambda: NOW)
+                   lambda t: t.replace("@claude", "@\u200bclaude"), clock=lambda: NOW, **extra)
 
 
 # --- the alert's labels
@@ -247,10 +250,46 @@ def test_a_failing_section_leaves_the_others():
     assert "### Pods" in text and "db connect failed" in text
 
 
-def test_logs_are_never_read_in_the_skipped_namespaces():
+def test_logs_are_only_read_in_the_log_namespaces_and_none_by_default():
+    assert BundleConfig().log_namespaces == []
+    for namespaces in ([], ["web"]):
+        kube = cluster()
+        text = builder(kube, logNamespaces=namespaces).build(REPO, 7, PROMETHEUS_BODY)
+        assert "Logs aren't read in `voters`, it isn't in contextBundle.logNamespaces" in text
+        assert not any(p.endswith("/log") for p, _ in kube.requests)
+        assert "CrashLoopBackOff" in text  # the other sections are still gathered
+
+
+def test_without_its_cluster_name_it_reads_nothing_from_the_cluster():
     kube = cluster()
-    text = builder(kube, skipLogsNamespaces=["voters"]).build(REPO, 7, PROMETHEUS_BODY)
-    assert "Logs aren't read in `voters`" in text
+    text = builder(kube, cluster="").build(REPO, 7, PROMETHEUS_BODY)
+    assert "contextBundle.cluster isn't set, so only the merges are gathered" in text
+    assert kube.requests == []
+    assert f"{REPO}#41" in text
+
+
+def test_an_alert_without_a_cluster_label_is_taken_to_be_this_clusters_and_says_so():
+    body = PROMETHEUS_BODY.replace("| `cluster` | kind-local |\n", "")
+    text = builder(cluster()).build(REPO, 7, body)
+    assert "has no cluster label, so it is taken to be this server's cluster, `kind-local`" in text
+    assert "CrashLoopBackOff" in text
+
+
+def test_it_stops_gathering_at_its_deadline():
+    now = [0.0]
+    kube = cluster()
+    real_get = kube.get
+
+    def slow_get(path, params=None):
+        now[0] += 6  # each call takes 6 seconds
+        return real_get(path, params)
+    kube.get = slow_get
+    text = builder(kube, timer=lambda: now[0], deadlineSeconds=10).build(REPO, 7, PROMETHEUS_BODY)
+    # Pods took 6 seconds, events 12: the rest isn't gathered
+    assert "### Pods" in text and "CrashLoopBackOff" in text
+    assert "_Not gathered, the bundle took over its 10 seconds._" in text
+    assert "### HelmReleases and Kustomizations\n\n_Not gathered" in text
+    assert "### Merges in the last 24 hours\n\n_Not gathered" in text
     assert not any(p.endswith("/log") for p, _ in kube.requests)
 
 
@@ -322,7 +361,11 @@ def test_quoted_text_cant_mention_anyone_start_the_agent_fake_a_marker_or_break_
     ({"logLines": -1}, "logLines|log_lines"),
     ({"maxSectionChars": 50}, "maxSectionChars"),
     ({"repositories": ["not a repo"]}, "repositories"),
-    ({"skipLogsNamespaces": ["Bad_NS"]}, "skipLogsNamespaces"),
+    ({"logNamespaces": ["Bad_NS"]}, "logNamespaces"),
+    ({"skipLogsNamespaces": ["vault"]}, "unknown keys"),
+    ({"deadlineSeconds": 0}, "deadlineSeconds"),
+    ({"deadlineSeconds": 600}, "deadlineSeconds"),
+    ({"cluster": "a cluster"}, "cluster"),
 ])
 def test_an_invalid_bundle_configuration_is_refused(data, message):
     with pytest.raises(ValueError, match=message):
@@ -352,7 +395,8 @@ def env(tmp_path):
     rules_file = tmp_path / "scheduler.json"
     rules_file.write_text(json.dumps({"tickSeconds": 15}))
     config = parse({"repositories": [{"repo": REPO, "namespace": "claude-example-repository"}], "dryRun": False,
-                    "schedulerFile": str(rules_file), "contextBundle": {"refreshMinutes": 30}})
+                    "schedulerFile": str(rules_file),
+                    "contextBundle": {"refreshMinutes": 30, "cluster": "kind-local", "logNamespaces": ["voters"]}})
     fake = github()
     fake.on("GET", f"/repos/{REPO}", {"default_branch": "main"})
     fake.on("GET", f"/repos/{REPO}/issues/7", {"number": 7, "title": "Alert", "body": PROMETHEUS_BODY,
@@ -432,3 +476,22 @@ def test_a_failure_to_build_it_doesnt_hold_the_run_back(env):
     assert context_comments(fake) == []
     assert any(p.endswith("/dispatches") for _, p, _ in fake.writes())
     assert "context" not in activities.snapshot()[key]
+
+
+def test_a_bundle_over_its_deadline_doesnt_hold_the_scheduler_back(env):
+    scheduler, activities, fake, _ = env
+    scheduler.config.context_bundle.deadline_seconds = 1
+    scheduler.context_grace = 0.2
+    hung = threading.Event()
+
+    def hang(path, params=None):
+        hung.wait(10)  # a request that doesn't answer
+        return {"items": []}
+    scheduler.kube.get = hang
+    key = queue(activities, ["alert", "claude"])
+    started = time.monotonic()
+    scheduler.dispatch(key)
+    hung.set()
+    assert time.monotonic() - started < 3
+    assert context_comments(fake) == []
+    assert any(p.endswith("/dispatches") for _, p, _ in fake.writes())

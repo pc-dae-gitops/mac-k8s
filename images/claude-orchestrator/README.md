@@ -1,5 +1,5 @@
 **Classification:** Internal
-**Document Status:** Draft v0.10
+**Document Status:** Draft v0.11
 **Review Status:** Unreviewed AI output
 
 # Claude orchestration server
@@ -373,9 +373,9 @@ run. `agent-policy.md`'s alert triage tells the agent to start from it, and fetc
     at most `maxPods`: phase, readiness, restarts, the last termination's reason, exit code and time, a waiting reason
   - **Events:** the namespace's, or for a node alert without a namespace the node's, in the last `eventsMinutes`,
     de-duplicated by type, reason, object and message with their counts added, warnings first, at most `maxEvents`
-  - **Warning and error log lines:** of `logPods` of those pods, each container's, or only the alert's container's,
-    last `logTailLines` lines, and its previous instance's when it restarted: the last `logLines` that look like a
-    warning or error. Never in `skipLogsNamespaces`, by default `vault` and `external-secrets`
+  - **Warning and error log lines:** only in `logNamespaces`, none by default, see "Pods' logs" below. Of `logPods` of
+    those pods, each container's, or only the alert's container's, last `logTailLines` lines, and its previous
+    instance's when it restarted: the last `logLines` that look like a warning or error
   - **HelmReleases and Kustomizations:** those in the namespace, targeting it or named by the alert, or, without a
     namespace, those not Ready anywhere: Ready status, reason, last transition and message, not Ready first
   - **Merges:** the pull requests merged in the last `mergesHours` on the configured repositories and
@@ -389,12 +389,26 @@ run. `agent-policy.md`'s alert triage tells the agent to start from it, and fetc
   by default, `0` for only the first. It never holds a run back: when it can't build or post the bundle it logs why and
   starts the run, and the agent gathers the context itself. A section that fails says so, and the others are still
   gathered.
-- **Which cluster.** It reads the server's own cluster. With `contextBundle.cluster` set, an alert whose `cluster`,
-  `clusterName` or `k8s.cluster.name` label names another cluster gets only the merges.
+- **It doesn't hold the queue back.** It stops gathering once `deadlineSeconds`, 20 by default, have passed, and says
+  which sections it didn't gather. It is built on a thread of its own, and the scheduler waits for it at most 5 seconds
+  longer, so even a request that hangs, which the deadline can't interrupt, delays the other queued runs by no more.
+  Then the run starts without it.
+- **Which cluster.** It reads the server's own cluster, and only once `contextBundle.cluster` names it: until then, the
+  default, the bundle has only the merges, as the alert may be another cluster's. An alert whose `cluster`,
+  `clusterName` or `k8s.cluster.name` label names another cluster gets only the merges. An alert with none of those
+  labels is taken to be this cluster's, and the bundle says so.
 - **Read only.** With `contextBundle.enabled`, the default, the chart adds a ClusterRole that lists pods, events,
-  HelmReleases and Kustomizations and gets pods' logs, and nothing else: no Secrets, ConfigMaps, watches, exec or
-  writes. `bin/ci-claude-orchestrator.sh` checks its rules, and the admission test checks with `kubectl auth can-i`
-  that the server's ServiceAccount can do that and no more. `enabled: false` removes the ClusterRole and the notices.
+  HelmReleases and Kustomizations, and nothing else: no `get`, Secrets, ConfigMaps, watches, exec or writes.
+  `enabled: false` removes it and the notices.
+- **Pods' logs.** They are posted on a GitHub issue, and the redaction is pattern based, so a credential in an unusual
+  form may get through. So the server reads logs only in the namespaces `contextBundle.logNamespaces` lists, an
+  allowlist, empty by default: the chart adds a Role and RoleBinding in each that grant `get` on `pods/log` there, and
+  nowhere else, and the code checks the list too. Each namespace must exist. List only application namespaces whose
+  logs hold no credentials, e.g. `voters`, never `vault`, `external-secrets`, `flux-system`, `cert-manager` or the
+  server's or the runners' own.
+- `bin/ci-claude-orchestrator.sh` checks the ClusterRole's and the Roles' rules, and that there is no Role by default,
+  and the admission test checks with `kubectl auth can-i` that the server's ServiceAccount can do that, and read logs
+  only in its `logNamespaces`, and no more.
 - Releases before 0.20.0 ignore `contextBundle` in `config.json`, so a configuration repository pinning an older
   `imageTag` still starts.
 
@@ -581,9 +595,10 @@ The chart's `config` values become `/etc/claude-orchestrator/config.json`. The m
 | `contextBundle.maxSectionChars` | `4000` | Each section's limit, 200 to 10,000 characters |
 | `contextBundle.eventsMinutes`, `maxEvents` | `60`, `25` | How far back its events go, and how many distinct ones it lists |
 | `contextBundle.maxPods`, `logPods`, `logLines`, `logTailLines` | `10`, `3`, `20`, `500` | The pods it lists, those whose logs it reads, and the warning and error lines of each container's last lines it shows |
-| `contextBundle.skipLogsNamespaces` | `[vault, external-secrets]` | Namespaces whose logs it never reads |
+| `contextBundle.logNamespaces` | `[]` | The only namespaces whose pods' logs it reads, each with a Role granting `get` on `pods/log` |
 | `contextBundle.mergesHours`, `maxMerges`, `repositories` | `24`, `15`, `[]` | The merges it lists, on the configured repositories and these app repositories, `owner/name` |
-| `contextBundle.cluster` | `""` | This cluster's name: an alert for another cluster gets only the merges |
+| `contextBundle.cluster` | `""` | This cluster's name. Until it is set, the bundle reads nothing from the cluster, only the merges. An alert for another cluster gets only the merges |
+| `contextBundle.deadlineSeconds` | `20` | How long it may take, 1 to 120 seconds, the scheduler waits at most 5 more |
 
 The App's ID and private key come from the `claude-orchestrator-github-app` Secret, in its `github_app_id` and
 `github_app_private_key` keys. It needs no installation IDs, as it looks each repository's installation up with the
@@ -680,7 +695,7 @@ make test                      # pytest in a virtual environment
 | AI Platform | Claude Code, through claude-code-action in GitHub Actions |
 | Human Accountable | Paul Carlton |
 | Date of Generation | 22 December 2026, updated 23, 26, 27, 28 and 29 December 2026 and 01 January 2027 |
-| Document Status | Draft v0.10 |
+| Document Status | Draft v0.11 |
 | Review Status | Unreviewed AI output |
 | Classification | Internal |
 | Intended Audience and Distribution Scope | The maintainers of pc-dae-gitops/mac-k8s and its configuration repositories |

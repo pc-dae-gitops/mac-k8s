@@ -347,9 +347,10 @@ configures, the issue's **Source** line says which. Triage them like this:
    orchestration server's alert context bundle, its latest `<!-- claude-orchestrator: context -->` comment on the
    issue, when there is one. It has, from the alert's labels, the pods involved with their restarts and last
    termination reason, the namespace's or node's recent events, the involved containers' warning and error log lines,
-   redacted, the Ready conditions of the namespace's HelmReleases and Kustomizations, and the merges in the last 24
-   hours. Don't gather those again: fetch more only where the bundle isn't enough, e.g. a section it couldn't gather,
-   a log it cut, or a time or object it doesn't cover, and check its time, as the cluster may have changed since.
+   redacted, in the namespaces it may read logs in, the Ready conditions of the namespace's HelmReleases and
+   Kustomizations, and the merges in the last 24 hours. Don't gather those again: fetch more only where the bundle
+   isn't enough, e.g. a section it couldn't gather or left out, a log it cut, or a time or object it doesn't cover,
+   and check its time, as the cluster may have changed since.
 2. Query the metrics and logs for the alert's labels and the time it fired, with the Grafana tools, or New Relic's for
    a New Relic alert, and look at the cluster with `kubectl` and `flux`. A New Relic alert's issue links its New
    Relic issue, and its labels have its condition, `alertname`, and policy: find what fired it, with

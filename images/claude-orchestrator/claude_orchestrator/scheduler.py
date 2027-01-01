@@ -288,6 +288,8 @@ class Scheduler:
         self.activities = activities
         self.client = client
         self.kube = kube
+        # How long past contextBundle.deadlineSeconds it waits for the alert context bundle, issue #251
+        self.context_grace = 5.0
         self.capacity_reader = Capacity(kube) if kube is not None else None
         self.merges = merges
         self.managed = managed
@@ -703,8 +705,26 @@ class Scheduler:
         repo, number = a["repo"], a["number"]
         try:
             issue = gh.get(f"/repos/{repo}/issues/{number}")
-            text = Builder(bundle, self.kube, self.gh, self.managed_repos(), self.safe, self.clock).build(
-                repo, number, issue.get("body") or "")
+            builder = Builder(bundle, self.kube, self.gh, self.managed_repos(), self.safe, self.clock)
+            # On a thread of its own, so one call the Builder's own deadline can't interrupt, e.g. a hung request, holds
+            # the scheduler back no longer than deadlineSeconds and a few seconds more: it is then dropped
+            result: Dict = {}
+
+            def build():
+                try:
+                    result["text"] = builder.build(repo, number, issue.get("body") or "")
+                except Exception as e:  # noqa: BLE001 - reported below
+                    result["error"] = e
+            worker = threading.Thread(target=build, name=f"context-{number}", daemon=True)
+            worker.start()
+            worker.join(bundle.deadline_seconds + self.context_grace)
+            if "error" in result:
+                raise result["error"]
+            if "text" not in result:
+                log.warning("%s: the alert context bundle took over %ss, starting the run without it", key,
+                            bundle.deadline_seconds + self.context_grace)
+                return
+            text = result["text"]
             posted = self.comment(gh, repo, number, CONTEXT_KIND, text) or {}
         except Exception as e:  # noqa: BLE001 - the run starts without it
             log.warning("%s: couldn't post the alert context bundle: %s", key, e)

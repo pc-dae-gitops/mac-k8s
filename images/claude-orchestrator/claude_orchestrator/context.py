@@ -7,12 +7,13 @@ read-only ServiceAccount:
 
 - the pods involved: phase, readiness, restarts, the last termination's reason and exit code, a waiting reason
 - the namespace's events in the last eventsMinutes, de-duplicated, warnings first, or the node's
-- the last logLines warning and error lines of the involved pods' containers, redacted
+- the last logLines warning and error lines of the involved pods' containers, redacted, only in logNamespaces
 - the Ready conditions of the namespace's HelmReleases and Kustomizations, or of those not Ready anywhere when there
   is no namespace
 - the pull requests merged in the last mergesHours on the configured repositories and contextBundle.repositories
 
-Each section is cut to maxSectionChars, and the whole to MAX_BODY. Everything it quotes from the cluster is
+Each section is cut to maxSectionChars, and the whole to MAX_BODY, and it stops gathering after deadlineSeconds. It
+reads the cluster only when contextBundle.cluster is set and the alert is for that cluster. Everything it quotes from the cluster is
 untrusted: mentions, the trigger phrase, HTML comments and code fences are neutralised, and credentials redacted, see
 redact(). It never reads Secrets, ConfigMaps or custom resources other than Flux's HelmReleases and Kustomizations.
 """
@@ -100,18 +101,23 @@ class BundleConfig:
     max_merges: int = 15
     # The app repositories whose merges it lists as well as the configured repositories', owner/name
     repositories: List[str] = field(default_factory=list)
-    # Namespaces whose pods' logs it never reads
-    skip_logs_namespaces: List[str] = field(default_factory=lambda: ["vault", "external-secrets"])
-    # This cluster's name: an alert whose cluster label names another gets only the merges
+    # The only namespaces whose pods' logs it reads, an allowlist, none by default: logs go to a GitHub issue, and
+    # redaction is pattern based. The chart grants get pods/log with a Role in each of these, and nowhere else
+    log_namespaces: List[str] = field(default_factory=list)
+    # This cluster's name. The cluster sections are gathered only when it is set, and the alert's cluster label names
+    # it or the alert has none: "" gathers only the merges, so another cluster's alert never gets this one's pods
     cluster: str = ""
+    # How long it may take, in seconds: it stops gathering when this has passed, and the scheduler waits no longer
+    # for it, so a slow API server or GitHub can't hold the other queued runs back
+    deadline_seconds: int = 20
 
 
 _BUNDLE_KEYS = {
     "enabled": "enabled", "refreshMinutes": "refresh_minutes", "maxSectionChars": "max_section_chars",
     "eventsMinutes": "events_minutes", "maxEvents": "max_events", "maxPods": "max_pods", "logPods": "log_pods",
     "logLines": "log_lines", "logTailLines": "log_tail_lines", "mergesHours": "merges_hours",
-    "maxMerges": "max_merges", "repositories": "repositories", "skipLogsNamespaces": "skip_logs_namespaces",
-    "cluster": "cluster",
+    "maxMerges": "max_merges", "repositories": "repositories", "logNamespaces": "log_namespaces",
+    "cluster": "cluster", "deadlineSeconds": "deadline_seconds",
 }
 
 
@@ -136,11 +142,14 @@ def parse_bundle(data) -> BundleConfig:
         raise ValueError("contextBundle.maxSectionChars must be between 200 and 10000")
     if not isinstance(b.repositories, list) or not all(isinstance(r, str) and REPO.match(r) for r in b.repositories):
         raise ValueError("contextBundle.repositories must be a list of owner/name")
-    if not isinstance(b.skip_logs_namespaces, list) or \
-            not all(isinstance(n, str) and NAMESPACE.match(n) for n in b.skip_logs_namespaces):
-        raise ValueError("contextBundle.skipLogsNamespaces must be a list of namespace names")
-    if not isinstance(b.cluster, str):
+    if not isinstance(b.log_namespaces, list) or \
+            not all(isinstance(n, str) and NAMESPACE.match(n) for n in b.log_namespaces):
+        raise ValueError("contextBundle.logNamespaces must be a list of namespace names")
+    if not isinstance(b.cluster, str) or (b.cluster and not re.match(r"^[A-Za-z0-9._-]{1,200}$", b.cluster)):
         raise ValueError("contextBundle.cluster must be a cluster name, or \"\"")
+    if not isinstance(b.deadline_seconds, int) or isinstance(b.deadline_seconds, bool) or \
+            not 1 <= b.deadline_seconds <= 120:
+        raise ValueError("contextBundle.deadlineSeconds must be a whole number from 1 to 120")
     return b
 
 
@@ -200,13 +209,20 @@ class Builder:
     breaks the trigger phrase up."""
 
     def __init__(self, bundle: BundleConfig, kube, client: Callable, repositories: List[str],
-                 safe: Callable[[str], str], clock: Callable[[], float] = time.time):
+                 safe: Callable[[str], str], clock: Callable[[], float] = time.time,
+                 timer: Callable[[], float] = time.monotonic):
         self.bundle = bundle
+        self.timer = timer
+        self.started = timer()
         self.kube = kube
         self.client = client
         self.repositories = repositories
         self.safe = safe
         self.clock = clock
+
+    def late(self) -> bool:
+        """Whether its deadlineSeconds have passed: it gathers nothing more."""
+        return self.timer() - self.started >= self.bundle.deadline_seconds
 
     # --- quoting what the cluster says
 
@@ -317,8 +333,8 @@ class Builder:
         ns = t.get("namespace")
         if not ns or not pods:
             return ["_No pods involved, so no logs._"]
-        if ns in self.bundle.skip_logs_namespaces:
-            return [f"_Logs aren't read in `{ns}`, contextBundle.skipLogsNamespaces._"]
+        if ns not in self.bundle.log_namespaces:
+            return [f"_Logs aren't read in `{ns}`, it isn't in contextBundle.logNamespaces._"]
         if not self.bundle.log_lines or not self.bundle.log_pods:
             return ["_Logs are turned off, contextBundle.logLines or logPods is 0._"]
         lines: List[str] = []
@@ -336,6 +352,9 @@ class Builder:
                     continue
                 cs = statuses.get(c) or {}
                 for previous in ([True] if cs.get("restartCount") else []) + [False]:
+                    if self.late():
+                        lines.append(f"_Stopped reading logs, over its {self.bundle.deadline_seconds} seconds._")
+                        return lines
                     params = {"container": c, "tailLines": self.bundle.log_tail_lines, "limitBytes": 262144}
                     if previous:
                         params["previous"] = "true"
@@ -395,6 +414,9 @@ class Builder:
         lines = []
         repos = list(dict.fromkeys([r for r in self.repositories] + list(self.bundle.repositories)))
         for repo in repos:
+            if self.late():
+                lines.append(f"- stopped, over its {self.bundle.deadline_seconds} seconds")
+                break
             try:
                 pulls = self.client(repo).get(f"/repos/{repo}/pulls", {"state": "closed", "sort": "updated",
                                                                         "direction": "desc", "per_page": 50})
@@ -424,10 +446,13 @@ class Builder:
                  f"Log lines and messages are redacted and cut, see each section's limits.", ""]
         found = ", ".join(f"{k} `{self.clean(v, 200)}`" for k, v in sorted(t.items())) or "nothing the bundle can use"
         parts += [f"From the alert's labels: {found}.", ""]
-        other = self.bundle.cluster and t.get("cluster") and t["cluster"] != self.bundle.cluster
+        other = t.get("cluster") and t["cluster"] != self.bundle.cluster
         sections: List[Tuple[str, Callable[[], List[str]]]] = []
         if self.kube is None:
             parts += ["_The server has no Kubernetes API, only the merges are gathered._", ""]
+        elif not self.bundle.cluster:
+            parts += ["_The alert's cluster can't be checked, contextBundle.cluster isn't set, so only the merges are "
+                      "gathered._", ""]
         elif other:
             parts += [f"_The alert is for cluster `{self.clean(t['cluster'], 100)}`, this server runs in "
                       f"`{self.bundle.cluster}`, so only the merges are gathered._", ""]
@@ -438,11 +463,18 @@ class Builder:
                 nonlocal pods
                 pods, lines = self.pods(t)
                 return lines
+            if not t.get("cluster"):
+                parts += [f"_The alert has no cluster label, so it is taken to be this server's cluster, "
+                          f"`{self.bundle.cluster}`._", ""]
             sections += [("Pods", pod_section), ("Events", lambda: self.events(t)),
                          ("Warning and error log lines", lambda: self.logs(t, pods)),
                          ("HelmReleases and Kustomizations", lambda: self.flux(t))]
         sections.append((f"Merges in the last {self.bundle.merges_hours} hours", self.merges))
         for title, section in sections:
+            if self.late():
+                parts += [f"### {title}", "", f"_Not gathered, the bundle took over its "
+                                              f"{self.bundle.deadline_seconds} seconds._", ""]
+                continue
             try:
                 lines = section()
             except Exception as e:  # noqa: BLE001 - one section's failure leaves the others

@@ -216,10 +216,11 @@ config:
   # The alert context bundle, issue #251: before the scheduler starts the agent on an issue labelled alertLabel, the
   # server posts a notice on it with what the agent's first tool calls would otherwise gather, from the alert's labels:
   # the pods involved, their restarts and last termination, the namespace's events, or the node's, the involved
-  # containers' warning and error log lines, redacted, the Ready conditions of the namespace's HelmReleases and
-  # Kustomizations, and the pull requests merged recently on the repositories above and repositories here. enabled
-  # adds a read-only ClusterRole: list pods, events, HelmReleases and Kustomizations, and get pods' logs, no Secrets.
-  # Releases before 0.20.0 ignore it. See the image's README, "The alert context bundle"
+  # containers' warning and error log lines, redacted, only in logNamespaces, the Ready conditions of the namespace's
+  # HelmReleases and Kustomizations, and the pull requests merged recently on the repositories above and repositories
+  # here. enabled adds a read-only ClusterRole, list pods, events, HelmReleases and Kustomizations, no Secrets, and a
+  # Role in each of logNamespaces to get its pods' logs. It reads the cluster only once cluster is set. Releases
+  # before 0.20.0 ignore it. See the image's README, "The alert context bundle"
   contextBundle:
     enabled: true
     # Posted before the first run on an alert issue, and again before a later run once the last is this many minutes
@@ -230,22 +231,30 @@ config:
     # Events in the last eventsMinutes, at most maxEvents after de-duplicating them
     eventsMinutes: 60
     maxEvents: 25
-    # At most maxPods pods are listed, and the logs of logPods of them read: the last logLines warning and error lines
-    # of each container's last logTailLines lines, and of its previous instance when it restarted
+    # At most maxPods pods are listed, and, in logNamespaces, the logs of logPods of them read: the last logLines
+    # warning and error lines of each container's last logTailLines lines, and of its previous instance when it
+    # restarted
     maxPods: 10
     logPods: 3
     logLines: 20
     logTailLines: 500
-    # Namespaces whose pods' logs it never reads
-    skipLogsNamespaces: [vault, external-secrets]
+    # The only namespaces whose pods' logs it reads and posts, redacted, on the issue, none by default. Each gets a
+    # Role and RoleBinding that grant the server get on pods/log there, so each must exist. Logs go to a GitHub issue
+    # and redaction is pattern based, so list only application namespaces whose logs hold no credentials, e.g. voters,
+    # never vault, external-secrets, flux-system, cert-manager or the server's and the runners' own
+    logNamespaces: []
     # The pull requests merged in the last mergesHours, at most maxMerges per repository, on the repositories above and
     # these app repositories, owner/name. The orchestrator App must be installed on them
     mergesHours: 24
     maxMerges: 15
     repositories: []
-    # This cluster's name, e.g. k8s-paul-carlton-pauls-macbook-air: an alert whose cluster, clusterName or
-    # k8s.cluster.name label names another cluster gets only the merges. "" doesn't check
+    # This cluster's name, e.g. k8s-paul-carlton-pauls-macbook-air. The cluster sections are gathered only when it is
+    # set, and the alert's cluster, clusterName or k8s.cluster.name label names it, or the alert has none, which the
+    # bundle says. "", the default, gathers only the merges, as the alert may be another cluster's
     cluster: ""
+    # It stops gathering after this many seconds, 1 to 120, and the scheduler waits at most 5 more for it before it
+    # starts the run without it, so a slow API server or GitHub doesn't hold the other queued runs back
+    deadlineSeconds: 20
 
 # The scheduler, issue #204, which starts the agent's runs for the events the notify job sends, in priority order, when
 # the cluster has room, after CI/CD. Rendered into its own ConfigMap, claude-orchestrator-scheduler, which the server
