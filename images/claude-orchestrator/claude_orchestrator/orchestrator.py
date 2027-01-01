@@ -198,7 +198,9 @@ class Orchestrator:
         record = records.get(fingerprint)
         if record and record.get("event") == event:
             self.label_give_up(gh, fingerprint)
-            return record.get("url")
+            if fingerprint in records:
+                return record.get("url")
+            record = None  # the issue was gone when it labelled it, it raises a new one
         text = f"{evidence}\n\nGave up at {iso(self.clock())}."
         try:
             issue = None
@@ -270,7 +272,8 @@ class Orchestrator:
 
     def label_give_up(self, gh: GitHub, fingerprint: str) -> bool:
         """Labels a give-up issue its record says isn't labelled yet, as the label starts the agent. A failure is tried
-        again on the next give-up for it, or the next poll, see retry_give_up_labels. True when it is labelled."""
+        again on the next give-up for it, or the next poll, see retry_give_up_labels, but a 404 or 410, the issue deleted
+        or transferred, drops the record instead. True when it is labelled."""
         record = (self.state.data.get("giveUps") or {}).get(fingerprint)
         if not record or record.get("labelled", True) or self.config.dry_run:
             return bool(record)
@@ -278,6 +281,14 @@ class Orchestrator:
         try:
             gh.send("POST", f"/repos/{repo}/issues/{record['issue']}/labels", {"labels": [self.config.label]})
         except GitHubError as e:
+            if e.status in (404, 410):
+                # Deleted or transferred before it was labelled: the record goes, so the next give-up raises a new one
+                # and no poll tries to label it again
+                log.warning("%s, the give-up issue for %s, is gone, forgetting it: %s", record.get("url"), fingerprint,
+                            e)
+                del self.state.data["giveUps"][fingerprint]
+                self.state.save()
+                return False
             log.warning("couldn't label %s, trying again next poll: %s", record.get("url"), e)
             return False
         record["labelled"] = True

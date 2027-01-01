@@ -353,6 +353,52 @@ def test_the_same_event_retries_a_failed_label():
 
 
 @pytest.mark.parametrize("status_", [404, 410])
+def test_an_unlabelled_issue_that_is_gone_is_forgotten_not_retried_for_ever(status_):
+    fake = FakeGitHub()
+    still_firing(fake)
+    fake.on("POST", f"{R}/issues/999/labels", {"message": "Server Error"}, status=500)
+    fake.on("POST", f"{R}/issues/999/labels", {"message": "Not Found"}, status=status_)
+    o, _ = make(fake)
+    o.poll()
+    # Raised, the label failed, then the poll's retry found the issue gone and dropped its record
+    assert len(raised(fake)) == 1 and labelled(fake) == [f"{R}/issues/999/labels"] * 2
+    assert f"stillfiring {REPO}#1".lower() not in o.state.data["giveUps"]
+
+    # No poll tries to label it again
+    fake.requests.clear()
+    notice = comment(40, ORCHESTRATOR, "2026-12-22T12:00:00Z", fake_notice(), "Bot")
+    still_firing(fake, [notice])
+    o.poll()
+    assert labelled(fake) == []
+
+
+@pytest.mark.parametrize("status_", [404, 410])
+def test_the_same_event_replaces_an_unlabelled_issue_that_is_gone(status_):
+    fake = FakeGitHub()
+    failed_run(fake)
+    fake.on("POST", f"{R}/issues/50/labels", {"message": "Not Found"}, status=status_)
+    o, _ = make(fake)
+    with_record(o, event="run-100-3")
+    o.state.data["giveUps"][f"failedrerun {REPO}#1".lower()].update(labelled=False, repo=REPO)
+    url = o.raise_give_up(fake.client(), REPO, 1, "failedRerun", "run-100-3", "t", "e")
+    assert url == f"{API}/created" and len(raised(fake)) == 1
+    record = o.state.data["giveUps"][f"failedrerun {REPO}#1".lower()]
+    assert (record["issue"], record["event"], record["labelled"]) == (999, "run-100-3", True)
+
+
+def test_a_transient_label_failure_keeps_the_record():
+    fake = FakeGitHub()
+    failed_run(fake)
+    fake.on("POST", f"{R}/issues/50/labels", {"message": "Server Error"}, status=502)
+    o, _ = make(fake)
+    with_record(o, event="run-100-3")
+    o.state.data["giveUps"][f"failedrerun {REPO}#1".lower()].update(labelled=False, repo=REPO)
+    url = o.raise_give_up(fake.client(), REPO, 1, "failedRerun", "run-100-3", "t", "e")
+    assert url.endswith("/issues/50") and raised(fake) == []
+    assert o.state.data["giveUps"][f"failedrerun {REPO}#1".lower()]["labelled"] is False
+
+
+@pytest.mark.parametrize("status_", [404, 410])
 def test_a_deleted_or_transferred_issue_is_replaced(status_):
     fake = FakeGitHub()
     failed_run(fake)
