@@ -20,7 +20,9 @@ Each tick, every rules.tickSeconds and whenever an event arrives, it:
    or has made in the last rules.postMergeHoldMinutes, whose runs haven't all started. CI/CD always goes first.
 6. Starts as many as fit: at most rules.maxRuns runs at once, each class's maxRuns, and only while the cluster's free
    memory, its nodes' allocatable less every pod's requests, less the runs it started that have no pod yet, is at least
-   rules.agentMemory more than rules.reserveMemory. It starts a run with a workflow_dispatch of the repository's
+   rules.agentMemory more than rules.reserveMemory, and, issue #260, while the Ready nodes' CPU use, from the
+   metrics-server's metrics.k8s.io, over their allocatable CPU, is below rules.maxNodeCpu, and has been for
+   rules.cpuCalmSeconds since it last wasn't. Runs already going keep going. It starts a run with a workflow_dispatch of the repository's
    agent workflow, claude.yaml, whose inputs name the event: claude-agent.yaml reads the event from the API and
    authorises it again.
 7. As a last resort, when the first queued activity has waited rules.pause.afterMinutes for room, and an activity of
@@ -69,6 +71,8 @@ DEFAULT_RULES: Dict = {
     "maxRuns": 2,
     "agentMemory": "1536Mi",
     "reserveMemory": "2560Mi",
+    "maxNodeCpu": "70%",
+    "cpuCalmSeconds": 30,
     "addressedBoost": 1000,
     "ciNamespaces": ["arc-*", "cd-*", "*-arc-*", "*-cd-*"],
     "agentNamespaces": ["claude-*", "*-claude-*"],
@@ -88,9 +92,11 @@ DEFAULT_RULES: Dict = {
 }
 RULE_KEYS = set(DEFAULT_RULES)
 MATCH_KEYS = {"labels", "pullRequest", "authors", "titleRegex"}
-QUANTITY = re.compile(r"^([0-9]+(?:\.[0-9]+)?)(Ki|Mi|Gi|Ti|K|M|G|T|k|m)?$")
+QUANTITY = re.compile(r"^([0-9]+(?:\.[0-9]+)?)(Ki|Mi|Gi|Ti|K|M|G|T|k|m|u|n)?$")
+PERCENT = re.compile(r"^([0-9]+(?:\.[0-9]+)?)%$")
+NODE_METRICS = "/apis/metrics.k8s.io/v1beta1/nodes"
 UNITS = {None: 1, "Ki": 1024, "Mi": 1024 ** 2, "Gi": 1024 ** 3, "Ti": 1024 ** 4, "k": 1000, "K": 1000,
-         "M": 1000 ** 2, "G": 1000 ** 3, "T": 1000 ** 4, "m": 0.001}
+         "M": 1000 ** 2, "G": 1000 ** 3, "T": 1000 ** 4, "m": 0.001, "u": 0.000001, "n": 0.000000001}
 
 
 def quantity(value) -> float:
@@ -99,6 +105,17 @@ def quantity(value) -> float:
     if not m:
         raise ValueError(f"{value!r} isn't a Kubernetes quantity, e.g. 1536Mi")
     return float(m.group(1)) * UNITS[m.group(2)]
+
+
+def percent(value) -> Optional[float]:
+    """rules.maxNodeCpu, e.g. 70%, as a number, or None for no CPU limit, "". ValueError when it isn't either."""
+    if value == "":
+        return None
+    m = PERCENT.match(value) if isinstance(value, str) else None
+    if not m or not 0 < float(m.group(1)) <= 100:
+        raise ValueError(f"maxNodeCpu {value!r} must be a percentage above 0 and at most 100, e.g. \"70%\", or \"\" "
+                         f"for no CPU limit")
+    return float(m.group(1))
 
 
 def mib(value: float) -> str:
@@ -126,7 +143,7 @@ def parse_rules(data) -> Dict:
     if not isinstance(rules["enabled"], bool):
         raise ValueError("enabled must be true or false")
     for key in ("tickSeconds", "maxRuns", "addressedBoost", "ciQueuedSeconds", "postMergeHoldMinutes",
-                "dispatchTimeoutMinutes", "maxAttempts"):
+                "dispatchTimeoutMinutes", "maxAttempts", "cpuCalmSeconds"):
         if not isinstance(rules[key], int) or isinstance(rules[key], bool) or rules[key] < 0:
             raise ValueError(f"{key} must be a whole number, 0 or above")
     if rules["tickSeconds"] < 5:
@@ -135,6 +152,7 @@ def parse_rules(data) -> Dict:
         raise ValueError("maxAttempts must be 1 or above")
     for key in ("agentMemory", "reserveMemory"):
         quantity(rules[key])
+    percent(rules["maxNodeCpu"])
     for key in ("ciNamespaces", "agentNamespaces", "ciExcludeWorkflows", "ciExcludeRunners"):
         if not isinstance(rules[key], list) or not all(isinstance(x, str) and x for x in rules[key]):
             raise ValueError(f"{key} must be a list of names or glob patterns")
@@ -259,7 +277,7 @@ class Capacity:
         except Exception as e:  # noqa: BLE001 - without it, only maxRuns limits the runs
             return {"known": False, "error": str(e), "pendingCi": [], "pendingAgents": [],
                     "summary": f"unknown, the Kubernetes API failed: {e}"}
-        allocatable = 0.0
+        allocatable = cpu_allocatable = 0.0
         ready = set()
         for n in nodes:
             spec, status = n.get("spec") or {}, n.get("status") or {}
@@ -270,6 +288,10 @@ class Capacity:
             ready.add((n.get("metadata") or {}).get("name"))
             try:
                 allocatable += quantity((status.get("allocatable") or {}).get("memory", "0"))
+            except ValueError:
+                pass
+            try:
+                cpu_allocatable += quantity((status.get("allocatable") or {}).get("cpu", "0"))
             except ValueError:
                 pass
         requested = 0.0
@@ -287,10 +309,43 @@ class Capacity:
                 elif matches(namespace, rules["agentNamespaces"]):
                     pending_agents.append(name)
         free = allocatable - requested
-        return {"known": True, "allocatable": allocatable, "requested": requested, "free": free,
-                "pendingCi": sorted(pending_ci), "pendingAgents": sorted(pending_agents),
-                "summary": f"{mib(free)} of {mib(allocatable)} memory free on {len(ready)} nodes, an agent run "
-                           f"needs {rules['agentMemory']}, keeping {rules['reserveMemory']} for CI/CD"}
+        cpu = self.read_cpu(ready, cpu_allocatable)
+        limit = percent(rules["maxNodeCpu"])
+        if cpu.get("cpuKnown"):
+            cpu_text = f"CPU {cpu['cpuPercent']:.0f}% used, {cpu['cpuUsed']:.1f} of {cpu_allocatable:g} cores"
+            cpu_text += f", new runs wait at {limit:g}% or above" if limit is not None else ", no CPU limit"
+        else:
+            cpu_text = f"CPU unknown, {cpu.get('cpuError', 'no metrics')}, so no CPU limit"
+        return dict({"known": True, "allocatable": allocatable, "requested": requested, "free": free,
+                     "pendingCi": sorted(pending_ci), "pendingAgents": sorted(pending_agents),
+                     "summary": f"{mib(free)} of {mib(allocatable)} memory free on {len(ready)} nodes, an agent run "
+                                f"needs {rules['agentMemory']}, keeping {rules['reserveMemory']} for CI/CD; {cpu_text}"},
+                    **cpu)
+
+    def read_cpu(self, ready: set, allocatable: float) -> Dict:
+        """The Ready nodes' CPU use, in cores, and as a percentage of their allocatable CPU, issue #260, from the
+        metrics-server, as kubectl top node shows it. cpuKnown false when it can't tell, e.g. no metrics-server, so
+        the scheduler doesn't hold runs back for CPU."""
+        if allocatable <= 0:
+            return {"cpuKnown": False, "cpuError": "the nodes' allocatable CPU isn't known"}
+        try:
+            items = (self.kube.get(NODE_METRICS) or {}).get("items") or []
+        except Exception as e:  # noqa: BLE001 - without it, CPU doesn't limit the runs
+            return {"cpuKnown": False, "cpuError": f"the metrics API failed: {e}"}
+        used, seen = 0.0, set()
+        for m in items:
+            name = (m.get("metadata") or {}).get("name")
+            if name not in ready:
+                continue
+            try:
+                used += quantity((m.get("usage") or {}).get("cpu", ""))
+            except ValueError:
+                continue
+            seen.add(name)
+        if seen != ready:
+            return {"cpuKnown": False, "cpuError": f"no CPU metrics for {', '.join(sorted(ready - seen))}"}
+        return {"cpuKnown": True, "cpuUsed": used, "cpuAllocatable": allocatable,
+                "cpuPercent": 100.0 * used / allocatable}
 
 
 class Scheduler:
@@ -316,6 +371,7 @@ class Scheduler:
         self.plan: List[Dict] = []
         self._branches: Dict[str, str] = {}
         self._pauses: List[float] = []
+        self._cpu_busy_at: Optional[float] = None  # when the CPU was last at or above rules.maxNodeCpu, issue #260
         self._next_prune = 0.0
         self._lock = threading.Lock()
         self.load_rules()
@@ -381,6 +437,7 @@ class Scheduler:
             self.capacity = self.capacity_reader.read(self.rules) if self.capacity_reader else \
                 {"known": False, "pendingCi": [], "pendingAgents": [], "summary": "not read, no Kubernetes API"}
             self.holds = self.read_holds() if queued else []
+            self.note_cpu(now)
             self.plan = self.make_plan(snapshot, now)
             for p in self.plan:
                 if p["start"]:
@@ -614,6 +671,30 @@ class Scheduler:
                         break
         return holds
 
+    # --- the nodes' CPU, issue #260
+
+    def note_cpu(self, now: float) -> None:
+        """Records when the CPU was last at or above rules.maxNodeCpu, from this tick's capacity reading."""
+        limit = percent(self.rules["maxNodeCpu"])
+        if limit is not None and self.capacity.get("cpuKnown") and self.capacity["cpuPercent"] >= limit:
+            self._cpu_busy_at = now
+
+    def cpu_busy(self, now: float) -> str:
+        """Why the nodes' CPU holds new runs back, or "": at or above rules.maxNodeCpu now, or below it for less than
+        rules.cpuCalmSeconds, so a moment's dip doesn't start a run into a burst. Unknown CPU, e.g. no metrics-server,
+        holds nothing back."""
+        limit = percent(self.rules["maxNodeCpu"])
+        if limit is None or not self.capacity.get("cpuKnown"):
+            return ""
+        used = self.capacity["cpuPercent"]
+        if used >= limit:
+            return f"node CPU busy: {used:.0f}% used, new runs wait below {limit:g}%"
+        calm = self.rules["cpuCalmSeconds"]
+        if self._cpu_busy_at is not None and now - self._cpu_busy_at < calm:
+            return (f"node CPU busy: {used:.0f}% used, below {limit:g}% since less than {calm}s, new runs wait until "
+                    f"it has stayed below for {calm}s")
+        return ""
+
     # --- the order
 
     def make_plan(self, snapshot: Dict[str, Dict], now: float) -> List[Dict]:
@@ -630,6 +711,7 @@ class Scheduler:
             # The runs it started that have no pod yet will take their memory
             starting = sum(1 for a in busy if a["state"] == DISPATCHED)
             free = self.capacity["free"] - quantity(rules["reserveMemory"]) - starting * agent
+        cpu_why = self.cpu_busy(now)
         queued = [a for a in snapshot.values() if a["state"] == QUEUED and a["events"] and a.get("enriched")]
         entries = []
         for a in queued:
@@ -650,6 +732,8 @@ class Scheduler:
             elif free is not None and free < agent:
                 e["why"] = (f"not enough memory: {mib(max(free, 0))} free after keeping {rules['reserveMemory']} for "
                             f"CI/CD, an agent run needs {rules['agentMemory']}")
+            elif cpu_why:
+                e["why"] = cpu_why
             else:
                 e["start"], e["why"] = True, ""
                 if slots is not None:
@@ -879,6 +963,8 @@ class Scheduler:
                 "holds": self.holds, "rules": {"maxRuns": self.rules["maxRuns"],
                                                "agentMemory": self.rules["agentMemory"],
                                                "reserveMemory": self.rules["reserveMemory"],
+                                               "maxNodeCpu": self.rules["maxNodeCpu"],
+                                               "cpuCalmSeconds": self.rules["cpuCalmSeconds"],
                                                "classes": [{"name": c["name"], "priority": c["priority"],
                                                             "maxRuns": c["maxRuns"]} for c in self.rules["classes"]],
                                                "addressedBoost": self.rules["addressedBoost"]},
