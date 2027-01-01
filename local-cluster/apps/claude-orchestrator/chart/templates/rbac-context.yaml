@@ -1,0 +1,70 @@
+{{- if (.Values.config.contextBundle | default dict).enabled }}
+# The alert context bundle, issue #251: the pods involved in an alert and the namespace's events, and the Ready
+# conditions of the HelmReleases and Kustomizations. Read only, list and no get, no Secrets, ConfigMaps or other kinds.
+# Pods' logs only in config.contextBundle.logNamespaces, with a Role in each, below
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Release.Namespace }}-{{ include "claude-orchestrator.name" . }}-context
+  labels:
+    {{- include "claude-orchestrator.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "events"]
+    verbs: ["list"]
+  - apiGroups: ["helm.toolkit.fluxcd.io"]
+    resources: ["helmreleases"]
+    verbs: ["list"]
+  - apiGroups: ["kustomize.toolkit.fluxcd.io"]
+    resources: ["kustomizations"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Release.Namespace }}-{{ include "claude-orchestrator.name" . }}-context
+  labels:
+    {{- include "claude-orchestrator.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ .Release.Namespace }}-{{ include "claude-orchestrator.name" . }}-context
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "claude-orchestrator.name" . }}
+    namespace: {{ .Release.Namespace }}
+{{- range $ns := (.Values.config.contextBundle.logNamespaces | default list | uniq) }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" (toString $ns)) }}
+{{- fail (printf "config.contextBundle.logNamespaces: %v isn't a namespace name" $ns) }}
+{{- end }}
+---
+# Its pods' logs, for the alert context bundle, in this namespace only, as config.contextBundle.logNamespaces lists it
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $.Release.Namespace }}-{{ include "claude-orchestrator.name" $ }}-context-logs
+  namespace: {{ $ns }}
+  labels:
+    {{- include "claude-orchestrator.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $.Release.Namespace }}-{{ include "claude-orchestrator.name" $ }}-context-logs
+  namespace: {{ $ns }}
+  labels:
+    {{- include "claude-orchestrator.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $.Release.Namespace }}-{{ include "claude-orchestrator.name" $ }}-context-logs
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "claude-orchestrator.name" $ }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+{{- end }}

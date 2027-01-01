@@ -5,6 +5,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
+from .context import BundleConfig, parse_bundle
+
 REPO_PART = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
 NAMESPACE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 # A file named VERSION at any depth, e.g. images/arc-runner/VERSION, issue #182
@@ -277,6 +279,8 @@ class Config:
     # The scheduler's rules, a JSON file from its own ConfigMap, read again whenever it changes, see scheduler.py. Not in
     # config.json, so a change to the rules doesn't restart the server, and older releases never see its keys
     scheduler_file: str = "/etc/claude-orchestrator-scheduler/scheduler.json"
+    # The alert context bundle, issue #251, posted on an alert issue before the scheduler starts the agent on it
+    context_bundle: BundleConfig = field(default_factory=BundleConfig)
 
     def repository(self, repo: str) -> Optional[Repository]:
         for r in self.repositories:
@@ -393,7 +397,8 @@ def parse(data: dict) -> Config:
             )
         )
     kwargs = {"actions": parse_actions(data.get("actions") or {}),
-              "give_up_issues": parse_give_up_issues(data.get("giveUpIssues") or {})}
+              "give_up_issues": parse_give_up_issues(data.get("giveUpIssues") or {}),
+              "context_bundle": parse_bundle(data.get("contextBundle"))}
     for key, attr in _KEYS.items():
         if key in data and data[key] is not None:
             kwargs[attr] = data[key]

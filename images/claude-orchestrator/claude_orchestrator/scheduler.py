@@ -46,6 +46,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from .activities import BUSY, DISPATCHED, IDLE, PAUSING, QUEUED, RUNNING, MAX_RUNS, Activities, iso, status_text
 from .config import Config
+from .context import KIND as CONTEXT_KIND, Builder
 from .github import GitHub, GitHubError
 
 log = logging.getLogger(__name__)
@@ -286,6 +287,9 @@ class Scheduler:
         self.config = config
         self.activities = activities
         self.client = client
+        self.kube = kube
+        # How long past contextBundle.deadlineSeconds it waits for the alert context bundle, issue #251
+        self.context_grace = 5.0
         self.capacity_reader = Capacity(kube) if kube is not None else None
         self.merges = merges
         self.managed = managed
@@ -657,6 +661,7 @@ class Scheduler:
         event = a["events"][0]
         repo, now = a["repo"], self.clock()
         gh = self.gh(repo)
+        self.post_context(key, a, gh)
         inputs = {"event": event["event"], "action": event.get("action") or "", "number": str(event["number"]),
                   "object-id": str(event.get("objectId") or 0), "sender": event.get("sender") or "",
                   "activity": key}
@@ -683,6 +688,49 @@ class Scheduler:
         log.info("started the agent for %s, %s on #%s by %s, run %s", key, event["event"], event["number"],
                  event.get("sender"), run_id or "to be found")
         self.actions.append(f"dispatch {key} {event['id']}")
+
+    # --- the alert context bundle, issue #251
+
+    def post_context(self, key: str, a: Dict, gh: GitHub) -> None:
+        """Before a run on an alert issue, posts the context bundle the agent starts its triage from: before the
+        first run, and again when the last is contextBundle.refreshMinutes old. Never holds the run back: a failure is
+        logged, and the agent gathers the context itself."""
+        bundle = self.config.context_bundle
+        if not bundle.enabled or a.get("pull") or self.config.alert_label not in (a.get("labels") or []):
+            return
+        last = a.get("context") or {}
+        now = self.clock()
+        if last.get("at") and (not bundle.refresh_minutes or now - last["at"] < bundle.refresh_minutes * 60):
+            return
+        repo, number = a["repo"], a["number"]
+        try:
+            issue = gh.get(f"/repos/{repo}/issues/{number}")
+            builder = Builder(bundle, self.kube, self.gh, self.managed_repos(), self.safe, self.clock)
+            # On a thread of its own, so one call the Builder's own deadline can't interrupt, e.g. a hung request, holds
+            # the scheduler back no longer than deadlineSeconds and a few seconds more: it is then dropped
+            result: Dict = {}
+
+            def build():
+                try:
+                    result["text"] = builder.build(repo, number, issue.get("body") or "")
+                except Exception as e:  # noqa: BLE001 - reported below
+                    result["error"] = e
+            worker = threading.Thread(target=build, name=f"context-{number}", daemon=True)
+            worker.start()
+            worker.join(bundle.deadline_seconds + self.context_grace)
+            if "error" in result:
+                raise result["error"]
+            if "text" not in result:
+                log.warning("%s: the alert context bundle took over %ss, starting the run without it", key,
+                            bundle.deadline_seconds + self.context_grace)
+                return
+            text = result["text"]
+            posted = self.comment(gh, repo, number, CONTEXT_KIND, text) or {}
+        except Exception as e:  # noqa: BLE001 - the run starts without it
+            log.warning("%s: couldn't post the alert context bundle: %s", key, e)
+            return
+        self.activities.update(key, lambda x: x.update(context={"at": now, "id": posted.get("id")}))
+        log.info("%s: posted the alert context bundle, %s characters", key, len(text))
 
     # --- comments
 

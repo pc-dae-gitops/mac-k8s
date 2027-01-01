@@ -2,7 +2,7 @@
 
 # Tests bin/ci-arc-runner-version.sh and bin/ci-arc-runner-tag.sh on commits in a scratch git repository.
 # Usage: bin/ci-arc-runner-version-test.sh
-# Version: 1.2
+# Version: 1.3
 
 set -euo pipefail
 
@@ -161,6 +161,33 @@ if [[ "${got}" != $'tag=0.1.2\nrelease=true' ]]; then
     echo "FAIL: the orchestrator's tag: ${got}" >&2
     failures=$((failures + 1))
 fi
+
+# A branch's second push, whose base, its first push, already raised the version: compared with where it left the
+# default branch, issue #251
+export DEFAULT_BRANCH_REF=trunk
+trunk="$(commit 0.20.0 0.20.0)"
+git branch -q -f trunk "${trunk}"
+first_push="$(commit 0.21.0 0.21.0 images/arc-runner/Dockerfile)"
+second_push="$(commit 0.21.0 0.21.0 images/arc-runner/Dockerfile)"
+expect pass "a branch's second push, its first push raised the version" "${VERSION_CHECK}" "${first_push}" "${second_push}"
+third_push="$(commit 0.22.0 0.22.0 images/arc-runner/Dockerfile)"
+expect fail "a branch's push that raises the version twice over the default branch's" "${VERSION_CHECK}" \
+    "${second_push}" "${third_push}"
+# A push to the default branch, its base on it: compared with its base, not replaced
+git checkout -q -b main-push "${trunk}"
+pushed="$(commit 0.20.0 0.20.0 images/arc-runner/Dockerfile)"
+git branch -q -f trunk "${pushed}"
+expect fail "a push to the default branch changes the image without raising the version" "${VERSION_CHECK}" \
+    "${trunk}" "${pushed}"
+git branch -q -f trunk "${trunk}"
+docs="$(git checkout -q -b docs "${trunk}" && commit 0.20.0 0.20.0 README.md)"
+docs_image="$(commit 0.20.0 0.20.0 images/arc-runner/Dockerfile)"
+expect fail "a branch's second push changes the image without raising the version" "${VERSION_CHECK}" \
+    "${docs}" "${docs_image}"
+git checkout -q -b back "${second_push}"
+expect fail "without the default branch, the base is used as given" env DEFAULT_BRANCH_REF=no-such-branch \
+    "${VERSION_CHECK}" "${first_push}" "${second_push}"
+unset DEFAULT_BRANCH_REF
 
 if [[ "${failures}" -gt 0 ]]; then
     echo "${failures} test(s) failed" >&2

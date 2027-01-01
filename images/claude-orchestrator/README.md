@@ -1,5 +1,5 @@
 **Classification:** Internal
-**Document Status:** Draft v0.10
+**Document Status:** Draft v0.11
 **Review Status:** Unreviewed AI output
 
 # Claude orchestration server
@@ -18,6 +18,9 @@ A small Python server, issue #118, that runs in the kind cluster next to the Cla
   which change by pull request. See "The recovery actions API".
 - **It starts the agent, issue #204.** Events on issues and pull requests come to it, it keeps them on activities,
   and it starts the agent's runs in order of priority, as the cluster has room, CI/CD first. See "Starting the agent".
+- **It gathers an alert's context, issue #251.** Before it starts the agent on an alert issue, it posts what the
+  agent's first tool calls would otherwise gather: the pods, events, logs and Flux objects involved, and the recent
+  merges. See "The alert context bundle".
 
 It runs no Claude itself. It uses its own GitHub App, `pc-dae-claude-orchestrator`, so its comments appear as
 `pc-dae-claude-orchestrator[bot]`, not as the agent.
@@ -29,11 +32,12 @@ It runs no Claude itself. It uses its own GitHub App, `pc-dae-claude-orchestrato
 | `claude_orchestrator/actions.py` | The recovery actions: their checks, rate limits, notices and suspend reminders. Which verbs are on, and for which kinds, is in `config.py`, from `config.actions.allowed` and `kinds` |
 | `claude_orchestrator/activities.py` | The events API's checks and the activities it keeps on its volume, and the status API's answer |
 | `claude_orchestrator/scheduler.py` | The scheduler: its rules, the cluster's room, the CI/CD holds, dispatching and following runs, notices and pauses |
-| `claude_orchestrator/kube.py` | A small Kubernetes API client for the actions, with the server's own ServiceAccount token |
+| `claude_orchestrator/context.py` | The alert context bundle: the alert's labels, each section, their limits and the redaction |
+| `claude_orchestrator/kube.py` | A small Kubernetes API client for the actions, the scheduler and the context bundle, with the server's own ServiceAccount token |
 | `claude_orchestrator/github.py` | A small GitHub REST client: the App's installation tokens, ETag conditional requests and pagination |
 | `claude_orchestrator/config.py` | Its configuration, the `config.json` the chart renders from its values |
 | `tests` | pytest tests, against recorded GitHub API responses (`tests/fake.py`) and a local session store |
-| `local-cluster/apps/claude-orchestrator/chart` | Its Helm chart: a StatefulSet with one replica and a PVC, a ClusterIP Service, a NetworkPolicy, the RBAC for TokenReviews and, with `config.actions.enabled`, the actions' RBAC and ValidatingAdmissionPolicy |
+| `local-cluster/apps/claude-orchestrator/chart` | Its Helm chart: a StatefulSet with one replica and a PVC, a ClusterIP Service, a NetworkPolicy, the RBAC for TokenReviews, the scheduler's and the context bundle's read-only RBAC and, with `config.actions.enabled`, the actions' RBAC and ValidatingAdmissionPolicy |
 
 ## Where it runs: RUNNER_PREFIX
 
@@ -352,6 +356,62 @@ to, and stops. Once the run has finished, the scheduler queues a `resume` event,
 Until all four are done, the notify job falls back and the agent starts directly. **To roll back,** remove
 `notify-orchestrator: true`, or set `scheduler.enabled: false`, which makes the events API answer `503`.
 
+## The alert context bundle, issue #251
+
+Every alert run used to spend its first 10 to 20 tool calls, and the tokens for their output, gathering the same
+context. Now, when the scheduler is about to start the agent on an issue labelled `alertLabel` (`alert`), not a pull
+request, it posts a notice on the issue, `<!-- claude-orchestrator: context -->`, with that context, and then starts the
+run. `agent-policy.md`'s alert triage tells the agent to start from it, and fetch more only where it isn't enough.
+
+- **What it is about** comes from the alert's labels, the alert workflow's Labels table in the issue's body, or a Flux
+  alert's `**Object:**` line: the namespace, pod, container, Deployment, StatefulSet, DaemonSet, Job, node,
+  HelmRelease and cluster, under Prometheus', New Relic's or OpenTelemetry's names, e.g. `namespace`, `namespaceName`
+  or `k8s.namespace.name`. A value that isn't a valid Kubernetes name is ignored, so a label can't reach another API
+  path.
+- **Its sections**, each cut to `maxSectionChars` characters, and the whole to 60,000, under GitHub's comment limit:
+  - **Pods:** the alert's pod, else the workload's pods, else the namespace's pods that aren't ready or have restarted,
+    at most `maxPods`: phase, readiness, restarts, the last termination's reason, exit code and time, a waiting reason
+  - **Events:** the namespace's, or for a node alert without a namespace the node's, in the last `eventsMinutes`,
+    de-duplicated by type, reason, object and message with their counts added, warnings first, at most `maxEvents`
+  - **Warning and error log lines:** only in `logNamespaces`, none by default, see "Pods' logs" below. Of `logPods` of
+    those pods, each container's, or only the alert's container's, last `logTailLines` lines, and its previous
+    instance's when it restarted: the last `logLines` that look like a warning or error
+  - **HelmReleases and Kustomizations:** those in the namespace, targeting it or named by the alert, or, without a
+    namespace, those not Ready anywhere: Ready status, reason, last transition and message, not Ready first
+  - **Merges:** the pull requests merged in the last `mergesHours` on the configured repositories and
+    `contextBundle.repositories`, at most `maxMerges` each
+- **Quoting the cluster safely.** Everything it quotes is untrusted. Credentials are redacted: private keys, bearer and
+  basic credentials, JWTs, GitHub, New Relic, AWS, Slack, OpenAI and Vault tokens, passwords in URLs, and the values of
+  `password`, `secret`, `token`, `api_key`, `authorization` and the like, and email addresses, as personal data. Mentions
+  get a zero-width space, the trigger phrase is broken up, as in every notice, `<!--` can't fake a marker, and backticks
+  and table separators can't break the layout.
+- **When.** Before the first run on the issue, and again before a later run once the last is `refreshMinutes` old, 30
+  by default, `0` for only the first. It never holds a run back: when it can't build or post the bundle it logs why and
+  starts the run, and the agent gathers the context itself. A section that fails says so, and the others are still
+  gathered.
+- **It doesn't hold the queue back.** It stops gathering once `deadlineSeconds`, 20 by default, have passed, and says
+  which sections it didn't gather. It is built on a thread of its own, and the scheduler waits for it at most 5 seconds
+  longer, so even a request that hangs, which the deadline can't interrupt, delays the other queued runs by no more.
+  Then the run starts without it.
+- **Which cluster.** It reads the server's own cluster, and only once `contextBundle.cluster` names it: until then, the
+  default, the bundle has only the merges, as the alert may be another cluster's. An alert whose `cluster`,
+  `clusterName` or `k8s.cluster.name` label names another cluster gets only the merges. An alert with none of those
+  labels is taken to be this cluster's, and the bundle says so.
+- **Read only.** With `contextBundle.enabled`, the default, the chart adds a ClusterRole that lists pods, events,
+  HelmReleases and Kustomizations, and nothing else: no `get`, Secrets, ConfigMaps, watches, exec or writes.
+  `enabled: false` removes it and the notices.
+- **Pods' logs.** They are posted on a GitHub issue, and the redaction is pattern based, so a credential in an unusual
+  form may get through. So the server reads logs only in the namespaces `contextBundle.logNamespaces` lists, an
+  allowlist, empty by default: the chart adds a Role and RoleBinding in each that grant `get` on `pods/log` there, and
+  nowhere else, and the code checks the list too. Each namespace must exist. List only application namespaces whose
+  logs hold no credentials, e.g. `voters`, never `vault`, `external-secrets`, `flux-system`, `cert-manager` or the
+  server's or the runners' own.
+- `bin/ci-claude-orchestrator.sh` checks the ClusterRole's and the Roles' rules, and that there is no Role by default,
+  and the admission test checks with `kubectl auth can-i` that the server's ServiceAccount can do that, and read logs
+  only in its `logNamespaces`, and no more.
+- Releases before 0.21.0 ignore `contextBundle` in `config.json`, so a configuration repository pinning an older
+  `imageTag` still starts.
+
 ## The recovery actions API
 
 Issue #136. Without it, the agent can only write commands "For a human to run" when something in the cluster needs
@@ -531,6 +591,14 @@ The chart's `config` values become `/etc/claude-orchestrator/config.json`. The m
 | `actions.maxPerHour` | `10` | Its rate limit per repository, actions an hour |
 | `actions.maxPerObject`, `actions.perObjectWindowMinutes` | `1`, `1` | Its rate limit per object: this many actions in this many minutes, once a minute by default |
 | `actions.suspendReminderHours` | `24` | How long a suspend lasts before a reminder on its issue |
+| `contextBundle.enabled`, `refreshMinutes` | `true`, `30` | The alert context bundle and its read-only ClusterRole, and how old the last must be before a later run gets another, `0` for only the first run |
+| `contextBundle.maxSectionChars` | `4000` | Each section's limit, 200 to 10,000 characters |
+| `contextBundle.eventsMinutes`, `maxEvents` | `60`, `25` | How far back its events go, and how many distinct ones it lists |
+| `contextBundle.maxPods`, `logPods`, `logLines`, `logTailLines` | `10`, `3`, `20`, `500` | The pods it lists, those whose logs it reads, and the warning and error lines of each container's last lines it shows |
+| `contextBundle.logNamespaces` | `[]` | The only namespaces whose pods' logs it reads, each with a Role granting `get` on `pods/log` |
+| `contextBundle.mergesHours`, `maxMerges`, `repositories` | `24`, `15`, `[]` | The merges it lists, on the configured repositories and these app repositories, `owner/name` |
+| `contextBundle.cluster` | `""` | This cluster's name. Until it is set, the bundle reads nothing from the cluster, only the merges. An alert for another cluster gets only the merges |
+| `contextBundle.deadlineSeconds` | `20` | How long it may take, 1 to 120 seconds, the scheduler waits at most 5 more |
 
 The App's ID and private key come from the `claude-orchestrator-github-app` Secret, in its `github_app_id` and
 `github_app_private_key` keys. It needs no installation IDs, as it looks each repository's installation up with the
@@ -627,12 +695,12 @@ make test                      # pytest in a virtual environment
 | AI Platform | Claude Code, through claude-code-action in GitHub Actions |
 | Human Accountable | Paul Carlton |
 | Date of Generation | 22 December 2026, updated 23, 26, 27, 28 and 29 December 2026 and 01 January 2027 |
-| Document Status | Draft v0.10 |
+| Document Status | Draft v0.11 |
 | Review Status | Unreviewed AI output |
 | Classification | Internal |
 | Intended Audience and Distribution Scope | The maintainers of pc-dae-gitops/mac-k8s and its configuration repositories |
 | Personal Data | No |
-| Known Limitations | Tested with recorded GitHub API responses, a local session store, and a read-only dry run against pc-dae-gitops/mac-k8s. Not yet run in the cluster or with the orchestrator GitHub App, which doesn't exist yet. The RUNNER_PREFIX checks are tested with recorded API responses, not with servers running in both clusters. The recovery actions are tested with a fake Kubernetes API, and their RBAC and admission policy against envtest's kube-apiserver with stand-in Flux CRDs, not yet in the kind or EKS cluster. The scheduler, issue #204, is tested with recorded GitHub API responses and a fake Kubernetes API, and `claude-agent.yaml`'s dispatched runs with a stubbed `gh`, not yet with a real `workflow_dispatch`. The give-up issues and JSON logs, issue #252, are tested with recorded GitHub API responses and the server run once without credentials, not yet in the cluster, and New Relic's parsing of the JSON lines is inferred from Flux's JSON logs there, which it does parse |
+| Known Limitations | Tested with recorded GitHub API responses, a local session store, and a read-only dry run against pc-dae-gitops/mac-k8s. Not yet run in the cluster or with the orchestrator GitHub App, which doesn't exist yet. The RUNNER_PREFIX checks are tested with recorded API responses, not with servers running in both clusters. The recovery actions are tested with a fake Kubernetes API, and their RBAC and admission policy against envtest's kube-apiserver with stand-in Flux CRDs, not yet in the kind or EKS cluster. The scheduler, issue #204, is tested with recorded GitHub API responses and a fake Kubernetes API, and `claude-agent.yaml`'s dispatched runs with a stubbed `gh`, not yet with a real `workflow_dispatch`. The give-up issues and JSON logs, issue #252, are tested with recorded GitHub API responses and the server run once without credentials, not yet in the cluster, and New Relic's parsing of the JSON lines is inferred from Flux's JSON logs there, which it does parse. The alert context bundle, issue #251, is tested with recorded Kubernetes and GitHub API responses, and its RBAC against envtest's kube-apiserver, not yet in a cluster; its redaction is pattern based, so a credential in an unusual form may get through |
 
 ## Input Document Register
 
@@ -657,4 +725,6 @@ make test                      # pytest in a virtual environment
 | IDR-018 | Closed pull requests #177 and #193, the earlier designs for queueing the agent's runs and an intake events API | Source code | pc-dae-gitops/mac-k8s, the Claude agent | 29 December 2026 | Internal | The events API's TokenReview mapping, the arc-runners chart's projected token and the notify client, reused here |
 | IDR-019 | Issue #252, "Orchestrator: raise issues for the agent on give-ups, JSON logs, and an alert on Orchestrator errors", raised from #249, point 3 of its proposal, approved by Paul Carlton | Conversation | pc-dae-gitops/mac-k8s, the Claude agent and Paul Carlton | 01 January 2027 | Internal | The give-up kinds, the fingerprint, cap and per-kind switches, the JSON log fields and events, and the alert |
 | IDR-020 | New Relic Log attributes of the `claude-orchestrator` namespace and of the cluster's JSON logs, `nr-query` | Observability data | New Relic account 8638414, read only | 01 January 2027 | Internal | That the orchestrator's lines have only `message` today, and that New Relic parses a JSON line's `level` |
+| IDR-021 | Issue #251, "Orchestrator: attach a pre-gathered context bundle to alert issues before the agent starts", raised from #249 | Conversation | pc-dae-gitops/mac-k8s, the Claude agent, approved by Paul Carlton in #249 | 01 January 2027 | Internal | The bundle's sections, size limits, redaction, read-only RBAC, the policy change and the tests |
+| IDR-022 | `.github/actions/alert-issues/alert_issues.py` and alert issues on pc-dae-gitops/aws-eks-voters, e.g. #480 | Source code | pc-dae-gitops/mac-k8s and pc-dae-gitops/aws-eks-voters | 01 January 2027 | Internal | The Labels table and Flux Object line the bundle reads the alert's labels from |
 | IDR-005 | AI Training Data / General Knowledge | AI Training Data / General Knowledge | Anthropic | June 2026 | Public | GitHub's REST API, including `workflow_dispatch`, Kubernetes TokenReviews, RBAC, ValidatingAdmissionPolicy and CEL, Flux's reconcile annotations and Python's standard library |
