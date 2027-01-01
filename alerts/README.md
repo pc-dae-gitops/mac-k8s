@@ -119,8 +119,11 @@ the search API, which lags.
 
 The body also holds the alert's key, which is the same for every notification of the same alert even when its
 fingerprint changes: New Relic's fingerprint is its issue's ID, which is new for every incident. A New Relic alert's key
-is a hash of the source and every label that is set, except those that change between incidents, `severity`,
-`priority`, `id`, `state`, `status` and any whose name contains `incident` or `issue`, so alerts with the same name that
+is a hash of the source and every label that is set, except those that change between incidents: `severity`,
+`priority`, `id`, `state`, `status`, `reason`, any whose name contains `incident`, `issue`, `containerId` or
+`containerImage`, or ends in `version`, `hash` or `generation`, or in `uid`, `state`, `status` or `reason` after a `.`, `_`, `/` or `-`, e.g.
+`k8s.containerId`, which changes when the same pod's container restarts, `k8s.status`, `newrelic.agentVersion` and
+`pod-template-hash`, which New Relic copies from the entity's tags. So alerts with the same name that
 differ in any other label, e.g. their node, pod, deployment or mountpoint, have different keys. A Grafana, Alertmanager
 or Flux alert's key is its fingerprint, which is already the same for every notification of the same alert. The workflow finds a closed issue for the same alert by its key, or by its
 fingerprint for an issue opened before keys were recorded.

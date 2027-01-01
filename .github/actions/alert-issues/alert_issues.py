@@ -25,8 +25,8 @@ githubdispatch Provider, send the events. For each alert in an event:
 
 The same alert is found by its key, not only its fingerprint: New Relic's fingerprint is its issue's ID, which changes
 with every incident, so a resolve followed by a new incident a minute later has a new fingerprint. A New Relic alert's
-key is a hash of the source and every label that is set except the VOLATILE_LABELS, e.g. severity, priority and incident
-IDs, so alerts with the same name that differ in any other label, e.g. their node, pod or deployment, have different
+key is a hash of the source and every label that is set except the volatile ones, VOLATILE_LABELS and VOLATILE_LABEL_RE,
+e.g. severity, priority, incident IDs and the entity's state, container ID or agent version, so alerts with the same name that differ in any other label, e.g. their node, pod or deployment, have different
 keys. A Grafana, Alertmanager or Flux alert's key is its fingerprint, already stable. The "raised before in #N" link uses the key too, and the fingerprint for issues opened
 before keys were recorded.
 
@@ -151,11 +151,16 @@ KEY_MARKER_RE = re.compile(r"<!-- alert-key: ([A-Za-z0-9_.:-]{1,128}) -->")
 # The sources whose fingerprint changes between incidents of the same alert, whose key is a hash of their labels.
 # Grafana's and Alertmanager's fingerprints are a hash of the alert's labels already, so are their keys
 KEYED_SOURCES = ("newrelic",)
-# The labels left out of a key, as they change between incidents of the same alert: its severity or priority, and New
-# Relic's incident's and issue's IDs. Every other label that is set is in it, so alerts differing in any other label,
-# e.g. deployment, service or mountpoint, have different keys
-VOLATILE_LABELS = ("severity", "priority", "id", "state", "status")
-VOLATILE_LABEL_RE = re.compile(r"incident|issue", re.I)
+# The labels left out of a key, as they change between incidents of the same alert: its severity or priority, New
+# Relic's incident's and issue's IDs, and the entity's state that New Relic copies into the labels from its tags, e.g.
+# k8s.status, container.state and k8s.reason, which change as a pod starts, k8s.containerId and k8s.containerImage,
+# which change when the same pod's container restarts or is updated, newrelic.agentVersion and
+# newrelic.integrationVersion, which change when New Relic's agent is upgraded, and Kubernetes' pod-template-hash,
+# controller-revision-hash, pod-template-generation and controller-uid, issue #247. Every other label that is set is in
+# it, so alerts differing in any other label, e.g. node, pod, deployment, service or mountpoint, have different keys
+VOLATILE_LABELS = ("severity", "priority", "id", "state", "status", "reason")
+VOLATILE_LABEL_RE = re.compile(
+    r"incident|issue|containerid|containerimage|version$|hash$|generation$|(^|[._/-])(uid|state|status|reason)$", re.I)
 # The firing again comment's record of when the issue was first reopened and how many times it has been
 REOPEN_MARKER = "<!-- alert-firing-again: first={} count={} -->"
 REOPEN_MARKER_RE = re.compile(r"<!-- alert-firing-again: first=(\S+) count=(\d+) -->")
