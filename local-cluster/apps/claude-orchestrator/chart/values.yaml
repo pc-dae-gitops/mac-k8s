@@ -155,7 +155,10 @@ config:
   # open, for one agent run, with model as a model:<name> label, that raises at most maxIssues issues for the patterns
   # worth acting on, then closes it. The scheduler gets a daily-review class at priority, below issue's 100, unless its
   # classes already have one, so it only runs when there is room. dryRun logs the digest and opens no issue, as the
-  # server's own dryRun does. repo is where its issue is opened, one of repositories, the first when "". Left out of
+  # server's own dryRun does. repo is where its issue is opened, one of repositories, the first when "". The issue is as
+  # public as repo: it shows counts, command shapes, cluster-action's objects and New Relic's namespace, container,
+  # PVC and condition names, never output, logs or text, pick a private repo to keep those names out of a public one.
+  # A failed issue step is retried with the stored digest every 30 minutes, 4 tries in all. Left out of
   # config.json while enabled is false, so releases before 0.21.0 see no change. See images/claude-orchestrator/README.md
   dailyReview:
     enabled: false

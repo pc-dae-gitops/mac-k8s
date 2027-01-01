@@ -599,8 +599,17 @@ close the daily issue with a summary.
 The scheduler gets a `daily-review` class, matching the label, at `priority`, 50 by default, before the last class,
 unless its rules already have one of that name, with `maxRuns: 1`. As it is below `issue`, 100, the review runs only
 when nothing else waits, and it gets no `addressedBoost`, even on an issue it reused. With the server's `dryRun` or
-`dailyReview.dryRun`, it logs the digest, stores it and opens no issue. It runs at most once a day: the date is
-recorded before it runs, so a review that fails logs why and runs again the next day.
+`dailyReview.dryRun`, it logs the digest, stores it and opens no issue. It runs once a day: when opening or updating
+the issue fails, e.g. GitHub answers 502, it tries again with the stored digest every 30 minutes, 4 tries in all,
+then logs that the day is skipped. A review that fails for any other reason logs why and runs again the next day.
+
+**What the issue shows.** The issue is as public as `repo`: pc-dae-gitops/mac-k8s is public. The digest holds counts,
+sizes, the issue and pull request numbers, scheduler classes, command shapes, the objects `cluster-action` named,
+e.g. `Deployment/apps/api`, and New Relic's namespace, container, PVC and alert condition names, as the agent's
+comments and alert issues there already do. It never holds a tool's output, the agent's text, a log line or a
+`cluster-action` reason. A command shape keeps subcommand words only for known programs, e.g. `gh pr view` or
+`kubectl get hr`, every other argument becomes `<v>`, `<n>`, `<path>` or `<url>`, and a flag's value is always a
+placeholder. To keep even those names out of a public repository, set `repo` to a private one the server watches.
 
 ## Configuration
 

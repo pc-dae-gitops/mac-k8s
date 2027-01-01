@@ -114,7 +114,11 @@ def classes(repo, number):
     ("cd /tmp", []),
     # Not a namespace outside kubectl, helm and flux, a number flag, a redirection, and a here-document's body
     ("sed -n 1,20p values.yaml 2>/dev/null | head -40", ["sed -n <v> <path>", "head -<n>"]),
-    ("echo a>b && grep -rn x . >> out.txt", ["echo a", "grep -rn <v> <path>"]),
+    ("echo a>b && grep -rn x . >> out.txt", ["echo <v>", "grep -rn <v> <path>"]),
+    # Only known programs keep their subcommand words, any other's arguments are placeholders, as the digest is posted
+    ("echo somesecretword", ["echo <v>"]),
+    ("curl -u user pass https://x", ["curl -u <v> <url>"]),
+    ("git log --oneline main", ["git log --oneline <v>"]),
     ("python3 - <<'EOF'\nimport os\nopen('x')\nEOF\ngit status", ["python3 <v>", "git status"]),
     ("cat > f.md <<EOF\nkubectl delete everything\nEOF", ["cat"]),
 ])
@@ -140,7 +144,7 @@ def test_agent_activity_from_sample_transcripts(tmp_path):
     commands = {c["shape"]: (c["count"], c["sessions"]) for c in agent["commands"]}
     assert commands["kubectl get hr -n <ns>"] == (3, 2)
     assert commands["gh issue view <n> --comments"] == (3, 2)
-    assert commands["grep voters"] == (1, 1)
+    assert commands["grep <v>"] == (1, 1)
     assert "kubectl get pods -A" not in commands  # the day before
     sequence = {tuple(s["tools"]): s["sessions"] for s in agent["sequences"]}
     assert sequence[("Bash(kubectl get)", "Read", "Bash(gh issue)")] == 2
@@ -253,6 +257,51 @@ def test_dry_run_logs_the_digest_and_opens_no_issue(tmp_path):
     other = make_review(tmp_path / "2", fake2, dry=True)
     other.run_if_due()
     assert fake2.writes() == []
+
+
+def test_retries_a_failed_issue_step_later_the_same_day(tmp_path):
+    fake = FakeGitHub()
+    clock = Clock(NOW)
+    open_issues(fake, [])
+    fake.on("POST", f"/repos/{REPO}/issues", {"message": "Server Error"}, status=502)
+    review = make_review(tmp_path, fake, clock=clock)
+    review.run_if_due()
+    created = lambda: [b for m, p, b in fake.writes() if p == f"/repos/{REPO}/issues"]  # noqa: E731
+    assert len(created()) == 1 and review.actions == []
+    # Not again at once, but after RETRY_MINUTES, with the stored digest, not a new one
+    clock.now = NOW + 60
+    assert review.due() is None
+    fake.replace("POST", f"/repos/{REPO}/issues", {"number": 77, "html_url": "x"}, status=201)
+    clock.now = NOW + 31 * 60
+    assert review.due() == "2026-12-22"
+    digest = review.run_if_due()
+    assert digest["until"] == "2026-12-22T06:00:00Z"
+    assert len(created()) == 2 and review.actions == ["open example/repository#77 2026-12-22"]
+    assert review.due() is None
+
+
+def test_gives_up_on_the_issue_step_after_max_tries(tmp_path):
+    fake = FakeGitHub()
+    clock = Clock(NOW)
+    open_issues(fake, [])
+    fake.on("POST", f"/repos/{REPO}/issues", {"message": "Server Error"}, status=502)
+    review = make_review(tmp_path, fake, clock=clock)
+    for i in range(6):
+        clock.now = NOW + i * 31 * 60
+        review.run_if_due()
+    assert len([p for m, p, b in fake.writes() if p == f"/repos/{REPO}/issues"]) == 4
+    assert review.due() is None
+    clock.now = NOW + 86400
+    assert review.due() == "2026-12-23"
+
+
+def test_without_a_github_app_it_stores_the_digest_and_doesnt_retry(tmp_path):
+    fake = FakeGitHub()
+    review = make_review(tmp_path, fake)
+    review.client = None
+    assert review.run_if_due()["date"] == "2026-12-22"
+    assert os.path.exists(tmp_path / "data" / "daily-review" / "2026-12-22.json")
+    assert review.due() is None
 
 
 def test_due_at_the_configured_time_once_a_day(tmp_path):

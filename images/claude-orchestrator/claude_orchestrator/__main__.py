@@ -145,7 +145,9 @@ def main(argv=None) -> int:
                 review_clients[repo.lower()] = GitHub(config.github_api, lambda: auth.token(repo))
             return review_clients[repo.lower()]
 
-        review = DailyReview(config, review_client, store.directory, activity_class, newrelic, events=recorder)
+        # auth is always set here, main returns earlier without the App, but the review checks for no client
+        review = DailyReview(config, review_client if auth else None, store.directory, activity_class, newrelic,
+                             events=recorder)
         log.info("daily review on, next at %s, %s, observability sweep %s", next_time(time.time(), review_settings.time),
                  "a dry run" if review.dry_run else f"opening its issue on "
                  f"{review_settings.repo or config.repositories[0].repo}",

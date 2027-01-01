@@ -55,9 +55,19 @@ MAX_MARKDOWN = 20_000
 MAX_LINE = 8 * 1024 * 1024  # a transcript line longer than this is skipped, not parsed
 KEEP_DIGESTS = 30
 KEEP_EVENT_DAYS = 8
+# A failed issue step is tried again this often, up to MAX_TRIES tries in all on the day
+RETRY_MINUTES = 30
+MAX_TRIES = 4
 # A flag whose value is a namespace, for the programs whose -n is one
 NAMESPACE_FLAGS = {"-n", "--namespace"}
 NAMESPACED = {"kubectl", "helm", "flux", "oc", "kustomize", "cluster-action"}
+# The programs whose first words are subcommands, kept in a shape, e.g. gh pr view or kubectl get hr. Any other
+# program's words become placeholders, so an argument, e.g. echo <v>, never reaches the digest, which is posted to an
+# issue
+SUBCOMMANDS = {"kubectl", "gh", "git", "helm", "flux", "docker", "make", "npm", "npx", "go", "pip", "pip3", "apt-get",
+               "apt", "aws", "terraform", "tofu", "kind", "kustomize", "mvn", "cargo", "systemctl", "cluster-action",
+               "agent-activities", "repo-gh", "read-repo", "raise-issue", "report-origin", "push-branch",
+               "wait-checks", "new-comments", "pr-review-comments"}
 WORD = re.compile(r"^[a-z][a-z0-9_-]{0,30}$")
 # A redirection and its target, e.g. 2>/dev/null, > out.txt, <<< "$x" or 2>&1
 REDIRECTION = re.compile(r"(^|\s)[0-9]*(?:<<<|>>|&>|>&|<|>)&?\s*(?:\"[^\"]*\"|'[^']*'|[^\s;&|]+)")
@@ -138,7 +148,7 @@ def shape_segment(tokens: List[str]) -> Optional[str]:
             out.append("<ns>" if previous_flag in namespace_flags else _value(token))
             previous_flag = None
             continue
-        if words < 2 and not placeholders and WORD.match(token):
+        if program in SUBCOMMANDS and words < 2 and not placeholders and WORD.match(token):
             out.append(token)
             words += 1
             continue
@@ -753,22 +763,50 @@ class DailyReview:
         except (OSError, ValueError):
             return {}
 
+    def _save_state(self, state: Dict) -> None:
+        _write_atomic(os.path.join(self.directory, "state.json"), json.dumps(state))
+
     def due(self) -> Optional[str]:
-        """Today's date, when today's review is due and hasn't run, else None."""
+        """Today's date, when today's review is due and hasn't run, or its issue step failed and its retry is due,
+        else None."""
         now = utc(self.clock())
         hour, minute = (int(x) for x in self.settings.time.split(":"))
         if (now.hour, now.minute) < (hour, minute):
             return None
         today = now.strftime("%Y-%m-%d")
-        return None if self._state().get("last") == today else today
+        state = self._state()
+        if state.get("last") != today:
+            return today
+        if state.get("pending") and int(state.get("tries") or 0) < MAX_TRIES and \
+                self.clock() >= float(state.get("retryAt") or 0):
+            return today
+        return None
 
     def run_if_due(self) -> Optional[Dict]:
+        """Builds, stores and publishes today's digest when it is due. When opening its issue fails, e.g. GitHub
+        answers 502, it tries again with the stored digest every RETRY_MINUTES, up to MAX_TRIES times in all."""
         date = self.due()
         if not date:
             return None
-        # Recorded first, so a review that fails isn't retried every minute, it logs why and runs again tomorrow
-        _write_atomic(os.path.join(self.directory, "state.json"), json.dumps({"last": date}))
-        return self.run(date)
+        state = self._state()
+        retry = state.get("last") == date
+        tries = int(state.get("tries") or 0) + 1 if retry else 1
+        # Recorded first, so a review that raises isn't run again every minute: it logs why and runs again tomorrow
+        self._save_state({"last": date, "pending": False, "tries": tries})
+        digest = self.load(date) if retry else None
+        if digest is None:
+            digest = self.build(date)
+            self.store(digest)
+        if self.publish(date, digest) is False:
+            if tries < MAX_TRIES:
+                retry_at = self.clock() + RETRY_MINUTES * 60
+                self._save_state({"last": date, "pending": True, "tries": tries, "retryAt": retry_at})
+                log.error("daily review %s: its issue wasn't opened, try %d of %d, trying again at %s", date, tries,
+                          MAX_TRIES, utc(retry_at).strftime("%H:%MZ"))
+            else:
+                log.error("daily review %s: its issue wasn't opened after %d tries, skipped until tomorrow. The "
+                          "digest is in %s", date, tries, os.path.join(self.directory, f"{date}.json"))
+        return digest
 
     # --- the digest
 
@@ -806,19 +844,31 @@ class DailyReview:
             os.unlink(os.path.join(self.directory, name))
         self.events.prune(self.clock() - KEEP_EVENT_DAYS * 86400)
 
+    def load(self, date: str) -> Optional[Dict]:
+        try:
+            with open(os.path.join(self.directory, f"{date}.json"), encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
     def run(self, date: str) -> Dict:
         digest = self.build(date)
         self.store(digest)
+        self.publish(date, digest)
+        return digest
+
+    def publish(self, date: str, digest: Dict) -> Optional[bool]:
+        """Logs the digest in a dry run, else opens or updates the daily issue. True when done, False when the issue
+        step failed and may work on a retry, None when it can't work, as there is no GitHub App."""
         text = markdown(digest)
         if self.dry_run:
             log.info("daily review %s, a dry run, opening no issue. The digest:\n%s", date, text)
             self.actions.append(f"dry run {date}")
-            return digest
+            return True
         if self.client is None:
-            log.error("daily review %s: there's no GitHub App to open its issue with", date)
-            return digest
-        self.open_issue(date, text)
-        return digest
+            log.error("daily review %s: there's no GitHub App to open its issue with, skipped", date)
+            return None
+        return self.open_issue(date, text) is not None
 
     # --- the issue
 
