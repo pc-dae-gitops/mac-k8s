@@ -15,7 +15,8 @@
 # ClusterRole only lists pods, events, HelmReleases and Kustomizations, that pods' logs are read only in its
 # logNamespaces, none by default, with a Role in each, and that the chart's contextBundle is the server's, issue #251,
 # that the agent's mcp-config configures the server's MCP server, issue #259, whose tools list, call and refuse
-# invalid tokens, and runs
+# invalid tokens, that the scheduler's ClusterRole reads the nodes' metrics and that its CPU gate's keys, maxNodeCpu,
+# cpuCalmSeconds and agentCpu, stay out of the default rules and load when set, issue #260, and runs
 # bin/test/claude-orchestrator-admission-test.sh, which checks the RBAC and admission policy against a real API server.
 # Checks the daily review, issue #250: config.dailyReview is left out of config.json while it is off, the server loads
 # it when it is on, its scheduler class is below issue, and newRelicApiKeySecret gives the server an optional
@@ -201,10 +202,10 @@ grep -q '^COPY VERSION ./VERSION$' "${IMAGE_DIR}/Dockerfile" ||
 grep -qx VERSION "${IMAGE_DIR}/.dockerignore" && fail ".dockerignore leaves VERSION out of the image"
 
 echo "--- the scheduler in the chart, issue #204"
-# Its ClusterRole only reads nodes and lists pods, and only with readCluster
+# Its ClusterRole only reads nodes, lists pods and reads the nodes' metrics, issue #260, and only with readCluster
 [[ "$(yq 'select(.kind == "ClusterRole" and (.metadata.name | test("-scheduler$"))) | .rules | to_json(0)' "${work}/default.yaml")" == \
-    '[{"apiGroups":[""],"resources":["nodes"],"verbs":["get","list"]},{"apiGroups":[""],"resources":["pods"],"verbs":["list"]}]' ]] ||
-    fail "the scheduler's ClusterRole grants more than reading nodes and listing pods"
+    '[{"apiGroups":[""],"resources":["nodes"],"verbs":["get","list"]},{"apiGroups":[""],"resources":["pods"],"verbs":["list"]},{"apiGroups":["metrics.k8s.io"],"resources":["nodes"],"verbs":["get","list"]}]' ]] ||
+    fail "the scheduler's ClusterRole grants more than reading nodes, listing pods and reading the nodes' metrics"
 [[ "$(yq ea '[select(.kind == "ClusterRole")] | length' "${work}/default.yaml")" == 3 ]] ||
     fail "the chart renders a ClusterRole other than the TokenReview, scheduler and context bundle ones by default"
 [[ "$(helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator --set scheduler.readCluster=false |
@@ -277,7 +278,28 @@ from claude_orchestrator.scheduler import parse_rules
 rules = parse_rules(json.load(open(sys.argv[1])))
 assert [c["name"] for c in rules["classes"]] == ["alert", "pull-request", "issue"], rules["classes"]
 assert rules["enabled"] and rules["maxRuns"] == 2 and rules["pause"]["enabled"]
+assert (rules["maxNodeCpu"], rules["cpuCalmSeconds"], rules["agentCpu"]) == ("70%", 30, "500m"), "the CPU gate, issue #260, is off by default"
 ' "${work}/scheduler.json") || fail "the chart's scheduler rules aren't ones the server loads, or not the defaults"
+# The CPU gate's keys, issue #260, stay out of the chart's default rules, which a server before 0.23.0 refuses, and a
+# value set in the configuration repository reaches the server, which refuses an invalid one
+yq -e 'has("maxNodeCpu") or has("cpuCalmSeconds") or has("agentCpu")' "${work}/scheduler.json" > /dev/null 2>&1 &&
+    fail "the chart's default scheduler rules render maxNodeCpu, cpuCalmSeconds or agentCpu, which a server before 0.23.0 refuses"
+for cpu in '80%' 'lots'; do
+    helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator --set-string "scheduler.maxNodeCpu=${cpu}" \
+        --set scheduler.cpuCalmSeconds=45 --set scheduler.agentCpu=250m |
+        yq 'select(.kind == "ConfigMap" and .metadata.name == "claude-orchestrator-scheduler") | .data["scheduler.json"]' \
+        > "${work}/cpu-scheduler.json" || fail "helm template with scheduler.maxNodeCpu ${cpu}"
+    (cd "${IMAGE_DIR}" && "${PYTHON:-python3}" -c '
+import json, sys
+sys.path.insert(0, ".")
+from claude_orchestrator.scheduler import parse_rules
+try:
+    rules = parse_rules(json.load(open(sys.argv[1])))
+except ValueError:
+    sys.exit(0 if sys.argv[2] == "lots" else 1)
+sys.exit(0 if (sys.argv[2], rules["maxNodeCpu"], rules["cpuCalmSeconds"], rules["agentCpu"]) == ("80%", "80%", 45, "250m") else 1)
+' "${work}/cpu-scheduler.json" "${cpu}") || fail "scheduler.maxNodeCpu ${cpu} isn't loaded, or refused, as it should be"
+done
 [[ "$(yq 'select(.kind == "StatefulSet") | .spec.template.spec.containers[0].volumeMounts[] | select(.name == "scheduler") | .mountPath + "," + (.subPath // "")' "${work}/default.yaml")" == \
     "/etc/claude-orchestrator-scheduler," ]] ||
     fail "the scheduler's rules aren't mounted as a directory at /etc/claude-orchestrator-scheduler"

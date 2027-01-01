@@ -1,6 +1,7 @@
 {{- if (.Values.scheduler | default dict).readCluster }}
 # The scheduler's view of the cluster's room, issue #204: the nodes' allocatable memory and the pods' requests, and the
-# Pending CI/CD and agent runner pods. Read only, and nothing else: no Secrets, no other kinds
+# Pending CI/CD and agent runner pods, and the nodes' CPU use from the metrics-server, issue #260. Read only, and nothing
+# else: no Secrets, no other kinds
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -14,6 +15,9 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["list"]
+  - apiGroups: ["metrics.k8s.io"]
+    resources: ["nodes"]
+    verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

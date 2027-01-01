@@ -317,6 +317,15 @@ scheduler:
   # when the cluster's free memory, its nodes' allocatable less every pod's requests, is at least both together
   agentMemory: 1536Mi
   reserveMemory: 2560Mi
+  # Issue #260: no new run starts while the Ready nodes' CPU use, from the metrics-server, over their allocatable CPU, is
+  # at or above maxNodeCpu, by default "70%", nor until it has stayed below it for cpuCalmSeconds, by default 30, counting
+  # agentCpu, by default 500m, for each run starting whose CPU the reading doesn't show yet. Runs already going keep
+  # going, and without CPU metrics CPU limits nothing. maxNodeCpu "" turns it off. Left out here, as a server
+  # before 0.25.0 refuses scheduler rules with a key it doesn't know and falls back to its defaults, e.g. maxRuns 2:
+  # set them in the configuration repository once it runs 0.25.0 or later, e.g.
+  # maxNodeCpu: "70%"
+  # cpuCalmSeconds: 30
+  # agentCpu: 500m
   # Each class is tried in order, the first whose match fits an activity is its class, so the last must match
   # everything, match: {}. match takes labels, any of them, pullRequest, true or false, authors, the issue or pull
   # request's author, and titleRegex. A higher priority runs first, and work already being addressed, an activity the
@@ -361,8 +370,9 @@ scheduler:
     maxPerHour: 2
   # The rest, their defaults: tickSeconds 15, how often it looks, dispatchTimeoutMinutes 10, how long a started run
   # may take to appear before it is queued again, maxAttempts 2, how many failed runs an event gets
-  # Read nodes and pods, cluster wide, for the cluster's room: a ClusterRole with get and list on nodes and list on
-  # pods, nothing else. false: only maxRuns limits the runs
+  # Read nodes and pods, cluster wide, for the cluster's room: a ClusterRole with get and list on nodes, list on pods,
+  # and get and list on the metrics-server's nodes, metrics.k8s.io, for their CPU use, nothing else. false: only maxRuns
+  # limits the runs
   readCluster: true
 
 # With config.actions.enabled, a ValidatingAdmissionPolicy that holds the server's ServiceAccount to the actions' rule in

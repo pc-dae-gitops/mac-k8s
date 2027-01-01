@@ -23,18 +23,23 @@ def iso(ts):
 
 
 class FakeKube:
-    def __init__(self, free_gi=8.0, pending=()):
+    def __init__(self, free_gi=8.0, pending=(), cpu="1500m"):
         self.free_gi = free_gi
         self.pending = list(pending)
         self.fail = False
+        self.cpu = cpu  # n1's CPU use, of its 6 allocatable cores, None for no metrics-server
 
     def get(self, path, params=None):
         if self.fail:
             raise RuntimeError("forbidden")
         if path == "/api/v1/nodes":
             return {"items": [{"metadata": {"name": "n1"}, "spec": {},
-                               "status": {"allocatable": {"memory": "16Gi"},
+                               "status": {"allocatable": {"memory": "16Gi", "cpu": "6"},
                                           "conditions": [{"type": "Ready", "status": "True"}]}}]}
+        if path == "/apis/metrics.k8s.io/v1beta1/nodes":
+            if self.cpu is None:
+                raise RuntimeError("404 the server could not find the requested resource")
+            return {"items": [{"metadata": {"name": "n1"}, "usage": {"cpu": self.cpu, "memory": "8Gi"}}]}
         used = f"{int((16 - self.free_gi) * 1024)}Mi"
         pods = [{"metadata": {"namespace": "x", "name": "busy"}, "spec": {"nodeName": "n1", "containers": [
             {"resources": {"requests": {"memory": used}}}]}, "status": {"phase": "Running"}}]
@@ -101,6 +106,12 @@ def test_the_defaults_put_alerts_before_pull_requests_before_issues():
     ({"classes": [{"name": "a", "priority": 1}, {"name": "a", "priority": 2}]}, "unique"),
     ({"pause": {"after": 3}}, "pause must be"),
     ({"tickSeconds": 1}, "tickSeconds"),
+    ({"maxNodeCpu": "lots"}, "maxNodeCpu"),
+    ({"maxNodeCpu": 70}, "maxNodeCpu"),
+    ({"maxNodeCpu": "0%"}, "maxNodeCpu"),
+    ({"maxNodeCpu": "150%"}, "maxNodeCpu"),
+    ({"cpuCalmSeconds": -1}, "cpuCalmSeconds"),
+    ({"agentCpu": "half"}, "quantity"),
 ])
 def test_invalid_rules_are_refused(rules, message):
     with pytest.raises(ValueError, match=message):
@@ -180,6 +191,131 @@ def test_without_the_kubernetes_api_only_max_runs_limits(env):
         queued(activities, n, [ev(f"issue_comment:{n}", n)], since=NOW - 100 * n)
     scheduler.tick()
     assert len(dispatches(fake)) == 2 and not scheduler.capacity["known"]
+
+
+# --- the nodes' CPU, issue #260
+
+
+def test_cpu_rules_default_to_70_percent_and_can_be_turned_off():
+    assert parse_rules({})["maxNodeCpu"] == "70%" and parse_rules({})["cpuCalmSeconds"] == 30
+    assert parse_rules({})["agentCpu"] == "500m"
+    assert parse_rules({"maxNodeCpu": "82.5%"})["maxNodeCpu"] == "82.5%"
+    assert parse_rules({"maxNodeCpu": ""})["maxNodeCpu"] == ""
+
+
+def test_capacity_reads_the_nodes_cpu_from_the_metrics_server():
+    capacity = Capacity(FakeKube(cpu="4535123456n")).read(parse_rules({}))
+    assert capacity["cpuKnown"] and capacity["cpuAllocatable"] == 6
+    assert round(capacity["cpuPercent"]) == 76
+    assert "CPU 76% used, 4.5 of 6 cores, new runs wait at 70% or above" in capacity["summary"]
+    assert "memory free" in capacity["summary"]
+
+
+def test_busy_node_cpu_holds_new_runs_with_the_reason(env):
+    scheduler, activities, fake, kube, *_ = env
+    kube.cpu = "4700m"  # 78% of 6 cores
+    queued(activities, 1, [ev("issue_comment:1", 1)], labels=["alert"])
+    scheduler.tick()
+    assert dispatches(fake) == []
+    assert scheduler.plan[0]["why"] == "node CPU busy: 78% used, new runs wait below 70%"
+    assert activities.activities[f"{REPO}#1"]["state"] == QUEUED
+
+
+def test_runs_start_once_the_cpu_has_stayed_below_the_limit(env):
+    scheduler, activities, fake, kube, clock, *_ = env
+    kube.cpu = "4500m"  # 75%
+    queued(activities, 1, [ev("issue_comment:1", 1)])
+    scheduler.tick()
+    assert dispatches(fake) == []
+    # A dip below 70% doesn't start it at once
+    kube.cpu = "3000m"
+    clock[0] += 15
+    scheduler.tick()
+    assert dispatches(fake) == []
+    assert "below 70% since less than 30s" in scheduler.plan[0]["why"]
+    # It starts once the CPU has stayed below for cpuCalmSeconds
+    clock[0] += 15
+    scheduler.tick()
+    assert [d["number"] for d in dispatches(fake)] == ["1"]
+
+
+def test_runs_starting_in_the_same_tick_count_their_cpu(env):
+    scheduler, activities, fake, kube, *_ = env
+    scheduler.rules["maxRuns"] = 0
+    kube.cpu = "4140m"  # 69% of 6 cores: one starts, then 69% + 500m is 77%
+    queued(activities, 1, [ev("issue_comment:1", 1)], since=NOW - 200)
+    queued(activities, 2, [ev("issue_comment:2", 2)], since=NOW - 100)
+    scheduler.tick()
+    assert [d["number"] for d in dispatches(fake)] == ["1"]
+    plan = {p["key"]: p for p in scheduler.plan}
+    assert plan[f"{REPO}#2"]["why"] == ("node CPU busy: 69% used, 77% counting 500m for each run starting, new runs "
+                                        "wait below 70%")
+    # The started run, with no pod yet, still counts on the next tick
+    scheduler.tick()
+    assert len(dispatches(fake)) == 1
+
+
+def test_several_runs_start_in_a_tick_when_the_cpu_has_room(env):
+    scheduler, activities, fake, kube, *_ = env
+    scheduler.rules["maxRuns"] = 0
+    kube.cpu = "1500m"  # 25%, each starting run adds about 8%
+    for n in (1, 2, 3):
+        queued(activities, n, [ev(f"issue_comment:{n}", n)], since=NOW - 100 * n)
+    kube.free_gi = 16
+    scheduler.tick()
+    assert len(dispatches(fake)) == 3
+
+
+def test_a_node_without_metrics_yet_doesnt_open_the_gate():
+    class TwoNodes(FakeKube):
+        def get(self, path, params=None):
+            if path == "/api/v1/nodes":
+                return {"items": [{"metadata": {"name": n}, "spec": {},
+                                   "status": {"allocatable": {"memory": "16Gi", "cpu": "6"},
+                                              "conditions": [{"type": "Ready", "status": "True"}]}}
+                                  for n in ("n1", "n2")]}
+            return super().get(path, params)
+    capacity = Capacity(TwoNodes(cpu="4800m")).read(parse_rules({}))
+    assert capacity["cpuKnown"] and round(capacity["cpuPercent"]) == 80 and capacity["cpuMissing"] == ["n2"]
+    assert "no metrics yet for n2" in capacity["summary"]
+
+
+def test_cpu_below_the_limit_starts_runs_at_once(env):
+    scheduler, activities, fake, kube, *_ = env
+    kube.cpu = "3000m"  # 50%
+    queued(activities, 1, [ev("issue_comment:1", 1)])
+    scheduler.tick()
+    assert [d["number"] for d in dispatches(fake)] == ["1"]
+
+
+def test_without_cpu_metrics_cpu_holds_nothing_back(env):
+    scheduler, activities, fake, kube, *_ = env
+    kube.cpu = None
+    queued(activities, 1, [ev("issue_comment:1", 1)])
+    scheduler.tick()
+    assert [d["number"] for d in dispatches(fake)] == ["1"]
+    assert scheduler.capacity["known"] and not scheduler.capacity["cpuKnown"]
+    assert "CPU unknown" in scheduler.capacity["summary"]
+
+
+def test_no_cpu_limit_when_max_node_cpu_is_empty(env):
+    scheduler, activities, fake, kube, *_ = env
+    scheduler.rules["maxNodeCpu"] = ""
+    kube.cpu = "6000m"
+    queued(activities, 1, [ev("issue_comment:1", 1)])
+    scheduler.tick()
+    assert [d["number"] for d in dispatches(fake)] == ["1"]
+
+
+def test_busy_cpu_doesnt_stop_runs_already_going(env):
+    scheduler, activities, fake, kube, *_ = env
+    key = queued(activities, 1, [ev("issue_comment:1", 1)])
+    scheduler.tick()
+    assert activities.activities[key]["state"] == DISPATCHED
+    kube.cpu = "5500m"
+    scheduler.tick()
+    assert activities.activities[key]["state"] == DISPATCHED
+    assert fake.writes() and not [p for m, p, b in fake.writes() if "cancel" in p]
 
 
 # --- CI/CD first
