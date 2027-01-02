@@ -660,8 +660,10 @@ so one agent run, not every run, spends tokens on deciding what to improve:
 - **Its own events**, which the poll and the recovery actions append to `/data/daily-review/events.jsonl`, kept 8
   days: `cluster-action` calls by action, object and status, nudges by kind, reruns, cancelled queued runs,
   approve-again comments and merge give-ups.
-- **An observability sweep**, when `newRelic.accountId` and `cluster` are set and the `newRelicApiKeySecret` gives it
-  `NEW_RELIC_API_KEY`: FACET queries on NerdGraph, as `nr-query` makes them, narrowed to the cluster, for error logs by
+- **An observability sweep**, when `newRelic.accountId` and `cluster` are set and the key is there: the chart mounts
+  `newRelicApiKeySecret` at `/etc/claude-orchestrator-newrelic`, optional, and `NEW_RELIC_API_KEY_FILE` names the
+  key's file, which the server reads at each review, so a Secret that syncs after the pod started is used without a
+  restart, `NEW_RELIC_API_KEY` when there is no file. FACET queries on NerdGraph, as `nr-query` makes them, narrowed to the cluster, for error logs by
   namespace and container, never a log line, container restarts, OOMKills, Pending pods, `NrAiIncident` counts by
   condition and PVC usage. A failing query is noted in the digest, the rest still run.
 

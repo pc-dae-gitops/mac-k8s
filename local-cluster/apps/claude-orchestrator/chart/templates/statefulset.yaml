@@ -67,13 +67,10 @@ spec:
               value: {{ .Values.logFormat | default "text" | quote }}
             {{- with .Values.newRelicApiKeySecret }}
             {{- if .name }}
-            # The daily review's observability sweep, issue #250, optional
-            - name: NEW_RELIC_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .name }}
-                  key: {{ .key | default "new_relic_api_key" }}
-                  optional: true
+            # The daily review's observability sweep, issue #250, optional: the key's file in the Secret's volume,
+            # read at each review, so a Secret synced after the pod started is used without a restart
+            - name: NEW_RELIC_API_KEY_FILE
+              value: /etc/claude-orchestrator-newrelic/{{ .key | default "new_relic_api_key" }}
             {{- end }}
             {{- end }}
             {{- with .Values.extraEnv }}
@@ -110,6 +107,12 @@ spec:
               mountPath: /data
             - name: tmp
               mountPath: /tmp
+            {{- if .Values.newRelicApiKeySecret.name }}
+            # Not subPath, so the kubelet updates it
+            - name: newrelic
+              mountPath: /etc/claude-orchestrator-newrelic
+              readOnly: true
+            {{- end }}
       volumes:
         - name: config
           configMap:
@@ -119,6 +122,19 @@ spec:
             name: {{ include "claude-orchestrator.name" . }}-scheduler
         - name: tmp
           emptyDir: {}
+        {{- with .Values.newRelicApiKeySecret }}
+        {{- if .name }}
+        - name: newrelic
+          secret:
+            secretName: {{ .name }}
+            optional: true
+            # Readable by the pod's fsGroup, as the server runs as a non-root user
+            defaultMode: 0440
+            items:
+              - key: {{ .key | default "new_relic_api_key" }}
+                path: {{ .key | default "new_relic_api_key" }}
+        {{- end }}
+        {{- end }}
   volumeClaimTemplates:
     - metadata:
         name: data
