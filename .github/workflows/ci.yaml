@@ -97,7 +97,7 @@ jobs:
           echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
       - name: shellcheck
         run: |
-          shellcheck bin/ci-changes.sh bin/test/*.sh bin/registry-gc.sh bin/mac-cleanup.sh bin/runner-prefix.sh bin/sync.sh
+          shellcheck bin/ci-changes.sh bin/test/*.sh bin/registry-gc.sh bin/mac-cleanup.sh bin/runner-prefix.sh bin/sync.sh bin/vault-init.sh
           shellcheck -s bash resources/kind-extras/host-data.sh resources/kind-extras/image-gc.sh
           shellcheck local-cluster/core/charts/k8s/kind-storage/files/kind-storage.sh
           # The older scripts have warnings, so only errors fail them
@@ -118,6 +118,8 @@ jobs:
         run: bin/test/sync-test.sh
       - name: Test registry-gc.sh against a registry
         run: bin/test/registry-gc-test.sh
+      - name: Test vault-init.sh keeps Vault's keys when Vault is unreachable or its initialization fails
+        run: bin/test/vault-init-test.sh
       - name: Test mac-cleanup.sh and its launchd agent
         run: bin/test/mac-cleanup-test.sh
       - name: Test the check that the cluster repository and mac-k8s checkouts are up to date
