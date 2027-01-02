@@ -355,10 +355,13 @@ scheduler:
   agentNamespaces: ["claude-*", "*-claude-*"]
   ciExcludeWorkflows: [claude.yaml, claude-review.yaml]
   ciExcludeRunners: ["ubuntu-*", "windows-*", "macos-*", "claude-*", "*-claude-*"]
-  # A notice on an activity that has waited this long says where it is in the queue and why
+  # Issue #272: a notice on an activity queued rather than started, once it has waited afterMinutes, says it was seen,
+  # where it is in the queue and why. It is edited when events join it, as its place changes, at most every
+  # updateMinutes, by default 3, and when its run starts, then deleted once the run's status comment is there.
+  # updateMinutes is left out here, as a server before 0.26.0 refuses scheduler rules with a key it doesn't know
   notice:
     enabled: true
-    afterMinutes: 2
+    afterMinutes: 0
   # The last resort: when the first activity in the queue has waited afterMinutes for room, it asks the run of a lower
   # priority activity that has run for minRunMinutes to pause, with a comment the agent reads, at most maxPerHour times
   # an hour. The agent stops at a suitable point and the scheduler starts it again later, resuming its session. It never

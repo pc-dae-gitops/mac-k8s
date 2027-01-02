@@ -31,8 +31,11 @@ Each tick, every rules.tickSeconds and whenever an event arrives, it:
    pull request. The agent sees it with new-comments, stops at a suitable point, saves its work, and finishes. The
    scheduler then queues it again with a resume event, so it carries on with its session later. It never cancels a
    run.
-8. Posts one notice on an activity that has waited rules.notice.afterMinutes, saying where it is in the queue and why,
-   and edits it as that changes and when its run starts. Notices never mention the trigger phrase.
+8. Posts one notice on an activity as soon as it is queued rather than started, after rules.notice.afterMinutes, 0 by
+   default, issue #272: the events it is for, where it is in the queue and why, and what comes next. It edits it as
+   that changes, at most every rules.notice.updateMinutes unless its events change, then when its run starts, and
+   deletes it once the run's own status comment is there, so each event has one comment. Notices never mention anyone,
+   nor the trigger phrase.
 
 With the server's dryRun, or rules.enabled false, it starts nothing, and the events API answers 503, so the notify job
 runs the agent directly, as before.
@@ -84,7 +87,7 @@ DEFAULT_RULES: Dict = {
     "postMergeHoldMinutes": 10,
     "dispatchTimeoutMinutes": 10,
     "maxAttempts": 2,
-    "notice": {"enabled": True, "afterMinutes": 2},
+    "notice": {"enabled": True, "afterMinutes": 0, "updateMinutes": 3},
     "pause": {"enabled": True, "afterMinutes": 30, "minRunMinutes": 20, "maxPerHour": 2},
     "classes": [
         {"name": "alert", "priority": 300, "match": {"labels": ["alert"]}, "maxRuns": 0},
@@ -863,44 +866,111 @@ class Scheduler:
             return gh.send("PATCH", f"/repos/{repo}/issues/comments/{edit}", {"body": body})
         return gh.send("POST", f"/repos/{repo}/issues/{number}/comments", {"body": body})
 
+    def describe(self, e: Dict) -> str:
+        """An event, as Markdown, without mentioning its sender, so the notice doesn't notify them again."""
+        name, action, sender = e.get("event"), e.get("action") or "", e.get("sender") or "unknown"
+        what = {"issue_comment": "a comment", "pull_request_review": "a review",
+                "pull_request_review_comment": "a review comment", "resume": "resuming the work it asked a run to pause",
+                }.get(name) or ("the issue, opened" if action == "opened" else
+                                "a label, added" if action == "labeled" else f"a `{name}` event")
+        link = f"[{what}]({e['url']})" if e.get("url") else what
+        when = e.get("time") or iso(e.get("receivedAt"))
+        return link if name == "resume" else f"{link} by `{sender}` at {when}"
+
+    def queue_text(self, a: Dict, p: Dict) -> str:
+        events = a["events"]
+        shown = [self.describe(e) for e in events[-5:]]
+        more = f", and {len(events) - 5} earlier" if len(events) > 5 else ""
+        return (f"⏳ **Queued for the Claude agent:** the orchestration server has seen {', '.join(shown)}{more}, and "
+                f"queued the agent for it since {iso(a.get('queuedSince'))}.\n\n"
+                f"**Why it waits:** number {p['position']} of {len(self.plan)} waiting, in the {p['class']} class, as "
+                f"{p['why']}.\n\n"
+                f"**What comes next:** the agent starts on it when it is next and there is room, nothing needs doing. "
+                f"This comment is edited as its place changes, and the run's status comment replaces it when the run "
+                f"starts. The queue: `agent-activities`, or the status API, see the orchestrator's README.")
+
     def post_notices(self, now: float) -> None:
+        """Issue #272: one comment as soon as an event is queued rather than started, edited as its place in the queue
+        changes, at most every notice.updateMinutes unless its events change, then when its run starts, and deleted
+        once that run's own status comment is there, so each event has one comment."""
         notice = self.rules["notice"]
         if not notice["enabled"]:
             return
         planned = {p["key"]: p for p in self.plan}
         for key, a in self.activities.snapshot().items():
             current = a.get("notice")
-            text = None
-            if a["state"] == QUEUED and key in planned and not planned[key]["start"]:
-                if now - (a.get("queuedSince") or now) < notice["afterMinutes"] * 60:
-                    continue
-                p = planned[key]
-                text = (f"The orchestration server has queued this for the Claude agent, since "
-                        f"{iso(a.get('queuedSince'))}: number {p['position']} of {len(self.plan)} waiting, in the "
-                        f"{p['class']} class. It is waiting as {p['why']}. The agent starts on it when it is next and "
-                        f"there is room, nothing needs doing. The queue: `agent-activities`, or the status API, see "
-                        f"the orchestrator's README.")
-            elif a["state"] in BUSY and current and a["runs"]:
-                run = a["runs"][-1]
-                text = (f"The orchestration server started the Claude agent for this at {iso(run['dispatchedAt'])}"
-                        f"{': ' + run['url'] if run.get('url') else ''}.")
-            if not text or (current and current.get("text") == text):
-                continue
-            gh = self.gh(a["repo"])
-            number = (a["events"][0]["number"] if a["events"] else a["number"])
             try:
-                if current and current.get("id") and current.get("number") == number:
-                    self.comment(gh, a["repo"], number, "queue", text, edit=current["id"])
-                    new = dict(current, text=text)
-                elif a["state"] == QUEUED:
-                    posted = self.comment(gh, a["repo"], number, "queue", text) or {}
-                    new = {"id": posted.get("id"), "number": number, "text": text}
-                else:
-                    continue
+                if current and a["state"] not in BUSY and (current.get("started") or a["state"] == IDLE):
+                    # The run it announced has finished: its status comment may have come after the last tick looked,
+                    # then the notice goes. Without one, e.g. a run that found an earlier run had handled it, its
+                    # notice stays as it is. Either way the next events get a notice of their own, below the comments
+                    # since
+                    if current.get("started") and a["runs"]:
+                        self.retire_notice(key, a, a["runs"][-1], current)
+                    self.activities.update(key, lambda x: x.update(notice=None))
+                    current = None
+                if a["state"] == QUEUED and key in planned and not planned[key]["start"]:
+                    if now - (a.get("queuedSince") or now) < notice["afterMinutes"] * 60:
+                        continue
+                    self.queue_notice(key, a, planned[key], current, now)
+                elif a["state"] in BUSY and current and a["runs"]:
+                    self.started_notice(key, a, current, now)
             except GitHubError as e:
-                log.warning("%s: couldn't post its queue notice: %s", key, e)
-                continue
-            self.activities.update(key, lambda x: x.update(notice=new))
+                log.warning("%s: couldn't update its queue notice: %s", key, e)
+
+    def queue_notice(self, key: str, a: Dict, p: Dict, current: Optional[Dict], now: float) -> None:
+        text = self.queue_text(a, p)
+        number = a["events"][0]["number"] if a["events"] else a["number"]
+        events = [e["id"] for e in a["events"]]
+        if current and current.get("id") and current.get("number") == number:
+            if current.get("text") == text:
+                return
+            # Only its place or why changed: at most every updateMinutes, not on every tick
+            if current.get("events") == events and \
+                    now - current.get("at", 0) < self.rules["notice"]["updateMinutes"] * 60:
+                return
+            self.comment(self.gh(a["repo"]), a["repo"], number, "queue", text, edit=current["id"])
+            new = dict(current, text=text, events=events, at=now)
+        else:
+            posted = self.comment(self.gh(a["repo"]), a["repo"], number, "queue", text) or {}
+            new = {"id": posted.get("id"), "number": number, "text": text, "events": events, "at": now}
+        self.activities.update(key, lambda x: x.update(notice=new))
+
+    def started_notice(self, key: str, a: Dict, current: Dict, now: float) -> None:
+        run = a["runs"][-1]
+        repo, gh = a["repo"], self.gh(a["repo"])
+        if not current.get("id"):
+            return
+        if not current.get("started"):
+            text = (f"▶️ **The orchestration server started the Claude agent for this** at {iso(run['dispatchedAt'])}"
+                    f"{': ' + run['url'] if run.get('url') else ''}. The run's status comment replaces this one once "
+                    f"the run posts it.")
+            self.comment(gh, repo, current["number"], "queue", text, edit=current["id"])
+            self.activities.update(key, lambda x: x.update(notice=dict(current, text=text, started=True, at=now)))
+            return
+        if now - current.get("checked", 0) >= 60:
+            self.retire_notice(key, a, run, current)
+            self.activities.update(key, lambda x: x["notice"] and x["notice"].update(checked=now))
+
+    def retire_notice(self, key: str, a: Dict, run: Dict, current: Dict) -> bool:
+        """Deletes the notice once the run's own status comment is there, by the agent's login: each event then has one
+        comment. Reads only the comments since the run was started, so a long thread costs one request."""
+        if not run.get("id") or not current.get("id"):
+            return False
+        repo, gh = a["repo"], self.gh(a["repo"])
+        marker = re.compile(rf"{re.escape(STATUS_MARKER)} run={run['id']}\b")
+        since = iso(run["dispatchedAt"] - 60)
+        if not any((c.get("user") or {}).get("login") == self.config.agent_bot and marker.match(c.get("body") or "")
+                   for c in gh.paginate(f"/repos/{repo}/issues/{current['number']}/comments", {"since": since})):
+            return False
+        try:
+            gh.send("DELETE", f"/repos/{repo}/issues/comments/{current['id']}")
+        except GitHubError as e:
+            if e.status != 404:
+                raise
+        self.actions.append(f"delete {repo}#{current['number']} queue")
+        self.activities.update(key, lambda x: x.update(notice=None))
+        return True
 
     # --- the last resort: asking a run to pause
 

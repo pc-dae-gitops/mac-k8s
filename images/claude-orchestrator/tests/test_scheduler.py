@@ -471,6 +471,107 @@ def test_a_waiting_activity_gets_one_notice_edited_as_it_moves(env):
     assert activities.activities[key]["notice"]["id"] == 999
 
 
+def notices(fake, method):
+    return [(p, b["body"]) for m, p, b in fake.writes() if m == method and "comments" in p
+            and b and b["body"].startswith("<!-- claude-orchestrator: queue -->")]
+
+
+def test_a_queued_event_gets_its_notice_straight_away_and_the_run_takes_over(env):
+    """Issue #272: one comment as soon as the event is queued, a second event edits it, its place changing edits it at
+    most every updateMinutes, starting the run edits it, and the run's own status comment replaces it."""
+    scheduler, activities, fake, kube, clock, *_ = env
+    kube.cpu = "5"  # 83% used, above maxNodeCpu
+    key = queued(activities, 7, [ev("issue_comment:101", 7, sender="paul", received=NOW)], since=NOW)
+    scheduler.tick()
+    (posted,) = notices(fake, "POST")
+    assert posted[0].endswith("/issues/7/comments")
+    body = posted[1]
+    assert "Queued for the Claude agent" in body and "by `paul`" in body and "@paul" not in body
+    assert "#issuecomment-1" in body and "number 1 of 1" in body and "node CPU busy" in body
+    assert "What comes next" in body and "replaces it when the run starts" in body
+    # The next tick, the same: no new comment, no edit
+    clock[0] = NOW + 15
+    scheduler.tick()
+    assert len(notices(fake, "POST")) == 1 and notices(fake, "PATCH") == []
+    # A second event on the queued activity edits the same comment straight away
+    fake.on("GET", f"/repos/{REPO}/issues/7", {"number": 7, "title": "t", "labels": [], "user": {"login": "paul"}})
+    activities.add(REPO, 7, dict(ev("issue_comment:102", 7, sender="other", received=NOW + 20), url=""))
+    clock[0] = NOW + 30
+    scheduler.tick()
+    assert len(notices(fake, "POST")) == 1
+    (edit,) = notices(fake, "PATCH")
+    assert edit[0].endswith("/issues/comments/999") and "by `other`" in edit[1] and "by `paul`" in edit[1]
+    # Only the CPU reading changes: not edited again within updateMinutes, then edited
+    kube.cpu = "5.5"
+    clock[0] = NOW + 60
+    scheduler.tick()
+    assert len(notices(fake, "PATCH")) == 1
+    clock[0] = NOW + 30 + 3 * 60
+    scheduler.tick()
+    assert len(notices(fake, "PATCH")) == 2 and "92% used" in notices(fake, "PATCH")[-1][1]
+    # There is room: the run starts, and the notice says so
+    kube.cpu = "1"
+    clock[0] = NOW + 600
+    fake.on("POST", f"/repos/{REPO}/actions/workflows/claude.yaml/dispatches", {"workflow_run_id": 3,
+                                                                                "html_url": "https://x/3"})
+    scheduler.tick()
+    assert "started the Claude agent" in notices(fake, "PATCH")[-1][1] and "https://x/3" in notices(fake, "PATCH")[-1][1]
+    assert len(notices(fake, "POST")) == 1
+    # Until the run's status comment is there, it stays; a status comment of someone else's doesn't count
+    fake.on("GET", f"/repos/{REPO}/actions/runs/3", {"id": 3, "status": "in_progress"})
+    fake.on("GET", f"/repos/{REPO}/issues/7/comments", [comment(5, "human", iso(NOW), "<!-- claude-agent-status run=3 -->")])
+    clock[0] = NOW + 615
+    scheduler.tick()
+    assert not [w for w in fake.writes() if w[0] == "DELETE"]
+    fake.replace("GET", f"/repos/{REPO}/issues/7/comments", [
+        comment(6, AGENT, iso(NOW), "<!-- claude-agent-status run=3 -->\nWorking", "Bot")])
+    clock[0] = NOW + 630
+    scheduler.tick()
+    assert not [w for w in fake.writes() if w[0] == "DELETE"]  # it looks at most once a minute
+    clock[0] = NOW + 680
+    scheduler.tick()
+    reads = [u for m, u, b, h in fake.requests if m == "GET" and "/issues/7/comments" in u]
+    assert any("since=" in u for u in reads)  # the notice check reads only the comments since the run started
+    deletes = [p for m, p, b in fake.writes() if m == "DELETE"]
+    assert deletes == [f"/repos/{REPO}/issues/comments/999"]
+    assert activities.activities[key]["notice"] is None
+    assert len(notices(fake, "POST")) == 1 and len(notices(fake, "PATCH")) == 3
+
+
+def test_a_notice_whose_run_posted_no_status_is_left_and_the_next_queue_gets_a_new_one(env):
+    scheduler, activities, fake, kube, clock, *_ = env
+    key = queued(activities, 7, [ev("issue_comment:101", 7, received=NOW)], since=NOW)
+    activities.update(key, lambda a: a.update(notice={"id": 50, "number": 7, "text": "started", "started": True,
+                                                      "events": ["issue_comment:101"], "at": NOW}))
+    kube.pending = ["cd-x"]
+    scheduler.tick()
+    assert len(notices(fake, "POST")) == 1 and not notices(fake, "PATCH")
+    assert activities.activities[key]["notice"]["id"] == 999
+
+
+def test_a_run_that_finishes_between_ticks_still_replaces_its_notice(env):
+    scheduler, activities, fake, kube, clock, *_ = env
+    key = queued(activities, 7, [], since=NOW)
+    activities.update(key, lambda a: a.update(state=RUNNING, notice={
+        "id": 50, "number": 7, "text": "started", "started": True, "events": [], "at": NOW, "checked": NOW},
+        runs=[{"id": 3, "url": "https://x/3", "dispatchedAt": NOW - 60, "number": 7, "event": "issue_comment:1"}]))
+    fake.on("GET", f"/repos/{REPO}/actions/runs/3", {"id": 3, "status": "completed", "conclusion": "success"})
+    fake.on("GET", f"/repos/{REPO}/issues/7/comments", [
+        comment(6, AGENT, iso(NOW), "<!-- claude-agent-status run=3 handled-through=x -->\nDone", "Bot")])
+    clock[0] = NOW + 15
+    scheduler.tick()
+    assert activities.activities[key]["state"] == IDLE and activities.activities[key]["notice"] is None
+    assert [p for m, p, b in fake.writes() if m == "DELETE"] == [f"/repos/{REPO}/issues/comments/50"]
+
+
+def test_a_notice_mentions_nobody():
+    from claude_orchestrator.scheduler import Scheduler as S
+    text = S.describe(None, {"event": "issues", "action": "opened", "sender": "someone", "url": "", "time": "t"})
+    assert text == "the issue, opened by `someone` at t"
+    assert S.describe(None, {"event": "resume", "sender": ORCHESTRATOR, "url": ""}) == \
+        "resuming the work it asked a run to pause"
+
+
 def test_a_lower_priority_run_is_asked_to_pause_as_a_last_resort(env):
     scheduler, activities, fake, kube, clock, *_ = env
     scheduler.rules["maxRuns"] = 1
