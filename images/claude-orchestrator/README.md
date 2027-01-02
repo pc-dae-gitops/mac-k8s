@@ -348,8 +348,17 @@ its last good rules when the new ones are invalid.
     agent's own workflows and GitHub's hosted runners don't count
   - a pod in a CI/CD or agent runner namespace is `Pending`
   - for `postMergeHoldMinutes` after a merge the server made, until the merge's runs on the default branch have started
-- **Notices.** When an activity has waited `notice.afterMinutes`, it posts one comment on the issue saying where it is
-  in the queue and why, and edits it as that changes.
+- **Notices,** issue #272. As soon as an event is queued rather than started, after `notice.afterMinutes`, 0 by
+  default, it posts one comment on the issue or pull request, so the human knows the comment was seen: the events it
+  is for, each with its link, sender and time, its place in the queue and why it waits, e.g. memory, CPU, a CI/CD hold
+  or higher priority work ahead of it, and that the agent starts when there is room. A second event for the queued
+  activity edits that comment straight away. When only its place or why changes, it edits it at most every
+  `notice.updateMinutes`, 3 by default, not on every tick. When the run starts it edits it to say so, with the run's
+  link, and once the run's own `<!-- claude-agent-status run=<id> -->` comment is there, by the agent's login, it
+  deletes it, so each event has one comment. The notice keeps its own `<!-- claude-orchestrator: queue -->` marker,
+  as the agent, the poll and the alert jobs trust only the agent's own status comments. It never mentions anyone,
+  senders are shown in code, so it notifies nobody again. A run that finishes without a status comment, e.g. one that
+  found an earlier run had handled it, leaves the notice as it is, and the next queued events get a new one.
 
 ### Pausing a run, the last resort
 
