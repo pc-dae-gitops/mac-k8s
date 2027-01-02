@@ -76,6 +76,10 @@ on:
         description: After an alert dispatch, run the flux-recovery job only when it hasn't run for this many minutes, so a burst of dispatches starts its runner at most once, 0 to run it after every dispatch. schedule and workflow_dispatch always run it
         type: number
         default: 10
+      queue-interval-minutes:
+        description: After a Flux dispatch that only repeats an object's error, e.g. a health check retried every 30 seconds whose message notification-controller's rate limit sees as new each time, run the alert-queue job only when that object's dispatches haven't run it for this many minutes, so a persistently failing object starts one runner per dispatch rather than two, issue #263, 0 to run it after every dispatch. Needs flux-grace-minutes above 0, where the record is kept
+        type: number
+        default: 10
       recovery-runner:
         description: The flux-recovery job's self-hosted runner scale set, which needs read access to the clusters, the Claude agent's, CLAUDE_AGENT_RUNNER or [<RUNNER_PREFIX>-]claude-<owner>-<repository>, when empty
         type: string
@@ -126,8 +130,11 @@ jobs:
     concurrency:
       group: alert-issues-${{ github.repository }}-${{ github.event.action }}-${{ github.event.client_payload.group }}
       cancel-in-progress: false
+    outputs:
+      queue: ${{ steps.handle.outputs.queue }}
     steps:
       - name: Raise, update and close the alerts' issues
+        id: handle
         uses: pc-dae-gitops/mac-k8s/.github/actions/alert-issues@main
         with:
           app-id: ${{ secrets.CLAUDE_AGENT_APP_ID }}
@@ -138,17 +145,20 @@ jobs:
           max-open-issues: ${{ inputs.max-open-issues }}
           flux-grace-minutes: ${{ inputs.flux-grace-minutes }}
           reopen-minutes: ${{ inputs.reopen-minutes }}
+          queue-interval-minutes: ${{ inputs.queue-interval-minutes }}
 
   # Starts the queued alert issues while the agent's alert slots are free, freeing slots whose runs have gone, and
   # counts the open Flux and Grafana issues for flux-recovery. It only calls the GitHub API, so it runs on the general runners. On
   # schedule and workflow_dispatch, and after the alert-issues job, so it runs on the dispatches that job's if lets
-  # through, not on Flux's info events it ignores, issue #208. The concurrency group keeps one run going and one
+  # through, not on Flux's info events it ignores, issue #208, and not after one that only repeated a Flux object's error
+  # when that object's dispatches ran it less than queue-interval-minutes ago, the queue output false, issue #263. A
+  # failed alert-issues job has no output, so it still runs. The concurrency group keeps one run going and one
   # pending, the newest, so a burst of dispatches runs it at most twice at a time
   alert-queue:
     needs: alert-issues
     if: >-
       !cancelled() &&
-      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.alert-issues.result != 'skipped')
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (needs.alert-issues.result != 'skipped' && needs.alert-issues.outputs.queue != 'false'))
     runs-on: ${{ inputs.runner != '' && inputs.runner || format('{0}{1}-{2}-runners', vars.RUNNER_PREFIX != '' && vars.RUNNER_PREFIX != 'local' && format('{0}-', vars.RUNNER_PREFIX) || '', github.repository_owner, github.event.repository.name) }}
     timeout-minutes: 10
     concurrency:

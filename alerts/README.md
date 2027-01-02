@@ -1,5 +1,5 @@
 **Classification:** Public
-**Document Status:** Draft v0.7
+**Document Status:** Draft v0.8
 **Review Status:** Unreviewed AI output
 
 # Alerts to issues
@@ -233,6 +233,23 @@ just run. `schedule` and `workflow_dispatch` always run it. A dispatch whose `al
 failing GitHub API doesn't start a Claude runner for every event. As an object must have been `Ready` for
 `flux-recovered-minutes`, its issue closes on the first dispatch, or scheduled run, after that.
 
+**Repeated Flux errors.** A Flux object that keeps failing sends an error event on every retry, about every 30 seconds
+for a Kustomization whose health check fails, and notification-controller's rate limit, which drops a repeat of the
+same event for 5 minutes, doesn't drop them: kustomize-controller's message says how long the check took, `health
+check failed after 80.707334ms: ...`, so no two messages are the same. Each one is a dispatch, and used to start two
+runners from the general scale set, one for `alert-issues` and one for `alert-queue`, back to back while it failed,
+issue #263. A repeat only edits the issue's still firing comment, or the grace period record, and changes nothing
+`alert-queue` acts on, so `alert_issues.py handle` sets the `alert-issues` job's `queue` output to `false` when every
+alert in the dispatch is such a repeat, still firing, in its grace period or over the cap, of a Flux object whose
+dispatches ran `alert-queue` less than `queue-interval-minutes` ago, 10 by default, and `alert-queue`, and so
+`flux-recovery`, doesn't run. When it last ran for the object is kept with its grace period record in the Actions
+cache, so it needs `flux-grace-minutes` above `0`. Opening, reopening or closing an issue, Grafana's, Alertmanager's
+and New Relic's alerts, and a failed `alert-issues` job always run it, and a persistently failing object still runs it
+every `queue-interval-minutes`, so queued issues still start and recovered objects' issues still close. `0` runs it
+after every dispatch. The `alert-issues` job itself still runs for each dispatch that gets through its concurrency
+group, which keeps one run going and one pending per object, as the still firing comment's time is what `recover`
+reads to see the object is still failing.
+
 The job reads the runner's own cluster, and the EKS target cluster through `TARGET_KUBECONFIG` when the runner has
 one, matching the issue's `cluster` to each cluster's `flux-system/cluster-config` `clusterName`. So it runs on the
 Claude agent's scale set, `claude-<owner>-<repository>`, or `CLAUDE_AGENT_RUNNER`, which has `clusterReader` and
@@ -405,12 +422,12 @@ at the path the script writes it to. CI runs it when any of these files change, 
 
 | Field | Value |
 | --- | --- |
-| AI Involvement | Co-authored, issue #143 edited "The issue asks the agent" under What happens to an alert, issue #173 added One alert at a time, issue #208 added Recovery after alert dispatches, issue #226 added New Relic, issue #237 added Grafana alerts whose resolve is lost, issue #245 added reopening a flapping alert's issue under What happens to an alert |
+| AI Involvement | Co-authored, issue #143 edited "The issue asks the agent" under What happens to an alert, issue #173 added One alert at a time, issue #208 added Recovery after alert dispatches, issue #226 added New Relic, issue #237 added Grafana alerts whose resolve is lost, issue #245 added reopening a flapping alert's issue under What happens to an alert, issue #263 added Repeated Flux errors |
 | AI Model | Claude Opus 5.5 (`claude-opus-5-5`) |
 | AI Platform | Claude Code, in the Claude agent's GitHub Actions workflow |
 | Human Accountable | Paul Carlton |
-| Date of Generation | 31 December 2026 |
-| Document Status | Draft v0.7 |
+| Date of Generation | 02 January 2027 |
+| Document Status | Draft v0.8 |
 | Review Status | Unreviewed AI output |
 | Classification | Public |
 | Intended Audience and Distribution Scope | Maintainers of this repository and the configuration repositories it serves |
@@ -432,3 +449,4 @@ at the path the script writes it to. CI runs it when any of these files change, 
 | IDR-009 | Grafana alert issues stay open when the run carrying the resolved notification is cancelled while pending, issue #237, raised for pc-dae-gitops/aws-eks-voters#449 | Conversation | Claude agent in pc-dae-gitops/aws-eks-voters | 31 December 2026 | Internal | The requirement for Grafana alerts whose resolve is lost, and the evidence of the cancelled runs |
 | IDR-010 | Grafana's Alertmanager API, `/api/alertmanager/grafana/api/v2/alerts` and `/api/frontend/settings`, read with the agent's Viewer token | Web page | Grafana at https://grafana.kubernetes.local.internal | 31 December 2026 | Internal | The shape of its active alerts, and that their fingerprints are the webhook's |
 | IDR-011 | Flapping New Relic alerts open a new issue and agent run per incident, issue #245, raised for pc-dae-gitops/aws-eks-voters#474 | Conversation | Claude agent in pc-dae-gitops/aws-eks-voters | 31 December 2026 | Internal | The requirement for reopening a flapping alert's issue, and the evidence of pc-dae-gitops/aws-eks-voters#471 to #474 and their labels |
+| IDR-012 | Flux health-check retries send a dispatch every 30s, each starting runner pods, issue #263, raised for pc-dae-gitops/aws-eks-voters#567 | Conversation | Claude agent in pc-dae-gitops/aws-eks-voters | 02 January 2027 | Internal | The requirement for Repeated Flux errors, and the evidence of the Alerts runs and runner pods' CPU |

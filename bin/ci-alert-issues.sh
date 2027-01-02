@@ -34,11 +34,13 @@
 #   claudeMonAppInstallId, empty when they aren't set, for the configuration repositories' grafana app
 # Needs Python 3, kubectl and yq, installs kubeconform, actionlint, shellcheck and flux-operator with bin/ci-tools.sh and envsubst-a8m with
 # bin/test/install-ci-tools.sh.
+# - checks the alert-issues job's queue output and queue-interval-minutes are wired to the handle step, and alert-queue
+#   skips a dispatch that only repeated a Flux object's error, issue #263
 # - tests the alert queue, alert_queue.py, which runs the agent on alert issues a few at a time, issue #173, and checks
 #   the alerts workflow's alert-queue job starts queued issues and counts the open Flux issues on the general runners,
 #   flux-recovery only runs when there are some, and the queue's settings match the agent workflow's
 # Usage: bin/ci-alert-issues.sh
-# Version: 1.14
+# Version: 1.15
 
 set -euo pipefail
 
@@ -307,8 +309,17 @@ config_workflow="${ROOT_DIR}/alerts/config-repo-workflow.yaml"
 # GitHub runs the schedule hours apart, so alert-queue and flux-recovery also run after the dispatches alert-issues
 # handles, flux-recovery at most once every recovery-interval-minutes, issue #208
 [[ "$(yq '.jobs.alert-queue.needs' "${reusable}")" == alert-issues &&
-    "$(yq '.jobs.alert-queue.if' "${reusable}")" == "!cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.alert-issues.result != 'skipped')" ]] ||
-    fail ".github/workflows/alert-issues.yaml's alert-queue job doesn't run on schedule, workflow_dispatch and after the alert-issues job"
+    "$(yq '.jobs.alert-queue.if' "${reusable}")" == "!cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (needs.alert-issues.result != 'skipped' && needs.alert-issues.outputs.queue != 'false'))" ]] ||
+    fail ".github/workflows/alert-issues.yaml's alert-queue job doesn't run on schedule, workflow_dispatch and after the alert-issues job, unless it only repeated a Flux object's error"
+# A Flux object that keeps failing sends a dispatch about every 30 seconds, as its messages differ by the health check's
+# duration, so alert-queue only runs after one that changed an issue, or every queue-interval-minutes, issue #263
+# shellcheck disable=SC2016
+[[ "$(yq '.jobs.alert-issues.outputs.queue' "${reusable}")" == '${{ steps.handle.outputs.queue }}' &&
+    "$(yq '.jobs.alert-issues.steps[] | select(.id == "handle") | .with.queue-interval-minutes' "${reusable}")" == '${{ inputs.queue-interval-minutes }}' &&
+    "$(yq '.on.workflow_call.inputs.queue-interval-minutes.default' "${reusable}")" -gt 0 &&
+    "$(yq '.outputs.queue.value' "${action}")" == '${{ steps.handle.outputs.queue }}' &&
+    "$(yq '.runs.steps[] | select(.id == "handle") | .env.QUEUE_INTERVAL_MINUTES' "${action}")" == '${{ inputs.queue-interval-minutes }}' ]] ||
+    fail "the alert-issues job's queue output, or the queue-interval-minutes input, isn't wired from the workflow to the action's handle step"
 recovery_if="$(yq '.jobs.flux-recovery.if' "${reusable}")"
 [[ "$(yq '.jobs.flux-recovery.needs' "${reusable}")" == alert-queue &&
     "${recovery_if}" == *"!cancelled() && ("* &&
