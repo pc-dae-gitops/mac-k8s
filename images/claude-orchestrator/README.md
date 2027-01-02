@@ -1,5 +1,5 @@
 **Classification:** Internal
-**Document Status:** Draft v0.15
+**Document Status:** Draft v0.16
 **Review Status:** Unreviewed AI output
 
 # Claude orchestration server
@@ -871,7 +871,7 @@ make test                      # pytest in a virtual environment
 | AI Platform | Claude Code, through claude-code-action in GitHub Actions |
 | Human Accountable | Paul Carlton |
 | Date of Generation | 22 December 2026, updated 23, 26, 27, 28 and 29 December 2026 and 01 and 02 January 2027 |
-| Document Status | Draft v0.15 |
+| Document Status | Draft v0.16 |
 | Review Status | Unreviewed AI output |
 | Classification | Internal |
 | Intended Audience and Distribution Scope | The maintainers of pc-dae-gitops/mac-k8s and its configuration repositories |
