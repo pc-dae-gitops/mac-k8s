@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 
-# Checks the Claude actions' scripts, .github/actions/*/: shellcheck on every bash script, then tests the Claude
+# Checks the Claude actions' scripts, .github/actions/*/: shellcheck on every bash script and on every bash step inline
+# in their action.yml files, at warning severity, e.g. a variable a step reads that nothing sets, then tests the Claude
 # agent's scripts with a stub gh, which logs its calls and answers from files: raise-issue, which labels the issues it
 # raises with the agent's label and records the issue they were raised from, report-origin, which reports an issue's
 # outcome there, wait-pr-checks, which waits for the approved commit's workflow runs before the merge job merges, and
@@ -25,7 +26,7 @@
 # the cluster's session store and fetches it for the next run, issue #116, against a stub store, Python's http.server.
 # Checks agent-policy.md keeps its self healing rules, issue #143: the agent recovers alerts with cluster-action and
 # pull requests, doesn't hand a rate limited action to a human, and raises an issue to automate any step it hands over.
-# Needs jq, curl and python3, installs shellcheck and mcp-grafana with bin/ci-tools.sh.
+# Needs jq, curl, python3 and yq, installs shellcheck and mcp-grafana with bin/ci-tools.sh.
 # Checks claude-agent.yaml's alert queue jobs, issue #173: authorise lets the agents' App's alert-start label through,
 # not its other labels, the dequeued issue gets the new-issue prompt, and the agent job waits for alert-slot.
 # Tests the Claude reviewer, issue #235: review-request, which decides whether a pull request event or a /claude-review
@@ -35,7 +36,7 @@
 # agent-policy.md lets the agent close and reopen issues and pull requests, but never merge or approve, and that its
 # alert triage starts from the orchestrator's alert context bundle, issue #251.
 # Usage: bin/ci-claude-actions.sh
-# Version: 2.18
+# Version: 2.19
 
 set -euo pipefail
 
@@ -58,6 +59,76 @@ function fail() {
 echo "--- shellcheck"
 mapfile -t scripts < <(grep -rlE '^#!/usr/bin/env bash' "${ACTIONS}")
 shellcheck "${scripts[@]}" || fail "shellcheck"
+
+# The bash steps inline in the actions' action.yml files, which actionlint doesn't check, as it only reads workflows.
+# Each step's run is written to its own script, with ${{ ... }} expressions replaced by a placeholder, and shellchecked
+# at warning severity, so e.g. a variable the step reads but nothing sets, SC2154, fails here rather than in a run: a
+# step read ${event_name}, which nothing set, so runs the orchestration server dispatched lost their issue number
+echo "--- shellcheck the actions' bash steps"
+# action_steps <actions dir> <output dir>: writes each bash step of <actions dir>/*/action.yml to
+# <output dir>/<action>--<index>-<id>.sh and shellchecks them, 1 when shellcheck warns, 2 when it found no steps
+function action_steps() {
+    local actions="$1" out="$2" action name count i run step
+    local -a found
+    mkdir -p "${out}"
+    for action in "${actions}"/*/action.yml; do
+        [[ -f "${action}" ]] || continue
+        name="$(basename "$(dirname "${action}")")"
+        count="$(yq '.runs.steps | length' "${action}")"
+        for ((i = 0; i < count; i++)); do
+            [[ "$(yq ".runs.steps[${i}].shell // \"\"" "${action}")" == "bash" ]] || continue
+            run="$(yq ".runs.steps[${i}].run // \"\"" "${action}")"
+            [[ -n "${run}" ]] || continue
+            step="$(yq ".runs.steps[${i}].id // .runs.steps[${i}].name // \"step-${i}\"" "${action}" |
+                tr -c 'A-Za-z0-9\n' '-')"
+            { echo '#!/usr/bin/env bash'; sed -E 's/\$\{\{[^}]*\}\}/EXPR/g' <<< "${run}"; } \
+                > "${out}/${name}--${i}-${step}.sh"
+        done
+    done
+    mapfile -t found < <(find "${out}" -name '*.sh' | sort)
+    [[ "${#found[@]}" -gt 0 ]] || return 2
+    shellcheck -S warning "${found[@]}"
+}
+if ! command -v yq > /dev/null; then
+    fail "action steps: yq isn't installed, can't check them"
+else
+    status=0
+    action_steps "${ACTIONS}" "${work}/steps" || status=$?
+    case "${status}" in
+        0) ;;
+        2) fail "action steps: found no bash steps in ${ACTIONS}/*/action.yml" ;;
+        *) fail "shellcheck of the actions' bash steps, named <action>--<index>-<id>" ;;
+    esac
+    # The check itself: a step reading a variable nothing sets, as the event step's ${event_name} did, fails it, with
+    # its ${{ }} expressions replaced, and the same step setting it first passes
+    mkdir -p "${work}/bad-actions/sample" "${work}/good-actions/sample"
+    cat > "${work}/bad-actions/sample/action.yml" <<'ACTION'
+runs:
+  using: composite
+  steps:
+    - id: event
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        if [[ "${event_name}" == "workflow_dispatch" ]]; then
+          echo "dispatched ${{ github.run_id }}"
+        fi
+ACTION
+    # shellcheck disable=SC2016 # the ${GITHUB_EVENT_NAME} is the fixture's text, not this script's
+    sed 's/^        if \[\[/        event_name="${GITHUB_EVENT_NAME}"\n&/' "${work}/bad-actions/sample/action.yml" \
+        > "${work}/good-actions/sample/action.yml"
+    if action_steps "${work}/bad-actions" "${work}/bad-steps" > "${work}/bad-steps.out" 2>&1; then
+        fail "action steps: a step reading an unset \${event_name} passed"
+    elif ! grep -q 'SC2154' "${work}/bad-steps.out"; then
+        fail "action steps: a step reading an unset \${event_name} didn't fail with SC2154: $(head -5 "${work}/bad-steps.out")"
+    fi
+    action_steps "${work}/good-actions" "${work}/good-steps" > "${work}/good-steps.out" 2>&1 ||
+        fail "action steps: a step setting event_name first failed: $(head -5 "${work}/good-steps.out")"
+    status=0
+    action_steps "${work}/no-actions" "${work}/no-steps" > /dev/null 2>&1 || status=$?
+    [[ "${status}" -eq 2 ]] || fail "action steps: no action.yml files didn't report that it found no steps, ${status}"
+fi
 
 # A stub gh: logs each call and its stdin to $STUB/log, answers from $STUB/<subcommand>_<subcommand> files
 mkdir -p "${work}/bin"
