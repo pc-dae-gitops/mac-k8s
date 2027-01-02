@@ -2,6 +2,7 @@
 """Tests alert_issues.py against a stub GitHub API, an HTTP server holding issues, comments, labels and pull requests in
 memory, and on the Grafana and New Relic payloads in testdata. Run: python3 -I .github/actions/alert-issues/test_alert_issues.py"""
 
+import datetime
 import glob
 import io
 import json
@@ -799,6 +800,65 @@ class AlertIssuesTest(unittest.TestCase):
         self.assertEqual(ai.state_key(health_failed("2026-12-17T12:39:00Z"), 0), "")
         self.assertEqual(ai.state_key(grafana(galert("dddd000000000001")), 5), "")
 
+    def test_queue_due_skips_repeats_of_a_flux_error(self):
+        """Issue #263: retries of a failing health check differ only in the duration in their message, so each is a new
+        dispatch. Only the first, and one every interval, runs alert-queue."""
+        state = {}
+        now = ai.timestamp("2027-01-02T00:00:00Z")
+        first = flux("error", "HealthCheckFailed", name="app-voters", at="2027-01-02T00:00:00Z",
+                     message="health check failed after 80.707334ms: failed early due to stalled resources: "
+                             "[Deployment/voters/voters-mcp status: 'Failed']")
+        second = flux("error", "HealthCheckFailed", name="app-voters", at="2027-01-02T00:00:30Z",
+                      message="health check failed after 240.166084ms: failed early due to stalled resources: "
+                              "[Deployment/voters/voters-mcp status: 'Failed']")
+        opened = self.handle(first, state=state)
+        self.assertEqual(opened[0][0], "opened")
+        with redirect_stdout(io.StringIO()):
+            self.assertTrue(ai.queue_due(opened, state, 10, now))
+            repeat = self.handle(second, state=state)
+            self.assertEqual(repeat[0][0], "commented")
+            self.assertFalse(ai.queue_due(repeat, state, 10, now + datetime.timedelta(seconds=30)))
+            repeat = self.handle(second, state=state)
+            self.assertEqual(repeat[0][0], "updated")
+            self.assertFalse(ai.queue_due(repeat, state, 10, now + datetime.timedelta(minutes=9)))
+            # Every interval it runs again, so queue-next and flux-recovery still run while it keeps failing
+            self.assertTrue(ai.queue_due(repeat, state, 10, now + datetime.timedelta(minutes=10)))
+            self.assertFalse(ai.queue_due(repeat, state, 10, now + datetime.timedelta(minutes=11)))
+            # Its recovery closes the issue, which always runs it
+            closed = self.handle(health_passed("2027-01-02T00:12:00Z", name="app-voters"), state=state)
+            self.assertEqual(closed[0][0], "closed")
+            self.assertTrue(ai.queue_due(closed, state, 10, now + datetime.timedelta(minutes=12)))
+
+    def test_queue_due_runs_otherwise(self):
+        now = ai.timestamp("2027-01-02T00:00:00Z")
+        fp = ai.flux_fingerprint("Kustomization", "flux-system", "apps")
+        recent = {ai.QUEUE_RECORD.format(fp): (now - datetime.timedelta(minutes=1)).isoformat()}
+        with redirect_stdout(io.StringIO()):
+            self.assertFalse(ai.queue_due([("updated", fp, 100)], dict(recent), 10, now))
+            self.assertFalse(ai.queue_due([("pending", fp, None)], dict(recent), 10, now))
+            self.assertFalse(ai.queue_due([("capped", fp, None)], dict(recent), 10, now))
+            # Changes to an issue
+            for action in ("opened", "reopened", "closed", "resolved", "ignored"):
+                self.assertTrue(ai.queue_due([(action, fp, 100)], dict(recent), 10, now), action)
+            # Off, no record kept, no record yet, an invalid or future record
+            self.assertTrue(ai.queue_due([("updated", fp, 100)], dict(recent), 0, now))
+            self.assertTrue(ai.queue_due([("updated", fp, 100)], None, 10, now))
+            self.assertTrue(ai.queue_due([("updated", fp, 100)], {}, 10, now))
+            self.assertTrue(ai.queue_due([("updated", fp, 100)], {ai.QUEUE_RECORD.format(fp): "soon"}, 10, now))
+            self.assertTrue(ai.queue_due([("updated", fp, 100)], {ai.QUEUE_RECORD.format(fp): 5}, 10, now))
+            self.assertTrue(ai.queue_due([("updated", fp, 100)], {ai.QUEUE_RECORD.format(fp): "2027-01-02T00:00:00"},
+                                         10, now))
+            future = {ai.QUEUE_RECORD.format(fp): (now + datetime.timedelta(hours=1)).isoformat()}
+            self.assertTrue(ai.queue_due([("updated", fp, 100)], future, 10, now))
+            # Grafana's and other webhook alerts, and events with no alerts, always run it
+            self.assertTrue(ai.queue_due([("updated", "aaaa000000000001", 100)], dict(recent), 10, now))
+            self.assertTrue(ai.queue_due([], dict(recent), 10, now))
+        # The record doesn't disturb the grace period record
+        state = dict(recent)
+        self.handle(health_failed("2026-12-17T12:39:00Z", name="apps"), grace=5, state=state)
+        self.assertEqual(state[fp]["first"], "2026-12-17T12:39:00+00:00")
+        self.assertIn(ai.QUEUE_RECORD.format(fp), state)
+
     def test_flux_cluster_in_title(self):
         self.handle(flux("error", "BuildFailed", cluster="voters"))
         self.assertIn("flux-system/apps is failing on voters: BuildFailed", self.stub.issues[0]["title"])
@@ -1149,6 +1209,33 @@ class CliTest(unittest.TestCase):
     def test_usage(self):
         self.assertEqual(self.run_cli("target").returncode, 2)
 
+    def test_repeated_flux_error_skips_the_queue(self):
+        """Issue #263, as the action runs it: two dispatches that differ only in the health check's duration. The
+        second changes no issue, so it writes queue=false and the workflow starts no alert-queue runner for it."""
+        directory = tempfile.mkdtemp()
+        state_file = os.path.join(directory, "state", "state.json")
+        output = os.path.join(directory, "output")
+        self.env.update(STATE_FILE=state_file, GITHUB_OUTPUT=output, FLUX_GRACE_MINUTES="0",
+                        QUEUE_INTERVAL_MINUTES="10")
+
+        def send(duration):
+            with open(self.event, "w") as f:
+                json.dump(flux("error", "HealthCheckFailed", name="app-voters",
+                               message=f"health check failed after {duration}: failed early due to stalled resources: "
+                                       "[Deployment/voters/voters-mcp status: 'Failed']"), f)
+            open(output, "w").close()
+            out = self.run_cli("handle")
+            self.assertEqual(out.returncode, 0, out.stderr)
+            lines = [l for l in out.stdout.strip().splitlines() if not l.startswith("::")]
+            with open(output) as f:
+                return lines[-1].split()[0], f.read()
+
+        self.assertEqual(send("80.707334ms"), ("opened", "queue=true\nstate-changed=true\n"))
+        self.assertEqual(send("240.166084ms"), ("commented", "queue=false\n"))
+        self.assertEqual(send("120.5ms"), ("updated", "queue=false\n"))
+        self.env["QUEUE_INTERVAL_MINUTES"] = "ten"
+        self.assertEqual(self.run_cli("handle").returncode, 1)
+
     def test_flux_grace_period_state_file(self):
         """As the action runs it: the record is kept in STATE_FILE between runs, and state-changed=true is written to
         GITHUB_OUTPUT when it changes, so the action saves it to the Actions cache."""
@@ -1167,11 +1254,11 @@ class CliTest(unittest.TestCase):
             with open(output) as f:
                 return out.stdout.strip().splitlines()[-1].split()[0], f.read()
 
-        self.assertEqual(send(health_failed("2026-12-17T12:39:00Z")), ("pending", "state-changed=true\n"))
+        self.assertEqual(send(health_failed("2026-12-17T12:39:00Z")), ("pending", "queue=true\nstate-changed=true\n"))
         self.assertTrue(os.path.exists(state_file))
-        self.assertEqual(send(health_failed("2026-12-17T12:44:30Z")), ("opened", "state-changed=true\n"))
-        self.assertEqual(send(health_failed("2026-12-17T12:45:00Z")), ("commented", ""))
-        self.assertEqual(send(health_passed("2026-12-17T12:46:00Z")), ("closed", ""))
+        self.assertEqual(send(health_failed("2026-12-17T12:44:30Z")), ("opened", "queue=true\nstate-changed=true\n"))
+        self.assertEqual(send(health_failed("2026-12-17T12:45:00Z")), ("commented", "queue=true\n"))
+        self.assertEqual(send(health_passed("2026-12-17T12:46:00Z")), ("closed", "queue=true\n"))
         out = self.run_cli("state-key")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertRegex(out.stdout, r"^key=alert-issues-flux-[0-9a-f]{16}\n$")

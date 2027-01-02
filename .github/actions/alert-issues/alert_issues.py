@@ -72,6 +72,15 @@ Alert dispatches arrive in bursts, so the workflow only runs recover after one w
 since it last ran: recover records when it ran in RECOVERY_STATE_FILE, which the action keeps in the Actions cache, and
 flux-open prints due=false, and recover itself does nothing, while that record is more recent than that, issue #208.
 
+A Flux object that keeps failing sends an error event on every retry, about every 30 seconds, and notification-controller's
+rate limit doesn't drop them, as kustomize-controller's message says how long the health check took, "health check
+failed after 80.707334ms: ...", so no two are the same, issue #263. Each one only edits the issue's still firing
+comment, or the grace period record, and changes nothing the alert-queue job acts on, so handle appends queue=false to
+GITHUB_OUTPUT, and the workflow doesn't start alert-queue's runner, when every alert in the event is such a repeat of a
+Flux object whose dispatches started alert-queue less than QUEUE_INTERVAL_MINUTES ago, by a record in STATE_FILE, and
+queue=true otherwise, e.g. when it opened, reopened or closed an issue. So a persistently failing object starts one
+runner per dispatch, not two, and alert-queue, and flux-recovery after it, still run every QUEUE_INTERVAL_MINUTES.
+
 Each issue's body holds the alert's fingerprint and key in HTML comments, which find it again. Only the standard library is
 used, so it runs on any runner with Python 3.
 
@@ -102,7 +111,11 @@ Environment:
   MAX_OPEN_ISSUES    default 10, 0 for no limit
   FLUX_GRACE_MINUTES default 5, 0 to raise an issue on a Flux object's first error event
   STATE_FILE         the grace period records, JSON, read when it exists and written when they change, when set
-  GITHUB_OUTPUT      handle appends state-changed=true to it when it wrote STATE_FILE
+  GITHUB_OUTPUT      handle appends state-changed=true to it when it wrote STATE_FILE, and queue=<true or false>,
+                     whether the alert-queue job should run after this event
+  QUEUE_INTERVAL_MINUTES  handle's, default 0: queue=false for an event that only repeats a Flux object's error, still
+                     firing or in its grace period, when its dispatches gave queue=true less than this many minutes
+                     ago, by its record in STATE_FILE, 0 for always queue=true
   FLUX_RECOVERED_MINUTES  recover's, default 15: how long a Flux object must have been Ready, and its issue had no
                      error event, before it closes the issue
   TARGET_KUBECONFIG  recover's, a kubeconfig of another cluster to read, besides the runner's own, when the file exists
@@ -201,6 +214,12 @@ GRAFANA_SOURCE_RE = re.compile(r"^\*\*Source:\*\* Grafana, ", re.M)
 GRAFANA_RULE_RE = re.compile(r"\[Alert rule\]\((https?://[^\s()<>]+)\)")
 # Grafana's Alertmanager's alerts that are still active, whether or not they are silenced or inhibited
 GRAFANA_ALERTS_PATH = "/api/alertmanager/grafana/api/v2/alerts?active=true&silenced=true&inhibited=true&unprocessed=true"
+# The actions of an alert that is still firing, or in its grace period or over the cap, which change nothing the
+# alert-queue job acts on, issue #263
+QUIET_ACTIONS = ("pending", "capped", "updated", "commented")
+# The key, in a Flux object's STATE_FILE, of when its dispatches last gave queue=true. A fingerprint has no "/", so it
+# can't be mistaken for a grace period record
+QUEUE_RECORD = "queued/{}"
 MAX_TITLE = 200
 MAX_BODY = 60000
 
@@ -776,6 +795,41 @@ def handle(event, gh, alert_label, agent_label, close_on_resolve, max_open=10, g
     return actions
 
 
+def queue_due(actions, state, minutes, now):
+    """Whether the alert-queue job should run after an event whose handling took these actions, issue #263. Not when
+    every action is a Flux alert's QUIET_ACTIONS, a repeat of an error that changed no issue's state, and state records
+    that its object's dispatches gave queue=true less than minutes ago. Records now for the event's Flux alerts when it
+    returns True and minutes is above 0, in state, which is changed in place."""
+    flux = [fingerprint for _, fingerprint, _ in actions if fingerprint.startswith("flux-")]
+    if minutes > 0 and state is not None and flux and len(flux) == len(actions) and all(
+            action in QUIET_ACTIONS for action, _, _ in actions):
+        due = False
+        for fingerprint in flux:
+            record = state.get(QUEUE_RECORD.format(fingerprint))
+            # timestamp() reads a missing or invalid time as now, which would never be due
+            try:
+                last = datetime.datetime.fromisoformat(record) if isinstance(record, str) else None
+            except ValueError:
+                last = None
+            if last is None or last.tzinfo is None or last > now or now - last >= datetime.timedelta(minutes=minutes):
+                due = True
+        if not due:
+            print(f"::notice::Not running alert-queue: it ran for {', '.join(flux)} less than {minutes} minutes ago, "
+                  "and this event only repeats its error")
+            return False
+    if minutes > 0 and state is not None:
+        for fingerprint in flux:
+            state[QUEUE_RECORD.format(fingerprint)] = now.isoformat()
+    return True
+
+
+def write_output(line):
+    output = os.environ.get("GITHUB_OUTPUT")
+    if output:
+        with open(output, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+
+
 class Kubectl:
     """Reads a cluster with kubectl, the runner's own, in-cluster, or the one a kubeconfig names."""
 
@@ -1122,10 +1176,7 @@ def save_state(path, state):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(state, f, sort_keys=True)
-    output = os.environ.get("GITHUB_OUTPUT")
-    if output:
-        with open(output, "a", encoding="utf-8") as f:
-            f.write("state-changed=true\n")
+    write_output("state-changed=true")
 
 
 def target_repo():
@@ -1227,12 +1278,18 @@ def main(argv):
     if argv[1] == "state-key":
         print(f"key={state_key(event, grace)}")
         return 0
+    try:
+        queue_minutes = int(os.environ.get("QUEUE_INTERVAL_MINUTES") or "0")
+    except ValueError:
+        print(f"::error::QUEUE_INTERVAL_MINUTES, {os.environ.get('QUEUE_INTERVAL_MINUTES')!r}, isn't a number",
+              file=sys.stderr)
+        return 1
     state_file = os.environ.get("STATE_FILE") or ""
     state = load_state(state_file)
     before = json.dumps(state, sort_keys=True)
     try:
         gh = target_repo()
-        handle(
+        actions = handle(
             event,
             gh,
             os.environ.get("ALERT_LABEL") or "alert",
@@ -1244,6 +1301,9 @@ def main(argv):
             reopen_minutes,
             os.environ.get("AGENT_BOT") or "pc-dae-claude-agent[bot]",
         )
+        # Only with a STATE_FILE is the record kept between runs
+        due = queue_due(actions, state if state_file else None, queue_minutes, now)
+        write_output(f"queue={str(due).lower()}")
     except (ValueError, RuntimeError) as e:
         print(f"::error::{e}", file=sys.stderr)
         return 1

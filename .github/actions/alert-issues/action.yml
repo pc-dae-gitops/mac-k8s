@@ -111,6 +111,14 @@ inputs:
       CLAUDE_AGENT_GRAFANA_CA_FILE, when set
     required: false
     default: ""
+  queue-interval-minutes:
+    description: >-
+      handle's, set the queue output to false for an event that only repeats a Flux object's error, still firing or in
+      its grace period, when its events set it to true less than this many minutes ago, so the workflow doesn't start
+      the alert-queue job's runner for every retry of a persistently failing object, issue #263. The record is kept with
+      the grace period record, so only when flux-grace-minutes isn't 0. 0, the default, for always true
+    required: false
+    default: "0"
   recovery-interval-minutes:
     description: >-
       flux-open's and recover's, recover isn't due, and does nothing, while it last ran less than this many minutes ago,
@@ -120,6 +128,11 @@ inputs:
     default: "0"
 
 outputs:
+  queue:
+    description: >-
+      handle's, false when the event only repeated a Flux object's error and its events ran the alert-queue job less
+      than queue-interval-minutes ago, true otherwise, empty when handle failed
+    value: ${{ steps.handle.outputs.queue }}
   run:
     description: queue-take's, true when the issue's agent run may go now, false when it has been queued
     value: ${{ steps.queue.outputs.run }}
@@ -151,7 +164,8 @@ runs:
         # so the other commands don't depend on it
         permission-actions: ${{ startsWith(inputs.command, 'queue-') && 'read' || '' }}
 
-    # A Flux object's grace period record, the time of its first error event, is kept in the Actions cache, one entry
+    # A Flux object's grace period record, the time of its first error event, and when its events last ran the
+    # alert-queue job, issue #263, are kept in the Actions cache, one entry
     # per change, the latest restored by the key's prefix. The workflow's concurrency group, one run at a time per
     # Flux object, keeps two runs from racing on it
     - name: Find the Flux object's grace period record
@@ -184,6 +198,7 @@ runs:
         CLOSE_ON_RESOLVE: ${{ inputs.close-on-resolve }}
         MAX_OPEN_ISSUES: ${{ inputs.max-open-issues }}
         REOPEN_MINUTES: ${{ inputs.reopen-minutes }}
+        QUEUE_INTERVAL_MINUTES: ${{ inputs.queue-interval-minutes }}
         AGENT_BOT: ${{ inputs.agent-bot }}
       run: python3 -I "${GITHUB_ACTION_PATH}/alert_issues.py" handle
 
