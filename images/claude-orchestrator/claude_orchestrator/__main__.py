@@ -4,8 +4,9 @@ APIs and the scheduler that starts the agent's runs, issue #204, and the poll lo
 usage: python -m claude_orchestrator [--config <file>] [--once]
 Environment: GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY, the orchestrator GitHub App's, from its Secret, and, for the
 daily review's observability sweep, issue #250, NEW_RELIC_API_KEY_FILE, the path of a file holding a read-only user's
-key, read at each review, or NEW_RELIC_API_KEY, optional. Without the App's only the session store runs, the poll loop logs that it can't start. For a dry run from a laptop, --once --dry-run with a
-GITHUB_TOKEN that can read the repositories polls once with it, e.g. GITHUB_TOKEN="$(gh auth token)".
+key, read at each review, or NEW_RELIC_API_KEY, optional. Without the App's credentials only the session store runs, the
+poll loop logs that it can't start. For a dry run from a laptop, --once --dry-run with a GITHUB_TOKEN that can read the
+repositories polls once with it, e.g. GITHUB_TOKEN="$(gh auth token)".
 """
 
 import argparse
