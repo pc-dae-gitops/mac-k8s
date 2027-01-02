@@ -527,6 +527,11 @@ def test_a_queued_event_gets_its_notice_straight_away_and_the_run_takes_over(env
         comment(6, AGENT, iso(NOW), "<!-- claude-agent-status run=3 -->\nWorking", "Bot")])
     clock[0] = NOW + 630
     scheduler.tick()
+    assert not [w for w in fake.writes() if w[0] == "DELETE"]  # it looks at most once a minute
+    clock[0] = NOW + 680
+    scheduler.tick()
+    reads = [u for m, u, b, h in fake.requests if m == "GET" and "/issues/7/comments" in u]
+    assert any("since=" in u for u in reads)  # the notice check reads only the comments since the run started
     deletes = [p for m, p, b in fake.writes() if m == "DELETE"]
     assert deletes == [f"/repos/{REPO}/issues/comments/999"]
     assert activities.activities[key]["notice"] is None
@@ -542,6 +547,21 @@ def test_a_notice_whose_run_posted_no_status_is_left_and_the_next_queue_gets_a_n
     scheduler.tick()
     assert len(notices(fake, "POST")) == 1 and not notices(fake, "PATCH")
     assert activities.activities[key]["notice"]["id"] == 999
+
+
+def test_a_run_that_finishes_between_ticks_still_replaces_its_notice(env):
+    scheduler, activities, fake, kube, clock, *_ = env
+    key = queued(activities, 7, [], since=NOW)
+    activities.update(key, lambda a: a.update(state=RUNNING, notice={
+        "id": 50, "number": 7, "text": "started", "started": True, "events": [], "at": NOW, "checked": NOW},
+        runs=[{"id": 3, "url": "https://x/3", "dispatchedAt": NOW - 60, "number": 7, "event": "issue_comment:1"}]))
+    fake.on("GET", f"/repos/{REPO}/actions/runs/3", {"id": 3, "status": "completed", "conclusion": "success"})
+    fake.on("GET", f"/repos/{REPO}/issues/7/comments", [
+        comment(6, AGENT, iso(NOW), "<!-- claude-agent-status run=3 handled-through=x -->\nDone", "Bot")])
+    clock[0] = NOW + 15
+    scheduler.tick()
+    assert activities.activities[key]["state"] == IDLE and activities.activities[key]["notice"] is None
+    assert [p for m, p, b in fake.writes() if m == "DELETE"] == [f"/repos/{REPO}/issues/comments/50"]
 
 
 def test_a_notice_mentions_nobody():

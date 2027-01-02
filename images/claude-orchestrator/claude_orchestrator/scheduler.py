@@ -901,9 +901,12 @@ class Scheduler:
             current = a.get("notice")
             try:
                 if current and a["state"] not in BUSY and (current.get("started") or a["state"] == IDLE):
-                    # The run it announced has finished without a status comment of its own, e.g. it found an earlier
-                    # run had handled it: its notice stays as it is, and the next events get a notice of their own,
-                    # below the comments since
+                    # The run it announced has finished: its status comment may have come after the last tick looked,
+                    # then the notice goes. Without one, e.g. a run that found an earlier run had handled it, its
+                    # notice stays as it is. Either way the next events get a notice of their own, below the comments
+                    # since
+                    if current.get("started") and a["runs"]:
+                        self.retire_notice(key, a, a["runs"][-1], current)
                     self.activities.update(key, lambda x: x.update(notice=None))
                     current = None
                 if a["state"] == QUEUED and key in planned and not planned[key]["start"]:
@@ -945,13 +948,21 @@ class Scheduler:
             self.comment(gh, repo, current["number"], "queue", text, edit=current["id"])
             self.activities.update(key, lambda x: x.update(notice=dict(current, text=text, started=True, at=now)))
             return
-        if not run.get("id"):
-            return
-        # The run's own status comment takes over: the notice goes once it is there
+        if now - current.get("checked", 0) >= 60:
+            self.retire_notice(key, a, run, current)
+            self.activities.update(key, lambda x: x["notice"] and x["notice"].update(checked=now))
+
+    def retire_notice(self, key: str, a: Dict, run: Dict, current: Dict) -> bool:
+        """Deletes the notice once the run's own status comment is there, by the agent's login: each event then has one
+        comment. Reads only the comments since the run was started, so a long thread costs one request."""
+        if not run.get("id") or not current.get("id"):
+            return False
+        repo, gh = a["repo"], self.gh(a["repo"])
         marker = re.compile(rf"{re.escape(STATUS_MARKER)} run={run['id']}\b")
+        since = iso(run["dispatchedAt"] - 60)
         if not any((c.get("user") or {}).get("login") == self.config.agent_bot and marker.match(c.get("body") or "")
-                   for c in gh.paginate(f"/repos/{repo}/issues/{current['number']}/comments")):
-            return
+                   for c in gh.paginate(f"/repos/{repo}/issues/{current['number']}/comments", {"since": since})):
+            return False
         try:
             gh.send("DELETE", f"/repos/{repo}/issues/comments/{current['id']}")
         except GitHubError as e:
@@ -959,6 +970,7 @@ class Scheduler:
                 raise
         self.actions.append(f"delete {repo}#{current['number']} queue")
         self.activities.update(key, lambda x: x.update(notice=None))
+        return True
 
     # --- the last resort: asking a run to pause
 
