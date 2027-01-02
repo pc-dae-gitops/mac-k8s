@@ -3,7 +3,10 @@
 # Pushes the agent's current branch to origin. Claude Code requires approval for git push in a headless run whatever
 # the allow rules say, so the agent pushes with this instead.
 # usage: push-branch [--rebased]
-# Only a branch whose name starts with the branch prefix, never the default branch. --rebased pushes a branch the agent
+# Only a branch whose name starts with the branch prefix, or the branch of an open pull request from this repository
+# that a human labelled with the agent's label, CLAUDE_AGENT_LABEL, pull request #265, never the default branch. The
+# label must have been added by a person, not a bot, so the agent can't give itself a branch by labelling its pull
+# request. --rebased pushes a branch the agent
 # rebased on the default branch, which replaces its commits on origin: only when HEAD contains origin's default branch,
 # and with --force-with-lease against the origin branch head it last fetched, so it never drops a commit someone else
 # pushed since. The default branch's ruleset rejects a push to it anyway.
@@ -33,9 +36,59 @@ if [[ -z "${branch}" ]]; then
   echo "push-branch: not on a branch, create or switch to one whose name starts with ${prefix}, or finish the rebase" >&2
   exit 1
 fi
-if [[ "${branch}" == "${default}" || "${branch}" != "${prefix}"* ]]; then
-  echo "push-branch: ${branch} doesn't start with ${prefix}, push only your own branches" >&2
+if [[ "${branch}" == "${default}" ]]; then
+  echo "push-branch: ${branch} is the default branch, push only your own branches" >&2
   exit 1
+fi
+
+# Pull request #265: prints the number of the open pull request from this repository whose branch is $1 and that a
+# person labelled with the agent's label, or fails saying why not
+function labelled_pr() {
+  local branch="$1" repo="${GITHUB_REPOSITORY:-}" label="${CLAUDE_AGENT_LABEL:-}" found number labels actor
+  if [[ -z "${repo}" || -z "${label}" ]]; then
+    echo "GITHUB_REPOSITORY or CLAUDE_AGENT_LABEL is not set"
+    return 1
+  fi
+  # The label goes into jq filters, so only the characters a label name needs
+  if [[ ! "${label}" =~ ^[A-Za-z0-9._:/-]+$ ]]; then
+    echo "the agent's label ${label} has characters push-branch doesn't accept"
+    return 1
+  fi
+  if ! found="$(gh pr list --repo "${repo}" --head "${branch}" --state open --json number,isCrossRepository,labels \
+      --jq '[.[] | select(.isCrossRepository == false)][0] // empty | [.number, ([.labels[].name] | join(","))] | @tsv')"; then
+    echo "couldn't look up ${branch}'s pull request"
+    return 1
+  fi
+  if [[ -z "${found}" ]]; then
+    echo "it isn't the branch of an open pull request from ${repo}"
+    return 1
+  fi
+  IFS=$'\t' read -r number labels <<< "${found}"
+  if [[ ",${labels}," != *",${label},"* ]]; then
+    echo "its pull request #${number} doesn't have the ${label} label"
+    return 1
+  fi
+  # Who added the label last, it must be a person
+  if ! actor="$(gh api --paginate "repos/${repo}/issues/${number}/events" \
+      --jq ".[] | select(.event == \"labeled\" and .label.name == \"${label}\") | .actor.type + \" \" + .actor.login" |
+      tail -n 1)"; then
+    echo "couldn't read who labelled #${number}"
+    return 1
+  fi
+  if [[ "${actor}" != "User "* ]]; then
+    echo "#${number}'s ${label} label wasn't added by a person${actor:+, ${actor#* } added it}"
+    return 1
+  fi
+  echo "${number}"
+}
+
+if [[ "${branch}" != "${prefix}"* ]]; then
+  if ! why="$(labelled_pr "${branch}")"; then
+    echo "push-branch: ${branch} doesn't start with ${prefix}, and ${why}, push only your own branches or the" \
+      "branch of a pull request a person labelled ${CLAUDE_AGENT_LABEL:-with the agent label}" >&2
+    exit 1
+  fi
+  echo "push-branch: pushing ${branch}, pull request #${why}'s branch, which a person labelled ${CLAUDE_AGENT_LABEL}" >&2
 fi
 
 if [[ "${rebased}" == false ]]; then

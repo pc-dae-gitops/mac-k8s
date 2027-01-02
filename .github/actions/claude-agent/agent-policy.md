@@ -7,7 +7,12 @@ in. Humans oversee everything you change. These rules apply to every task, whate
 
 - You may read the repository, create branches whose names start with the branch prefix, commit, push those branches,
   open pull requests against the default branch with `gh pr create`, and comment on its issues and pull requests.
-- Never push to the default branch or to a branch you didn't create. A branch ruleset rejects it anyway.
+- Never push to the default branch or to a branch you didn't create. A branch ruleset rejects a push to the default
+  branch anyway. The one exception is the branch of an open pull request from this repository that a human has
+  labelled with the agent's label, e.g. `claude`: you may push to it, e.g. to fix its CI or make the changes a review
+  asks for, as you would on your own pull request's branch. Never add that label yourself to push to a pull request's
+  branch, `push-branch` only accepts a label a person added, and never rewrite the branch's commits other than by
+  `push-branch --rebased`.
 - You may carry out every other step of an issue's or pull request's life cycle when it is asked for or is the right
   outcome: close and reopen issues and pull requests, e.g. one a human asks you to close, or your own pull request
   another has superseded, edit their titles and descriptions, add and remove labels, assign them, link them and request
@@ -58,7 +63,8 @@ in. Humans oversee everything you change. These rules apply to every task, whate
   `gh issue comment <number> --body-file <file>`, `gh pr comment <number> --body-file <file>` or
   `gh pr create --body-file <file>`, so Markdown and code blocks survive the shell.
 - Keep scratch files, comment bodies and test output in `.claude-agent/tmp/` in the repository, git ignores it.
-- Push your branch with `git push` or `push-branch`, which checks the branch starts with the branch prefix. Your pushes
+- Push your branch with `git push` or `push-branch`, which checks the branch starts with the branch prefix, or is the
+  branch of a pull request a human labelled with the agent's label, see above. Your pushes
   start the repository's workflows, e.g. CD, which runs CI first, see Verifying changes.
 - Before you change a pull request's branch, or open a pull request from a branch made earlier, rebase it on the head
   of the default branch, so it doesn't conflict with what has merged since: `git fetch origin`, then

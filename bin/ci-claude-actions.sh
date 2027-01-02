@@ -10,7 +10,8 @@
 # one fails, agent-status, the run's status comment, new-comments, the comments humans added while the agent worked,
 # activity-log, the hook that logs the agent's tool calls, and pr-trust, which turns off claude-code-action's
 # untrusted pull request restriction on the agent's own pull requests, and push-branch, which pushes only the agent's
-# own branches, and a branch it rebased on the default branch only with a lease, against a local origin, then requests
+# own branches, or a pull request's a person labelled with the agent's label, #265, and a branch it rebased on the
+# default branch only with a lease, against a local origin, then requests
 # the pull request's human reviewers' reviews again, issue #202. Tests mcp-config, which writes the agent's MCP configuration, and starts the image's mcp-grafana with it to
 # check it lists the query tools and no write tools, and that action.yml passes it to Claude Code inline, issue #216.
 # Tests mcp-config's orchestrator server, issue #259: only when the server answers /mcp, the token never in the file,
@@ -36,7 +37,7 @@
 # agent-policy.md lets the agent close and reopen issues and pull requests, but never merge or approve, and that its
 # alert triage starts from the orchestrator's alert context bundle, issue #251.
 # Usage: bin/ci-claude-actions.sh
-# Version: 2.19
+# Version: 2.20
 
 set -euo pipefail
 
@@ -722,6 +723,7 @@ unset CLAUDE_AGENT_ACTIVITY_LOG CLAUDE_AGENT_ACTIVITY_OUT
 echo "--- push-branch"
 PUSH="${AGENT}/push-branch"
 reset_stub
+unset CLAUDE_AGENT_LABEL
 export CLAUDE_AGENT_BRANCH_PREFIX=claude/ CLAUDE_AGENT_DEFAULT_BRANCH=main
 export GIT_AUTHOR_NAME=ci GIT_AUTHOR_EMAIL=ci@example.com GIT_COMMITTER_NAME=ci GIT_COMMITTER_EMAIL=ci@example.com
 # origin, a bare repository with main, and the agent's clone of it
@@ -734,6 +736,38 @@ commit base
 in_clone git push -q origin main 2> /dev/null
 in_clone git checkout -qb main-2 && in_clone "${PUSH}" > /dev/null 2>&1 &&
     fail "push-branch: pushed a branch without the branch prefix"
+logged "gh pr list --repo example/repository --head main-2" && fail "push-branch: looked up a pull request without CLAUDE_AGENT_LABEL"
+# Pull request #265: a branch without the prefix, only when its open pull request from this repository has the agent's
+# label and a person added it
+export CLAUDE_AGENT_LABEL=claude
+function labelled_pr_stub() { # <labels> <cross repository> <actor type of the last labeled event>
+    reset_stub
+    jq -n --arg labels "$1" --argjson cross "$2" '[{number: 9, isCrossRepository: $cross,
+        labels: ($labels | split(",") | map(select(. != "")) | map({name: .}))}]' > "${STUB}/pr_list"
+    jq -n --arg type "$3" '[{event: "labeled", label: {name: "claude"}, actor: {login: "paul", type: "User"}},
+        {event: "labeled", label: {name: "other"}, actor: {login: "agent[bot]", type: "Bot"}},
+        {event: "labeled", label: {name: "claude"}, actor: {login: "someone", type: $type}}]' > "${STUB}/api"
+}
+labelled_pr_stub claude false User
+commit main-2
+in_clone "${PUSH}" > /dev/null 2> "${work}/err" || fail "push-branch: didn't push a human labelled pull request's branch: $(cat "${work}/err")"
+[[ "$(remote_head main-2)" == "$(in_clone git rev-parse HEAD)" ]] || fail "push-branch: origin doesn't have the labelled branch"
+logged "gh api --paginate repos/example/repository/issues/9/events" || fail "push-branch: didn't check who labelled #9"
+for case in "other false User:without the label" "claude true User:from a fork" "claude false Bot:labelled by a bot"; do
+    IFS=' ' read -r labels cross actor <<< "${case%%:*}"
+    labelled_pr_stub "${labels}" "${cross}" "${actor}"
+    commit "main-2-${labels}-${cross}-${actor}"
+    in_clone "${PUSH}" > /dev/null 2>&1 && fail "push-branch: pushed the branch of a pull request ${case#*:}"
+done
+reset_stub
+echo '[]' > "${STUB}/pr_list"
+in_clone "${PUSH}" > /dev/null 2> "${work}/err" && fail "push-branch: pushed a branch without a pull request"
+grep -q "isn't the branch of an open pull request" "${work}/err" || fail "push-branch: didn't say why: $(cat "${work}/err")"
+reset_stub
+touch "${STUB}/pr_list_fails"
+in_clone "${PUSH}" > /dev/null 2>&1 && fail "push-branch: pushed when it couldn't look up the pull request"
+CLAUDE_AGENT_LABEL='x") | halt' in_clone "${PUSH}" > /dev/null 2>&1 && fail "push-branch: accepted a label that changes its jq filter"
+reset_stub
 in_clone git checkout -q main && in_clone "${PUSH}" > /dev/null 2>&1 && fail "push-branch: pushed the default branch"
 rc=0; in_clone "${PUSH}" --force > /dev/null 2>&1 || rc=$?
 [[ "${rc}" -eq 2 ]] || fail "push-branch: accepted an unknown option, exit ${rc}"
@@ -808,7 +842,7 @@ in_clone "${PUSH}" --rebased > /dev/null 2> "${work}/err" || fail "push-branch: 
 grep -q "request its reviewers' reviews again yourself" "${work}/err" || fail "push-branch: didn't warn it couldn't ask"
 [[ "$(remote_head claude/two)" == "$(in_clone git rev-parse HEAD)" ]] || fail "push-branch: didn't push before asking"
 in_clone git checkout -q --detach && in_clone "${PUSH}" > /dev/null 2>&1 && fail "push-branch: pushed a detached HEAD"
-unset CLAUDE_AGENT_BRANCH_PREFIX CLAUDE_AGENT_DEFAULT_BRANCH GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME \
+unset CLAUDE_AGENT_BRANCH_PREFIX CLAUDE_AGENT_DEFAULT_BRANCH CLAUDE_AGENT_LABEL GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME \
     GIT_COMMITTER_EMAIL
 
 echo "--- action.yml: the steps a covered run skips"
@@ -845,6 +879,7 @@ for rule in \
     "Before you ask a human to change the cluster, look for a way to make the same change through Git" \
     "raise an issue, with \`raise-issue\`, on the repository that could automate that kind of step" \
     "\`push-branch --rebased\` then requests a review again from each human who reviewed it" \
+    "Never add that label yourself to push to a pull request's branch" \
     "from the orchestration server's alert context bundle" \
     "Don't gather those again: fetch more only where the bundle isn't enough"; do
     grep -qF -- "${rule}" <<< "${policy}" || fail "agent-policy.md no longer says: ${rule}"

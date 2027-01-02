@@ -543,6 +543,10 @@ How it works:
   failures, then squash-merges it. The agent can't merge or push to the
   default branch: the default branch's ruleset requires a pull request approved by someone other than the last pusher,
   and `gh pr merge` and `gh pr review` are denied as a backstop.
+- The agent pushes only to its own `claude/` branches, and to the branch of an open pull request from the repository
+  that a person labelled `claude`, e.g. to fix a human's pull request's CI when asked, pull request #265. `push-branch`
+  checks that the label's last `labeled` event was a person's, not a bot's, so the agent can't give itself a branch by
+  labelling it. As the agent is then the last pusher, the pull request's author can approve it.
 - Apart from the merge, and the approval it needs, the agent may carry out the rest of an issue's or pull request's
   life cycle, issue #235: close and reopen issues and pull requests, edit them, label and assign them and request
   reviews, saying why in a comment when it closes something.
