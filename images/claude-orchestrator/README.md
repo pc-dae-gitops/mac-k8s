@@ -413,7 +413,8 @@ the agent asks this server, with the MCP tool `start_issue` or the script `start
   run starting or going: at most one queued activity an issue, `409`. A pull request's agent answers comments on it
   anyway, and another repository's issue hears through `report-origin`.
 - **Rate limits,** in memory: 6 starts an hour a repository, and one an issue in 30 minutes, so two agents can't keep
-  starting each other. A `429` says when to try again, and has `retryAfter`.
+  starting each other. A `429` says when to try again, and has `retryAfter`. An attempt that started nothing, as
+  its notice couldn't be posted or its event stored, doesn't count.
 - **The notice.** It posts a notice on the issue, `<!-- claude-orchestrator: start -->`, saying which issue asked and
   quoting the reason on one line, HTML escaped, with the trigger phrase broken up, so the notice itself never starts the
   agent. When the notice can't be posted, nothing is queued, `502`.

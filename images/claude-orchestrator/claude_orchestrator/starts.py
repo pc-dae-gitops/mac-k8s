@@ -140,19 +140,24 @@ class Starter:
             raise Refused(409, f"{repo}#{issue}'s activity {activity['key']} is {activity['state']} already, the "
                                "agent starts on it, or is working on it, without this; comment on it, without the "
                                "trigger phrase, for the run to read with new-comments")
-        why = self.take(repo, issue)
+        why, taken = self.take(repo, issue)
         if why:
             raise Refused(429, why)
-        comment = self.notice(gh, repo, number, issue, reason)
-        event = {"id": f"start:{comment['id']}", "event": "start", "action": "",
-                 "sender": self.config.orchestrator_bot, "objectId": int(comment["id"]),
-                 "url": comment.get("html_url") or "", "time": comment.get("created_at") or iso(self.clock()),
-                 "runId": "", "runAttempt": 1}
         try:
-            key, _ = self.events.activities.add(repo, issue, event)
-        except OSError as e:
-            log.error("couldn't store the start event for %s#%s: %s", repo, issue, e)
-            raise Refused(503, "couldn't store the start event, try again")
+            comment = self.notice(gh, repo, number, issue, reason)
+            event = {"id": f"start:{comment['id']}", "event": "start", "action": "",
+                     "sender": self.config.orchestrator_bot, "objectId": int(comment["id"]),
+                     "url": comment.get("html_url") or "", "time": comment.get("created_at") or iso(self.clock()),
+                     "runId": "", "runAttempt": 1}
+            try:
+                key, _ = self.events.activities.add(repo, issue, event)
+            except OSError as e:
+                log.error("couldn't store the start event for %s#%s: %s", repo, issue, e)
+                raise Refused(503, "couldn't store the start event, try again")
+        except Refused:
+            # Nothing was started, so the retry the message asks for isn't rate limited by this attempt
+            self.release(repo, issue, taken)
+            raise
         scheduler.notify()
         return {"message": f"queued {repo}#{issue} for the agent, the scheduler starts it when there is room",
                 "activity": key, "notice": comment.get("html_url") or ""}
@@ -166,22 +171,30 @@ class Starter:
                 raise Refused(404, f"{repo}#{number}, {what}, isn't an issue or pull request in {repo}")
             raise Refused(502, f"couldn't read {repo}#{number}: {e}")
 
-    def take(self, repo: str, issue: int) -> Optional[str]:
-        """Counts a start, or returns why it can't."""
+    def take(self, repo: str, issue: int) -> Tuple[Optional[str], float]:
+        """Counts a start, or returns why it can't, with the time it counted it at, for release()."""
         now = self.clock()
         with self._lock:
             by_repo = self._recent(f"repo:{repo.lower()}", now, 3600)
             by_issue = self._recent(f"issue:{repo.lower()}#{issue}", now, PER_ISSUE_MINUTES * 60)
             if len(by_repo) >= MAX_PER_HOUR:
                 return (f"{repo} has had {MAX_PER_HOUR} issues started in the last hour, the most allowed, try again "
-                        f"after {iso(by_repo[0] + 3600)}")
+                        f"after {iso(by_repo[0] + 3600)}"), now
             if by_issue:
                 return (f"{repo}#{issue} was started less than {PER_ISSUE_MINUTES} minutes ago, try again after "
                         f"{iso(by_issue[0] + PER_ISSUE_MINUTES * 60)}. If its run didn't do what it waited for, say "
-                        "so on the issue")
+                        "so on the issue"), now
             by_repo.append(now)
             by_issue.append(now)
-            return None
+            return None, now
+
+    def release(self, repo: str, issue: int, at: float) -> None:
+        """Uncounts a start take() counted at that time, when it started nothing."""
+        with self._lock:
+            for key in (f"repo:{repo.lower()}", f"issue:{repo.lower()}#{issue}"):
+                times = self._times.get(key)
+                if times is not None and at in times:
+                    times.remove(at)
 
     def _recent(self, key: str, now: float, window: float) -> Deque[float]:
         times = self._times.setdefault(key, deque())

@@ -164,11 +164,29 @@ def test_not_for_a_repository_another_cluster_manages(tmp_path):
     assert e.github.writes() == []
 
 
-def test_a_notice_that_fails_starts_nothing(env):
+def test_a_notice_that_fails_starts_nothing_and_doesnt_count(env):
     env.github.replace("POST", f"{REPO}/issues/71/comments", {"message": "boom"}, status=500)
     status, answer = env.start()
     assert status == 502
     assert env.activities.get("example/repository", 71) is None
+    # The retry the message asks for isn't rate limited by the attempt that started nothing
+    env.github.replace("POST", f"{REPO}/issues/71/comments",
+                       {"id": 5002, "html_url": "https://github.com/example/repository/issues/71#issuecomment-5002",
+                        "created_at": "2026-12-26T12:00:10Z"}, status=201)
+    env.now[0] += 10
+    status, answer = env.start()
+    assert status == 202, answer
+    assert env.activities.get("example/repository", 71)["events"][0]["id"] == "start:5002"
+
+
+def test_an_event_that_cant_be_stored_doesnt_count(env, monkeypatch):
+    def broken(*args, **kwargs):
+        raise OSError("disk full")
+    monkeypatch.setattr(env.activities, "add", broken)
+    status, answer = env.start()
+    assert status == 503
+    monkeypatch.undo()
+    assert env.start()[0] == 202
 
 
 def test_the_scheduler_dispatches_the_start_event(env):
