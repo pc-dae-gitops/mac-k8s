@@ -58,6 +58,10 @@ STATUS_MARKER = "<!-- claude-agent-status"
 MARKER = "<!-- claude-orchestrator"
 QUEUE_NOTICE = f"{MARKER}: queue -->"
 PAUSE_NOTICE = f"{MARKER}: pause -->"
+# The alert workflow's key on an alert issue, the same for every issue raised for the same alert, see
+# .github/actions/alert-issues/alert_issues.py, and the comment kind for a run folded into another for the same alert
+ALERT_KEY = re.compile(r"<!-- alert-key: ([A-Za-z0-9_.:-]{1,200}) -->")
+FOLDED_KIND = "folded"
 FAILED_NOTICE = f"{MARKER}: notice dispatch-failed -->"
 FAILED = ("failure", "timed_out", "startup_failure", "cancelled", "action_required")
 CLOSING_ISSUES = """query($owner: String!, $name: String!, $number: Int!) {
@@ -585,6 +589,7 @@ class Scheduler:
         pull = issue.get("pull_request") is not None
         body = issue.get("body") or ""
         m = re.search(r"<!-- claude-origin: ([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+) -->", body)
+        alert_key = ALERT_KEY.search(body)
         addressed = a.get("addressed", False)
         if not addressed:
             # The agent has worked on it before: one of its status comments is there
@@ -609,7 +614,8 @@ class Scheduler:
         def enriched(x):
             x.update(title=issue.get("title") or "", labels=labels, pull=pull or bool(x.get("pull")),
                      author=(issue.get("user") or {}).get("login", ""), origin=m.group(1) if m else "",
-                     addressed=x.get("addressed") or addressed, enriched=True)
+                     addressed=x.get("addressed") or addressed, enriched=True,
+                     alertKey=alert_key.group(1) if alert_key else "")
         self.activities.update(key, enriched)
         if closes:
             joined = self.activities.join(repo, closes[0], number)
@@ -779,6 +785,8 @@ class Scheduler:
         event = a["events"][0]
         repo, now = a["repo"], self.clock()
         gh = self.gh(repo)
+        if self.fold(key, a, gh):
+            return
         self.post_context(key, a, gh)
         inputs = {"event": event["event"], "action": event.get("action") or "", "number": str(event["number"]),
                   "object-id": str(event.get("objectId") or 0), "sender": event.get("sender") or "",
@@ -806,6 +814,60 @@ class Scheduler:
         log.info("started the agent for %s, %s on #%s by %s, run %s", key, event["event"], event["number"],
                  event.get("sender"), run_id or "to be found")
         self.actions.append(f"dispatch {key} {event['id']}")
+
+    # --- one run per alert, issue #274
+
+    def fold(self, key: str, a: Dict, gh: GitHub) -> bool:
+        """Folds a queued run on an alert issue that has closed, as the alert resolved, into another activity for the
+        same alert, its alert key, whose run is going or queued, e.g. a flapping alert's earlier or later issue: drops
+        its events and leaves it idle, so the alert gets one diagnosis, not one per flap. Only the alert workflow's
+        events, on the issue itself, are folded, never a comment a human wrote. Returns whether it folded it."""
+        if a.get("pull") or self.config.alert_label not in (a.get("labels") or []):
+            return False
+        if not a["events"] or any(e.get("event") != "issues" for e in a["events"]):
+            return False
+        repo, number = a["repo"], a["number"]
+        try:
+            issue = gh.get(f"/repos/{repo}/issues/{number}")
+        except GitHubError as e:
+            log.warning("%s: couldn't read #%s to check for another run for its alert: %s", key, number, e)
+            return False
+        m = ALERT_KEY.search(issue.get("body") or "")
+        alert_key = m.group(1) if m else ""
+        if alert_key and alert_key != a.get("alertKey"):
+            self.activities.update(key, lambda x: x.update(alertKey=alert_key))
+        if issue.get("state") != "closed" or not alert_key:
+            return False
+        into = None
+        for other_key, o in sorted(self.activities.snapshot().items()):
+            if (other_key != key and o["repo"].lower() == repo.lower() and o.get("alertKey") == alert_key
+                    and not o.get("pull")
+                    and (o["state"] in BUSY or (o["state"] == QUEUED and o["events"]))):
+                into = o
+                break
+        if into is None:
+            return False
+        going = "its run is going" if into["state"] in BUSY else "a run for it is queued"
+        text = (f"This alert's issue closed, as the alert resolved, before the Claude agent's run for it started, "
+                f"and the same alert, key `{alert_key}`, is on #{into['number']}, where {going}. So the orchestration "
+                f"server won't start a second run for it, the agent's diagnosis is on #{into['number']}.")
+        notice = a.get("notice") or {}
+
+        def folded(x):
+            x.update(events=[], state=IDLE, foldedInto=into["key"])
+            x.pop("notice", None)
+        self.activities.update(key, folded)
+        try:
+            if notice.get("id") and notice.get("number") == number:
+                # The queue notice no longer says it is queued, so the alert workflow doesn't count it as a run to come
+                self.comment(gh, repo, number, FOLDED_KIND, text, edit=notice["id"])
+            else:
+                self.comment(gh, repo, number, FOLDED_KIND, text)
+        except GitHubError as e:
+            log.warning("%s: couldn't say it folded its run into %s: %s", key, into["key"], e)
+        log.info("%s: closed, folded its queued run into %s, the same alert %s", key, into["key"], alert_key)
+        self.actions.append(f"fold {key} into {into['key']}")
+        return True
 
     # --- the alert context bundle, issue #251
 

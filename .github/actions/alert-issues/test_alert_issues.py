@@ -53,9 +53,10 @@ class Stub:
             {"event": "unlabeled", "label": {"name": name},
              "actor": {"login": login, "type": "Bot" if login.endswith("[bot]") else "User"}})
 
-    def add_comment(self, number, body, user_type="Bot", created_at="2026-12-16T12:10:00Z"):
+    def add_comment(self, number, body, user_type="Bot", created_at="2026-12-16T12:10:00Z", login=None):
+        login = login or ("pc-dae-claude-agent[bot]" if user_type == "Bot" else "someone")
         comment = {"id": 1000 + sum(len(c) for c in self.comment_objs.values()), "body": body,
-                   "user": {"login": "pc-dae-claude-agent[bot]" if user_type == "Bot" else "someone", "type": user_type},
+                   "user": {"login": login, "type": user_type},
                    "created_at": created_at}
         self.comment_objs.setdefault(number, []).append(comment)
         self.comments.setdefault(number, []).append(body)
@@ -569,6 +570,54 @@ class AlertIssuesTest(unittest.TestCase):
         self.stub.add_status(100, finished=False, created_at="2026-12-31T20:55:00Z", updated_at="2026-12-31T20:55:00Z")
         self.reopening(self.newrelic("newrelic-node-resolved.json"))
         self.assertEqual([a[0] for a in self.reopening(self.newrelic("newrelic-node-refiring.json"))], ["reopened"])
+
+    def queue_comment(self, number, created_at="2026-12-31T20:40:00Z", login="pc-dae-claude-orchestrator[bot]"):
+        return self.stub.add_comment(number, "<!-- claude-orchestrator: queue -->\nThe orchestration server has "
+                                     "queued this for the Claude agent", created_at=created_at, login=login)
+
+    def test_reopen_when_the_orchestrator_has_queued_the_agent_run(self):
+        # Issue #274: the orchestration server has queued the agent's run, it hasn't started, so no status comment
+        self.reopening(self.newrelic("newrelic-node-firing.json"))
+        self.queue_comment(100)
+        self.reopening(self.newrelic("newrelic-node-resolved.json"))
+        self.assertEqual(self.reopening(self.newrelic("newrelic-node-refiring.json")),
+                         [("reopened", "4ed5593c-1e6c-426b-a3c4-ba22e85e8b95", 100)])
+        self.assertEqual(len(self.stub.issues), 1)
+        self.assertEqual(len(self.stub.created_labels), 1)
+
+    def test_reopen_when_the_queued_run_has_started(self):
+        # The queue comment, edited when the run started, then the run's status comment, still going
+        self.reopening(self.newrelic("newrelic-node-firing.json"))
+        self.queue_comment(100)
+        self.stub.add_status(100, finished=False, created_at="2026-12-31T20:55:00Z", updated_at="2026-12-31T20:55:00Z")
+        self.reopening(self.newrelic("newrelic-node-resolved.json"))
+        self.assertEqual([a[0] for a in self.reopening(self.newrelic("newrelic-node-refiring.json"))], ["reopened"])
+
+    def test_a_queued_run_that_finished_long_ago_doesnt_reopen(self):
+        # The queued run started and finished more than reopen-minutes ago: its status comment decides, not the queue's
+        self.reopening(self.newrelic("newrelic-node-firing.json"))
+        self.queue_comment(100, created_at="2026-12-31T18:00:00Z")
+        self.stub.add_status(100, created_at="2026-12-31T19:00:00Z", updated_at="2026-12-31T19:10:00Z")
+        self.reopening(self.newrelic("newrelic-node-resolved.json"))
+        self.assertEqual([a[0] for a in self.reopening(self.newrelic("newrelic-node-refiring.json"))], ["opened"])
+
+    def test_a_queue_comment_only_counts_from_the_orchestrator_and_while_recent(self):
+        self.reopening(self.newrelic("newrelic-node-firing.json"))
+        # Not the orchestrator's App, and the orchestrator's over QUEUE_HOURS old
+        self.queue_comment(100, login="someone")
+        self.queue_comment(100, created_at="2026-12-30T20:00:00Z")
+        self.reopening(self.newrelic("newrelic-node-resolved.json"))
+        self.assertEqual([a[0] for a in self.reopening(self.newrelic("newrelic-node-refiring.json"))], ["opened"])
+
+    def test_a_queue_comment_isnt_counted_when_orchestrator_bot_is_empty(self):
+        self.reopening(self.newrelic("newrelic-node-firing.json"))
+        self.queue_comment(100)
+        self.reopening(self.newrelic("newrelic-node-resolved.json"))
+        with redirect_stdout(io.StringIO()):
+            actions = ai.handle(self.newrelic("newrelic-node-refiring.json"), self.gh, "alert", "claude", True, 10, 0,
+                                None, 30, "pc-dae-claude-agent[bot]", ai.timestamp("2026-12-31T21:05:00Z"),
+                                orchestrator_bot="")
+        self.assertEqual([a[0] for a in actions], ["opened"])
 
     def test_reopen_ignores_an_old_diagnosis_and_others_status_comments(self):
         self.reopening(self.newrelic("newrelic-node-firing.json"))

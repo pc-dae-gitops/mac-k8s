@@ -328,6 +328,13 @@ its last good rules when the new ones are invalid.
   alert, and a new alert before a new question.
 - **Alerts take whatever room there is.** There is no limit on alerts but the overall `maxRuns`, 2 by default, and the
   cluster's room.
+- **One run per alert, issue #274.** A flapping alert can open several issues before the agent starts on any. Just
+  before it starts a run on an issue labelled `alertLabel`, the server reads the issue again. When it has closed, as
+  the alert resolved, and another activity for the same alert, the issue body's `<!-- alert-key: ... -->`, has a run
+  going or queued, it doesn't start the run: it drops the activity's events, leaves it idle and records `foldedInto`.
+  It edits its queue notice on the issue, or posts one, as a `folded` notice that links the issue with the run. So a
+  resolved alert still gets one diagnosis, not one per flap. Only the alert workflow's `issues` events are dropped
+  like this: an activity with a comment from a human is always started.
 
 ### Room in the cluster, and CI/CD first
 
