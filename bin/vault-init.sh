@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # Utility for initializing vault
-# Version: 1.0
+# Version: 1.1
 # Author: Paul Carlton (mailto:paul.carlton@dae.mn)
 
 set -euo pipefail
