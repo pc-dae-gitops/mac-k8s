@@ -4,7 +4,7 @@
 # false, for $GITHUB_OUTPUT: arc_runners_chart (local-cluster/apps/arc-runners and
 # resources/cluster-config.yaml), arc_runner_image (images/arc-runner),
 # kind (kind-cluster.sh, the scripts it sources, its configuration and extras, the clean-up scripts registry-gc.sh and
-# mac-cleanup.sh, deploy-apps.sh, aws-creds.sh, runner-prefix.sh and eks-teardown.sh, which runs it, eks-target.sh, sync.sh,
+# mac-cleanup.sh, deploy-apps.sh, aws-creds.sh, runner-prefix.sh and eks-teardown.sh, which runs it, eks-target.sh, sync.sh, vault-init.sh,
 # and bin/test,
 # and the tofu-controller and target Flux files setup.sh renders, resources/tofu-controller-deploy.yaml,
 # resources/target-deploy.yaml and local-cluster/targets/tofu-controller, which bin/test/tofu-controller-deploy-test.sh
@@ -42,7 +42,7 @@
 # arc_runner_build is for the CD workflow, .github/workflows/cd.yaml, which builds and pushes the arc-runner image when
 # images/arc-runner or cd.yaml changes, but not for a change to the CI scripts, which doesn't change the image.
 # Usage: bin/ci-changes.sh <base commit> [<head commit>]
-# Version: 1.24
+# Version: 1.25
 
 set -euo pipefail
 
@@ -67,7 +67,7 @@ function check() {
 
 echo "arc_runners_chart=$(check '^(local-cluster/apps/arc-runners/|resources/cluster-config\.yaml$)')"
 echo "arc_runner_image=$(check '^images/arc-runner/')"
-echo "kind=$(check '^(bin/kind-cluster\.sh|bin/setup\.sh|bin/envs\.sh|bin/lib\.sh|bin/registry-gc\.sh|bin/mac-cleanup\.sh|bin/deploy-apps\.sh|bin/aws-creds\.sh|bin/runner-prefix\.sh|bin/eks-teardown\.sh|bin/eks-target\.sh|bin/sync\.sh|bin/test/|resources/kind|resources/(tofu-controller|target)-deploy\.yaml$|local-cluster/targets/tofu-controller/|local-cluster/core/charts/k8s/kind-storage/files/)')"
+echo "kind=$(check '^(bin/kind-cluster\.sh|bin/setup\.sh|bin/envs\.sh|bin/lib\.sh|bin/registry-gc\.sh|bin/mac-cleanup\.sh|bin/deploy-apps\.sh|bin/aws-creds\.sh|bin/runner-prefix\.sh|bin/eks-teardown\.sh|bin/eks-target\.sh|bin/sync\.sh|bin/vault-init\.sh|bin/test/|resources/kind|resources/(tofu-controller|target)-deploy\.yaml$|local-cluster/targets/tofu-controller/|local-cluster/core/charts/k8s/kind-storage/files/)')"
 echo "workflows=$(check '^(\.github/(workflows/|actions/|actionlint\.yaml$)|bin/ci-runs-on/)')"
 echo "claude_actions=$(check '^(\.github/actions/|\.github/workflows/claude(-agent|-review|-reviewer)?\.yaml$)')"
 echo "ci_scripts=${ci}"

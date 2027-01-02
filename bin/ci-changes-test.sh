@@ -2,7 +2,7 @@
 
 # Tests bin/ci-changes.sh on commits in a scratch git repository, checking its output for each kind of change.
 # Usage: bin/ci-changes-test.sh
-# Version: 1.17
+# Version: 1.18
 
 set -euo pipefail
 
@@ -76,6 +76,11 @@ expect "${base}" "${head}" "$(outputs false false true false false false false f
 base="${head}"
 # sync.sh, which runs setup.sh, and its test, issue #220
 head="$(commit bin/sync.sh)"
+expect "${base}" "${head}" "$(outputs false false true false false false false false)"
+
+base="${head}"
+# vault-init.sh, which setup.sh runs, and its test, pull request #265
+head="$(commit bin/vault-init.sh)"
 expect "${base}" "${head}" "$(outputs false false true false false false false false)"
 
 base="${head}"
