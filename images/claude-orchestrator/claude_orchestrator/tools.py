@@ -1,7 +1,7 @@
 """The orchestration server's tools for the Claude agent, issue #259, served over MCP by mcp_server.py.
 
 Each tool wraps what the server already does, with the same checks: the recovery actions API, the status API, the alert
-context bundle, issue #251, and the daily review's digest, issue #250. This module has no MCP dependency, so the tools
+context bundle, issue #251, the daily review's digest, issue #250, and starting the agent on another issue, issue #267. This module has no MCP dependency, so the tools
 are tested as plain Python: definitions() lists them, with typed input schemas whose enums come from the configuration,
 and call() runs one for the repository the caller's token maps to, returning a JSON object or raising ToolError.
 
@@ -65,6 +65,17 @@ rate limit, has retryAfter: don't hand the problem to a human for that, say what
 the issue. Read any other refusal's message before you try anything else."""
 
 
+START_ISSUE = """\
+Starts the agent on another open issue of this run's repository that has the agent's label and waits on what you \
+were following, e.g. an issue waiting for another's pull request to merge, once the merge job's report says it has. \
+Your comments and label changes don't start another issue's agent, so use this rather than asking a human to mention \
+the agent there. The server posts a notice on that issue quoting your reason and queues it, and the scheduler starts \
+it when there is room, resuming its session. It refuses a pull request, a closed issue, one without the label, one \
+already queued or running, then comment on it instead, without the trigger phrase, and more than 6 starts an hour a \
+repository or one an issue in 30 minutes, status 429 with retryAfter. Say on your own issue which issue you started \
+and why."""
+
+
 class ToolError(Exception):
     """A tool's refusal, returned to the agent as a structured error: the HTTP status the API would answer, its message
     and, for a 429, when to try again."""
@@ -87,8 +98,10 @@ class Tools:
     client, a GitHub client for a repository."""
 
     def __init__(self, config: Config, actions=None, events=None, scheduler=None,
-                 client: Optional[Callable[[str], object]] = None, clock: Callable[[], float] = time.time):
+                 client: Optional[Callable[[str], object]] = None, clock: Callable[[], float] = time.time,
+                 starter=None):
         self.config = config
+        self.starter = starter
         self.actions = actions
         self.events = events
         self.scheduler = scheduler
@@ -132,6 +145,16 @@ class Tools:
                                 "properties": {"number": NUMBER, "repo": {
                                     "type": "string", "pattern": REPO_PATTERN,
                                     "description": "owner/repo, when not this run's repository."}}}})
+        if self.starter is not None:
+            tools.append({"name": "start_issue", "description": START_ISSUE, "inputSchema": {
+                "type": "object", "additionalProperties": False, "required": ["number", "issue", "reason"],
+                "properties": {
+                    "number": NUMBER,
+                    "issue": {"type": "integer", "minimum": 1, "maximum": 9999999999,
+                              "description": "The issue to start the agent on, in this run's repository."},
+                    "reason": {"type": "string", "minLength": 1, "maxLength": 1000,
+                               "description": "Why it can start now, e.g. what merged; the notice on it quotes it."},
+                }}})
         tools.append({"name": "issue_context", "description": (
             "The alert context bundle for an alert issue: the pods involved, their restarts and last termination, the "
             "namespace's or node's recent events, the containers' warning and error log lines, redacted, the Ready "
@@ -185,6 +208,14 @@ class Tools:
         body = {k: arguments.get(k) for k in ("action", "kind", "namespace", "name", "reason")}
         status, answer = self.actions.handle(repository, str(number), json.dumps(body).encode())
         if status != 200:
+            raise ToolError(status, answer.get("message", ""), answer.get("retryAfter"))
+        return answer
+
+    def start_issue(self, repository: Repository, arguments: Dict) -> Dict:
+        number = self._number(arguments)
+        body = {k: arguments.get(k) for k in ("issue", "reason")}
+        status, answer = self.starter.handle(repository, str(number), json.dumps(body).encode())
+        if status not in (200, 202):
             raise ToolError(status, answer.get("message", ""), answer.get("retryAfter"))
         return answer
 

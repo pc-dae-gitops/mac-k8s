@@ -7,7 +7,9 @@
 # pull request, and is the sender's, the issue was opened by the sender, or the sender added a label to it. authorise
 # then checks the sender as it checks the sender of the event itself. A resume event, after a run paused at the
 # scheduler's request, has no comment, only the issue or pull request, and authorise only takes it from the
-# orchestration server's App.
+# orchestration server's App. A start event, issue #267, the server queued when another agent asked it to start this
+# issue, names the server's start notice on the issue: it must be on that issue, an issue, not a pull request, the
+# sender's, and start with the notice's marker, and authorise only takes it from the server's App too.
 #
 # Writes a payload shaped like GitHub's for the event, with the dispatch's repository, and prints event=, action=,
 # number=, sender= and activity= lines, for GITHUB_OUTPUT. Exits 1, saying why on stderr, when the reference doesn't
@@ -43,7 +45,7 @@ sender="$(input sender)"
 activity="$(input activity)"
 
 case "${event}" in
-  issues|issue_comment|pull_request_review|pull_request_review_comment|resume) ;;
+  issues|issue_comment|pull_request_review|pull_request_review_comment|resume|start) ;;
   *) refuse "the event input, '${event}', isn't one the agent handles" ;;
 esac
 [[ "${action}" =~ ^[a-z_]{0,40}$ ]] || refuse "the action input isn't an event's action"
@@ -108,6 +110,16 @@ case "${event}" in
     ;;
   resume)
     jq -n --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{resume: {created_at: $t}}' > "${work}/extra.json"
+    ;;
+  start)
+    [[ "${is_pr}" == false ]] || refuse "#${number} is a pull request, a start event is only for an issue"
+    gh api "repos/${repo}/issues/comments/${object}" > "${work}/object.json" 2> "${work}/err" ||
+      refuse "couldn't read the start notice ${object}: $(head -c 300 "${work}/err")"
+    [[ "$(jq -r '.issue_url' "${work}/object.json")" == */issues/"${number}" ]] ||
+      refuse "the start notice ${object} isn't on #${number}"
+    [[ "$(jq -r '.body' "${work}/object.json")" == "<!-- claude-orchestrator: start -->"* ]] ||
+      refuse "comment ${object} isn't the orchestration server's start notice"
+    jq '{start: {id, html_url, created_at}}' "${work}/object.json" > "${work}/extra.json"
     ;;
 esac
 if [[ "${event}" != issues && "${event}" != resume ]]; then

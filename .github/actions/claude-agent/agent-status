@@ -48,6 +48,8 @@ function trigger() {
       "the issue, opened by @\(.sender.login)"
     elif $event == "resume" then
       "the orchestration server, resuming the work it asked the last run to pause"
+    elif $event == "start" then
+      "[the orchestration server, starting it at another agent'"'"'s request](\(.start.html_url))"
     else
       "a `\($event)` event from @\(.sender.login // "unknown")"
     end' "${event}"
@@ -60,6 +62,7 @@ function trigger_time() {
     elif $event == "pull_request_review" then .review.submitted_at
     elif $event == "issues" and .action == "opened" then .issue.created_at
     elif $event == "resume" then .resume.created_at
+    elif $event == "start" then .start.created_at
     else (.issue // .pull_request).updated_at
     end // empty' "${event}"
 }

@@ -32,7 +32,8 @@ IDENTITY = "claude_orchestrator.repository"
 MAX_BYTES = 64 * 1024
 TIMEOUT = 120
 INSTRUCTIONS = ("The orchestration server that schedules the Claude agent's runs: take recovery actions in the "
-                "cluster, see what other agents are doing, and read the alert context bundle and the daily digest. "
+                "cluster, see what other agents are doing, start the agent on an issue that waits on what you followed, "
+                "and read the alert context bundle and the daily digest. "
                 "Every tool acts for this run's repository.")
 
 

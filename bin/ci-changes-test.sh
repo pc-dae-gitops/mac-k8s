@@ -151,6 +151,11 @@ base="${head}"
 head="$(commit .github/actions/claude-agent/agent-activities)"
 expect "${base}" "${head}" "$(outputs false false false true true false false false false false false false true)"
 
+# Starting another issue's agent, issue #267, which ci-claude-orchestrator.sh tests against the server
+base="${head}"
+head="$(commit .github/actions/claude-agent/start-issue)"
+expect "${base}" "${head}" "$(outputs false false false true true false false false false false false false true)"
+
 # The agent's MCP configuration and the orchestrator's headers helper, issue #259, which ci-claude-orchestrator.sh
 # tests against the server's MCP server
 for file in mcp-config orchestrator-mcp-headers; do

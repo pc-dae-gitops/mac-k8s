@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+
+# Asks the orchestration server to start the agent on another issue of this repository, issue #267, one that waits on
+# what this run was following, e.g. an issue waiting for another's pull request to merge. The agents' App's comments
+# and label changes don't start the agent, except its reports, so without this a human had to mention the agent there.
+# The server checks the issue is open, an issue, not a pull request, has the agent's label and isn't queued or running
+# already, rate-limits it, posts a notice on it quoting the reason, and queues it, see the orchestrator's README,
+# "Starting the agent on another issue". The MCP tool start_issue does the same.
+# usage: start-issue <the issue or pull request you are working on> <issue to start> --reason "<why>"
+#   e.g. start-issue 66 71 --reason "#72 has merged, the chat service #71 waited for it"
+# Prints the server's answer. Exits 0 when it queued the issue, 1 when it was refused or the server couldn't be
+# reached, 2 for a usage error.
+# The server's API: POST <store>/v1/start/<owner>/<repo>/<number> with {"issue", "reason"}, authorised as
+# agent-session's requests are, by the runner's projected ServiceAccount token: CLAUDE_AGENT_SESSION_STORE_URL and
+# CLAUDE_AGENT_SESSION_TOKEN_FILE, which the runner scale set's sessionStore sets. Needs GITHUB_REPOSITORY, curl and jq.
+
+set -euo pipefail
+
+usage='usage: start-issue <number> <issue> --reason "<why>"'
+function usage_error() {
+  echo "start-issue: $*" >&2
+  echo "${usage}" >&2
+  exit 2
+}
+
+[[ $# -ge 2 ]] || usage_error "missing arguments"
+number="$1"
+issue="$2"
+shift 2
+reason=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --reason)
+      [[ $# -ge 2 ]] || usage_error "--reason needs the reason"
+      reason="$2"
+      shift 2
+      ;;
+    *) usage_error "unknown argument $1" ;;
+  esac
+done
+[[ "${number}" =~ ^[1-9][0-9]{0,9}$ ]] || usage_error "${number} isn't an issue or pull request number"
+[[ "${issue}" =~ ^[1-9][0-9]{0,9}$ ]] || usage_error "${issue} isn't an issue number"
+[[ -n "${reason//[[:space:]]/}" ]] || usage_error "--reason is required, the notice on the issue quotes it"
+repository="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is not set}"
+
+url="${CLAUDE_AGENT_SESSION_STORE_URL:-}"
+token_file="${CLAUDE_AGENT_SESSION_TOKEN_FILE:-}"
+if [[ -z "${url}" || ! "${url}" =~ ^https?://[^[:space:]]+$ ]]; then
+  echo "start-issue: this runner has no orchestration server, CLAUDE_AGENT_SESSION_STORE_URL, ask a human to mention the agent on #${issue}" >&2
+  exit 1
+fi
+if [[ -z "${token_file}" || ! -s "${token_file}" ]]; then
+  echo "start-issue: this runner has no token for the orchestration server, CLAUDE_AGENT_SESSION_TOKEN_FILE, ask a human to mention the agent on #${issue}" >&2
+  exit 1
+fi
+
+work="$(mktemp -d)"
+trap 'rm -rf "${work}"' EXIT
+# The token in a header file, not curl's arguments, which other processes can read
+{ printf 'Authorization: Bearer '; tr -d '\r\n' < "${token_file}"; printf '\n'; } > "${work}/auth"
+chmod 600 "${work}/auth"
+jq -n --argjson issue "${issue}" --arg reason "${reason}" '{issue: $issue, reason: $reason}' > "${work}/body.json"
+code="$(curl -sS --max-time 60 -X POST -H "@${work}/auth" -H "Content-Type: application/json" \
+  --data-binary "@${work}/body.json" -o "${work}/answer.json" -w '%{http_code}' \
+  "${url%/}/v1/start/${repository}/${number}" 2> "${work}/curl.err" || true)"
+message="$(jq -r '.message // empty' "${work}/answer.json" 2> /dev/null || true)"
+case "${code}" in
+  200 | 202)
+    echo "${message}"
+    notice="$(jq -r '.notice // empty' "${work}/answer.json" 2> /dev/null || true)"
+    [[ -z "${notice}" ]] || echo "notice: ${notice}"
+    exit 0
+    ;;
+  000)
+    echo "start-issue: the orchestration server didn't answer, $(head -c 200 "${work}/curl.err"), try again later or ask a human to mention the agent on #${issue}" >&2
+    exit 1
+    ;;
+  404)
+    echo "start-issue: refused, 404: ${message:-the server has no start API, it is older than issue #267}" >&2
+    exit 1
+    ;;
+  *)
+    echo "start-issue: refused, ${code}: ${message:-$(head -c 300 "${work}/answer.json" 2> /dev/null)}" >&2
+    exit 1
+    ;;
+esac

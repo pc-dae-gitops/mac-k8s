@@ -23,7 +23,7 @@ on:
   workflow_dispatch:
     inputs:
       event:
-        description: The event's name, issues, issue_comment, pull_request_review, pull_request_review_comment or resume
+        description: The event's name, issues, issue_comment, pull_request_review, pull_request_review_comment, resume or start
         type: string
         required: true
       action:
@@ -35,7 +35,7 @@ on:
         type: string
         required: true
       object-id:
-        description: The comment's or review's ID, 0 for an issues or resume event
+        description: The comment's or review's ID, the server's notice for a start event, 0 for an issues or resume event
         type: string
         default: "0"
       sender:

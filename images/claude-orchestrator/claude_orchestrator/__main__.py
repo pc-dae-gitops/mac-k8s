@@ -27,6 +27,7 @@ from .orchestrator import Orchestrator, State, own_version
 from .review import DailyReview, EventLog, NewRelic, next_time
 from .scheduler import Scheduler, classify
 from .sessions import SessionStore, TokenReviewer, serve
+from .starts import Starter
 from .tools import Tools
 
 log = logging.getLogger("claude_orchestrator")
@@ -110,13 +111,27 @@ def main(argv=None) -> int:
                 mcp_clients[repo.lower()] = GitHub(config.github_api, lambda: auth.token(repo))
             return mcp_clients[repo.lower()]
 
+        # Starting the agent on another issue for an agent, issue #267, with its own GitHub clients too
+        starter = None
+        if auth:
+            start_clients = {}
+
+            def start_client(repo: str) -> GitHub:
+                if repo.lower() not in start_clients:
+                    start_clients[repo.lower()] = GitHub(config.github_api, lambda: auth.token(repo))
+                return start_clients[repo.lower()]
+
+            starter = Starter(config, events, start_client)
+            starter.recorder = recorder
         try:
             mcp = McpServer(Tools(config, actions=actions, events=events, scheduler=scheduler,
-                                  client=mcp_client if auth else None), version=own_version()).start()
+                                  client=mcp_client if auth else None, starter=starter),
+                            version=own_version()).start()
         except Exception:  # noqa: BLE001 - the other APIs still run without it
             log.exception("the MCP server couldn't start, the agent has the scripts", extra={"event": "mcp_failed"})
             mcp = None
-        server = serve(config, store, TokenReviewer(config.session_audience), actions=actions, events=events, mcp=mcp)
+        server = serve(config, store, TokenReviewer(config.session_audience), actions=actions, events=events, mcp=mcp,
+                       starter=starter)
         threading.Thread(target=server.serve_forever, name="session-store", daemon=True).start()
         log.info("session store listening on :%s", config.listen_port)
     if (not app_id or not key) and token and args.once and config.dry_run:

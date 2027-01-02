@@ -593,6 +593,19 @@ jq -n '{action: "submitted", review: {user: {login: "human"}, state: "commented"
     submitted_at: "2026-12-17T10:06:00Z"}, pull_request: {number: 60}, sender: {login: "human"}}' > "${work}/review.json"
 GITHUB_EVENT_NAME=pull_request_review GITHUB_EVENT_PATH="${work}/review.json" "${STATUS}" covered > /dev/null &&
     fail "agent-status: covered said a review after the earlier run's check was handled"
+# Issue #267: a run the server started at another agent's request links the server's notice, and counts from its time
+jq -n '{action: "", sender: {login: "orch[bot]"}, issue: {number: 60}, start: {id: 104,
+    html_url: "https://example.com/notice/104", created_at: "2026-12-17T10:06:00Z"}}' > "${work}/start.json"
+reset_stub
+echo '{"id": 99}' > "${STUB}/api"
+CLAUDE_AGENT_EVENT_NAME=start CLAUDE_AGENT_EVENT_PATH="${work}/start.json" "${STATUS}" start > /dev/null ||
+    fail "agent-status: start failed for a start event"
+grep -qF "another agent's request](https://example.com/notice/104)" "${CLAUDE_AGENT_STATE_DIR}/status-start.md" ||
+    fail "agent-status: a started run's status comment doesn't link the server's notice"
+reset_stub
+status_comments 2026-12-17T10:05:00Z
+CLAUDE_AGENT_EVENT_NAME=start CLAUDE_AGENT_EVENT_PATH="${work}/start.json" "${STATUS}" covered > /dev/null &&
+    fail "agent-status: covered said a start after the earlier run's check was handled"
 rc=0; "${STATUS}" bogus 2> /dev/null || rc=$?
 [[ "${rc}" -eq 2 ]] || fail "agent-status: exit ${rc} for an unknown command, not 2"
 
@@ -1039,6 +1052,10 @@ orch[bot]|issues|labeled|agent[bot]||An alert|false|claude
 orch[bot]|resume||orch[bot]|||true
 orch[bot]|resume||agent[bot]|||false
 orch[bot]|resume||human|write||false
+orch[bot]|start||orch[bot]|||true
+orch[bot]|start||agent[bot]|||false
+orch[bot]|start||human|write||false
+human|start||orch[bot]|write||true
 orch[bot]|missing||human|write||false
 CASES
     # The alert queue, issue #173: alert-slot runs on the general runners before the agent job takes a Claude runner,
@@ -1123,7 +1140,7 @@ if command -v yq > /dev/null; then
             TRIGGER=@claude LABEL=claude BRANCH_PREFIX=claude/ MAX_TURNS=10 ISSUE_NUMBER=7 NUMBER=7 ISSUE_TITLE="Bug" \
             ISSUE_LABELS="$4" COMMENT_BODY="$5" COMMENT_URL=https://example/c SENDER="$3" AGENT_BOT="agent[bot]" \
             ISSUE_IS_PR=false ORCHESTRATOR_BOT="orch[bot]" DISPATCHED=true ACTIVITY="example/repository#7" \
-            LABEL_NAME="${6:-}" START_LABEL=alert-start bash "${work}/args.sh" > /dev/null || return 1
+            LABEL_NAME="${6:-}" START_LABEL=alert-start START_URL="${START_URL:-}" bash "${work}/args.sh" > /dev/null || return 1
         sed -n '/^prompt<<CLAUDE_AGENT_EOF$/,/^CLAUDE_AGENT_EOF$/p' "${work}/args.out" | sed '1d;$d'
     }
     got="$(dispatched_prompt issue_comment created human '' '@claude please look')"
@@ -1135,6 +1152,10 @@ if command -v yq > /dev/null; then
     got="$(dispatched_prompt resume '' 'orch[bot]' claude '')"
     [[ "${got}" == "The orchestration server asked your last run on #7"*"carry on"* ]] ||
         fail "action.yml: a resumed run doesn't get the resume prompt: ${got}"
+    # Issue #267: a run another agent asked the server to start links the server's notice
+    got="$(START_URL=https://example/notice dispatched_prompt start '' 'orch[bot]' claude '')"
+    [[ "${got}" == "The agent working on another issue in example/repository asked the orchestration server to start you on issue #7"*"https://example/notice"*"claude/issue-7-"*"started this run from its queue"* ]] ||
+        fail "action.yml: a started run doesn't get the start prompt with the notice's link: ${got}"
     got="$(dispatched_prompt issue_comment created 'orch[bot]' '' $'<!-- claude-orchestrator: nudge c-1 -->\n@claude, x')"
     [[ "${got}" == "The orchestration server, which watches"*"started this run from its queue"* ]] ||
         fail "action.yml: a dispatched nudge doesn't get the nudge prompt and the queue's note: ${got}"
@@ -1193,6 +1214,22 @@ dispatched issues opened 7 0 mallory > /dev/null && fail "dispatched-event: took
 dispatched resume '' 7 0 'orch[bot]' > /dev/null || fail "dispatched-event: refused a resume"
 [[ "$(jq -r '.resume.created_at != null and .sender.type == "Bot"' "${work}/payload.json")" == true ]] ||
     fail "dispatched-event: a resume has no time, or its sender isn't a bot"
+# Issue #267: a start event names the server's start notice on the issue
+printf '%s\n' '{"id": 104, "user": {"login": "orch[bot]"}, "body": "<!-- claude-orchestrator: start -->\nstarted", "created_at": "2027-01-02T12:00:00Z", "html_url": "https://github.com/example/repository/issues/7#issuecomment-104", "issue_url": "https://api/repos/example/repository/issues/7"}' > "${d}/repos_example_repository_issues_comments_104.json"
+printf '%s\n' '{"id": 105, "user": {"login": "orch[bot]"}, "body": "<!-- claude-orchestrator: queue -->\nqueued", "issue_url": "https://api/repos/example/repository/issues/7"}' > "${d}/repos_example_repository_issues_comments_105.json"
+printf '%s\n' '{"id": 106, "user": {"login": "mallory"}, "body": "<!-- claude-orchestrator: start -->\nstarted", "issue_url": "https://api/repos/example/repository/issues/7"}' > "${d}/repos_example_repository_issues_comments_106.json"
+printf '%s\n' '{"id": 107, "user": {"login": "orch[bot]"}, "body": "<!-- claude-orchestrator: start -->\nstarted", "issue_url": "https://api/repos/example/repository/issues/9"}' > "${d}/repos_example_repository_issues_comments_107.json"
+out="$(dispatched start '' 7 104 'orch[bot]')" || fail "dispatched-event: refused a start: $(cat "${work}/derr")"
+[[ "${out}" == *"event=start"*"number=7"* &&
+    "$(jq -r '[.start.created_at, .start.html_url, .sender.type, (.issue.number | tostring)] | join("|")' "${work}/payload.json")" == "2027-01-02T12:00:00Z|https://github.com/example/repository/issues/7#issuecomment-104|Bot|7" ]] ||
+    fail "dispatched-event: a start's payload has no notice, time or issue: ${out}"
+dispatched start '' 7 105 'orch[bot]' > /dev/null && fail "dispatched-event: took a start whose comment isn't a start notice"
+dispatched start '' 7 106 'orch[bot]' > /dev/null && fail "dispatched-event: took a start notice that isn't the sender's"
+# A start notice a human posted, with the human as the sender, gets through here, authorise only takes a start from the
+# server's App, see its cases
+dispatched start '' 7 102 'orch[bot]' > /dev/null && fail "dispatched-event: took a start notice on another issue"
+dispatched start '' 9 107 'orch[bot]' > /dev/null && fail "dispatched-event: took a start for a pull request"
+dispatched start '' 7 0 'orch[bot]' > /dev/null && fail "dispatched-event: took a start without its notice"
 dispatched push '' 7 0 human > /dev/null && fail "dispatched-event: took an event the agent doesn't handle"
 dispatched issue_comment created '7; rm -rf' 101 human > /dev/null && fail "dispatched-event: took a number that isn't one"
 dispatched issue_comment created 7 101 'not a login' > /dev/null && fail "dispatched-event: took a sender that isn't a login"
