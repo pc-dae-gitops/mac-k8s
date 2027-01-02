@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 
-# Checks the Claude actions' scripts, .github/actions/*/: shellcheck on every bash script, then tests the Claude
+# Checks the Claude actions' scripts, .github/actions/*/: shellcheck on every bash script and on every bash step inline
+# in their action.yml files, at warning severity, e.g. a variable a step reads that nothing sets, then tests the Claude
 # agent's scripts with a stub gh, which logs its calls and answers from files: raise-issue, which labels the issues it
 # raises with the agent's label and records the issue they were raised from, report-origin, which reports an issue's
 # outcome there, wait-pr-checks, which waits for the approved commit's workflow runs before the merge job merges, and
@@ -58,6 +59,36 @@ function fail() {
 echo "--- shellcheck"
 mapfile -t scripts < <(grep -rlE '^#!/usr/bin/env bash' "${ACTIONS}")
 shellcheck "${scripts[@]}" || fail "shellcheck"
+
+# The bash steps inline in the actions' action.yml files, which actionlint doesn't check, as it only reads workflows.
+# Each step's run is written to its own script, with ${{ ... }} expressions replaced by a placeholder, and shellchecked
+# at warning severity, so e.g. a variable the step reads but nothing sets, SC2154, fails here rather than in a run: a
+# step read ${event_name}, which nothing set, so runs the orchestration server dispatched lost their issue number
+echo "--- shellcheck the actions' bash steps"
+if ! command -v yq > /dev/null; then
+    fail "action steps: yq isn't installed, can't check them"
+else
+    mkdir -p "${work}/steps"
+    for action in "${ACTIONS}"/*/action.yml; do
+        name="$(basename "$(dirname "${action}")")"
+        count="$(yq '.runs.steps | length' "${action}")"
+        for ((i = 0; i < count; i++)); do
+            [[ "$(yq ".runs.steps[${i}].shell // \"\"" "${action}")" == "bash" ]] || continue
+            run="$(yq ".runs.steps[${i}].run // \"\"" "${action}")"
+            [[ -n "${run}" ]] || continue
+            step="$(yq ".runs.steps[${i}].id // .runs.steps[${i}].name // \"step-${i}\"" "${action}" |
+                tr -c 'A-Za-z0-9\n' '-')"
+            { echo '#!/usr/bin/env bash'; sed -E 's/\$\{\{[^}]*\}\}/EXPR/g' <<< "${run}"; } \
+                > "${work}/steps/${name}--${i}-${step}.sh"
+        done
+    done
+    mapfile -t steps < <(find "${work}/steps" -name '*.sh' | sort)
+    if [[ "${#steps[@]}" -eq 0 ]]; then
+        fail "action steps: found no bash steps in ${ACTIONS}/*/action.yml"
+    else
+        shellcheck -S warning "${steps[@]}" || fail "shellcheck of the actions' bash steps, named <action>--<index>-<id>"
+    fi
+fi
 
 # A stub gh: logs each call and its stdin to $STUB/log, answers from $STUB/<subcommand>_<subcommand> files
 mkdir -p "${work}/bin"
