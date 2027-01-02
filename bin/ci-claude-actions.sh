@@ -1215,10 +1215,10 @@ dispatched resume '' 7 0 'orch[bot]' > /dev/null || fail "dispatched-event: refu
 [[ "$(jq -r '.resume.created_at != null and .sender.type == "Bot"' "${work}/payload.json")" == true ]] ||
     fail "dispatched-event: a resume has no time, or its sender isn't a bot"
 # Issue #267: a start event names the server's start notice on the issue
-echo '{"id": 104, "user": {"login": "orch[bot]"}, "body": "<!-- claude-orchestrator: start -->\nstarted", "created_at": "2027-01-02T12:00:00Z", "html_url": "https://github.com/example/repository/issues/7#issuecomment-104", "issue_url": "https://api/repos/example/repository/issues/7"}' > "${d}/repos_example_repository_issues_comments_104.json"
-echo '{"id": 105, "user": {"login": "orch[bot]"}, "body": "<!-- claude-orchestrator: queue -->\nqueued", "issue_url": "https://api/repos/example/repository/issues/7"}' > "${d}/repos_example_repository_issues_comments_105.json"
-echo '{"id": 106, "user": {"login": "mallory"}, "body": "<!-- claude-orchestrator: start -->\nstarted", "issue_url": "https://api/repos/example/repository/issues/7"}' > "${d}/repos_example_repository_issues_comments_106.json"
-echo '{"id": 107, "user": {"login": "orch[bot]"}, "body": "<!-- claude-orchestrator: start -->\nstarted", "issue_url": "https://api/repos/example/repository/issues/9"}' > "${d}/repos_example_repository_issues_comments_107.json"
+printf '%s\n' '{"id": 104, "user": {"login": "orch[bot]"}, "body": "<!-- claude-orchestrator: start -->\nstarted", "created_at": "2027-01-02T12:00:00Z", "html_url": "https://github.com/example/repository/issues/7#issuecomment-104", "issue_url": "https://api/repos/example/repository/issues/7"}' > "${d}/repos_example_repository_issues_comments_104.json"
+printf '%s\n' '{"id": 105, "user": {"login": "orch[bot]"}, "body": "<!-- claude-orchestrator: queue -->\nqueued", "issue_url": "https://api/repos/example/repository/issues/7"}' > "${d}/repos_example_repository_issues_comments_105.json"
+printf '%s\n' '{"id": 106, "user": {"login": "mallory"}, "body": "<!-- claude-orchestrator: start -->\nstarted", "issue_url": "https://api/repos/example/repository/issues/7"}' > "${d}/repos_example_repository_issues_comments_106.json"
+printf '%s\n' '{"id": 107, "user": {"login": "orch[bot]"}, "body": "<!-- claude-orchestrator: start -->\nstarted", "issue_url": "https://api/repos/example/repository/issues/9"}' > "${d}/repos_example_repository_issues_comments_107.json"
 out="$(dispatched start '' 7 104 'orch[bot]')" || fail "dispatched-event: refused a start: $(cat "${work}/derr")"
 [[ "${out}" == *"event=start"*"number=7"* &&
     "$(jq -r '[.start.created_at, .start.html_url, .sender.type, (.issue.number | tostring)] | join("|")' "${work}/payload.json")" == "2027-01-02T12:00:00Z|https://github.com/example/repository/issues/7#issuecomment-104|Bot|7" ]] ||
