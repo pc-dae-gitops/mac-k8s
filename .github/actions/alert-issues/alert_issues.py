@@ -135,6 +135,8 @@ Environment:
                      less than this many minutes ago and the agent is on it, 0 to always open a new issue
   AGENT_BOT          handle's, the agent's login, whose status comments say its run on an issue is going or finished,
                      default pc-dae-claude-agent[bot]
+  ORCHESTRATOR_BOT   handle's, the orchestration server's login, whose queue comment says it has queued an agent run
+                     on an issue, default pc-dae-claude-orchestrator[bot], empty to not count it
 """
 
 import datetime
@@ -186,6 +188,11 @@ FIRING_AGAIN_HEADING = "Firing again."
 STATUS_MARKER = "<!-- claude-agent-status"
 # An agent run whose status comment has no handled-through is counted as going for this long after it started
 RUN_HOURS = 3
+# The orchestration server's comment on an issue it has queued an agent run for, which it edits when the run starts,
+# from its App, and how long after it was posted a run it queued is counted as still to come, issue #274
+QUEUE_MARKER = "<!-- claude-orchestrator: queue -->"
+ORCHESTRATOR_BOT = "pc-dae-claude-orchestrator[bot]"
+QUEUE_HOURS = 24
 # Flux reasons that mean an object it reported an error for has recovered
 FLUX_RECOVERED = re.compile(r"(Succeeded|Ready)$")
 # The message of the event kustomize-controller sends when a health check passes after failing, its reason is Progressing
@@ -587,22 +594,33 @@ def still_firing(gh, number, alert):
     return "commented"
 
 
-def agent_on_it(gh, number, agent_bot, now, minutes):
+def agent_on_it(gh, number, agent_bot, now, minutes, orchestrator_bot=ORCHESTRATOR_BOT):
     """Whether the agent is on the issue: its run's status comment says the run is going, started less than RUN_HOURS
-    ago, or finished less than minutes ago. Returns (on it, why)."""
+    ago, or finished less than minutes ago, or the orchestration server's queue comment, less than QUEUE_HOURS old
+    and with no status comment after it, says it has queued a run for it, issue #274. Returns (on it, why)."""
+    queued = None
     for c in gh.paged(f"/issues/{number}/comments?per_page=100"):
         body = c.get("body") or ""
-        if (c.get("user") or {}).get("login") != agent_bot or not body.startswith(STATUS_MARKER):
+        login = (c.get("user") or {}).get("login")
+        if orchestrator_bot and login == orchestrator_bot and body.startswith(QUEUE_MARKER):
+            queued = c
             continue
+        if login != agent_bot or not body.startswith(STATUS_MARKER):
+            continue
+        if queued is not None and timestamp(c.get("created_at")) >= timestamp(queued.get("created_at")):
+            # The queued run started, its status comment says whether it is going
+            queued = None
         if "handled-through=" not in body.split("\n", 1)[0]:
             if now - timestamp(c.get("created_at")) < datetime.timedelta(hours=RUN_HOURS):
                 return True, "its run is going"
         elif now - timestamp(c.get("updated_at") or c.get("created_at")) < datetime.timedelta(minutes=minutes):
             return True, f"its run finished less than {minutes} minutes ago"
-    return False, f"no agent run on it is going or finished less than {minutes} minutes ago"
+    if queued is not None and now - timestamp(queued.get("created_at")) < datetime.timedelta(hours=QUEUE_HOURS):
+        return True, "the orchestration server has queued a run for it"
+    return False, f"no agent run on it is queued, going or finished less than {minutes} minutes ago"
 
 
-def reopenable(gh, issue, agent_bot, now, minutes):
+def reopenable(gh, issue, agent_bot, now, minutes, orchestrator_bot=ORCHESTRATOR_BOT):
     """Whether a closed issue for the alert can be reopened rather than opening a new one: it closed less than minutes
     ago, and the agent is on it. Returns (reopenable, why)."""
     if minutes <= 0 or issue is None:
@@ -610,7 +628,7 @@ def reopenable(gh, issue, agent_bot, now, minutes):
     closed_at = issue.get("closed_at")
     if not closed_at or now - timestamp(closed_at) >= datetime.timedelta(minutes=minutes):
         return False, f"#{issue['number']} closed {minutes} or more minutes ago"
-    return agent_on_it(gh, issue["number"], agent_bot, now, minutes)
+    return agent_on_it(gh, issue["number"], agent_bot, now, minutes, orchestrator_bot)
 
 
 def firing_again_body(alert, first, count, last, previous):
@@ -707,7 +725,7 @@ def resolve_issue(gh, issue, agent_label, close_on_resolve, word, details, comme
 
 
 def handle(event, gh, alert_label, agent_label, close_on_resolve, max_open=10, grace_minutes=0, state=None,
-           reopen_minutes=0, agent_bot="pc-dae-claude-agent[bot]", now=None):
+           reopen_minutes=0, agent_bot="pc-dae-claude-agent[bot]", now=None, orchestrator_bot=ORCHESTRATOR_BOT):
     """Raises, updates and closes the event's alerts' issues. state holds the Flux grace period records, it is
     changed in place. An issue for the same alert that closed less than reopen_minutes ago, which the agent is on, is
     reopened rather than a new one opened, even when max_open issues are open, as reopening doesn't start the agent."""
@@ -734,7 +752,7 @@ def handle(event, gh, alert_label, agent_label, close_on_resolve, max_open=10, g
                 closed_list = gh.issues("closed", alert_label)
                 closed, closed_keys = by_fingerprint(closed_list), by_key(closed_list)
             before = closed_keys.get(alert.key) or closed.get(alert.fingerprint)
-            ok, why = reopenable(gh, before, agent_bot, now, reopen_minutes)
+            ok, why = reopenable(gh, before, agent_bot, now, reopen_minutes, orchestrator_bot)
             if ok:
                 if state is not None:
                     state.pop(alert.fingerprint, None)
@@ -1300,6 +1318,7 @@ def main(argv):
             state,
             reopen_minutes,
             os.environ.get("AGENT_BOT") or "pc-dae-claude-agent[bot]",
+            orchestrator_bot=os.environ.get("ORCHESTRATOR_BOT", ORCHESTRATOR_BOT),
         )
         # Only with a STATE_FILE is the record kept between runs
         due = queue_due(actions, state if state_file else None, queue_minutes, now)

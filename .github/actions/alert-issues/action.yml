@@ -54,6 +54,13 @@ inputs:
       working on it
     required: false
     default: pc-dae-claude-agent[bot]
+  orchestrator-bot:
+    description: >-
+      handle's, the orchestration server's login, whose queue comment on an issue says it has queued an agent run for
+      it, so an alert firing again soon after that issue closed reopens it, as for a run that is going, issue #274.
+      Empty to count only the agent's status comments
+    required: false
+    default: pc-dae-claude-orchestrator[bot]
   app-id:
     description: The Claude agent GitHub App's ID
     required: true
@@ -200,6 +207,7 @@ runs:
         REOPEN_MINUTES: ${{ inputs.reopen-minutes }}
         QUEUE_INTERVAL_MINUTES: ${{ inputs.queue-interval-minutes }}
         AGENT_BOT: ${{ inputs.agent-bot }}
+        ORCHESTRATOR_BOT: ${{ inputs.orchestrator-bot }}
       run: python3 -I "${GITHUB_ACTION_PATH}/alert_issues.py" handle
 
     - name: Save the Flux object's grace period record

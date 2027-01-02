@@ -535,3 +535,87 @@ def test_its_comments_never_start_the_agent(env):
     scheduler, *_ = env
     assert "@claude" not in scheduler.safe("ask @claude")
     assert ORCHESTRATOR.endswith("[bot]")
+
+
+# --- one run per alert, issue #274
+
+
+def alert_issue(fake, number, state="closed", key="key-0123456789abcdef"):
+    fake.on("GET", f"/repos/{REPO}/issues/{number}", {
+        "number": number, "state": state, "title": "Alert KubeNodeMemoryHigh", "labels": [{"name": "alert"}],
+        "user": {"login": AGENT}, "body": f"An alert\n<!-- alert-fingerprint: f{number} -->\n<!-- alert-key: {key} -->"})
+
+
+def alert_queued(activities, number, key="key-0123456789abcdef", since=NOW - 600, events=None):
+    k = queued(activities, number, events or [ev(f"issues:{number}", number, sender=AGENT, name="issues")],
+               labels=["alert", "claude"], since=since)
+    activities.activities[k]["alertKey"] = key
+    return k
+
+
+def test_two_queued_runs_for_the_same_alert_both_closed_lead_to_one_run(env):
+    scheduler, activities, fake, *_ = env
+    scheduler.capacity_reader = None
+    first = alert_queued(activities, 596, since=NOW - 900)
+    second = alert_queued(activities, 597, since=NOW - 600)
+    alert_issue(fake, 596)
+    alert_issue(fake, 597)
+    fake.on("POST", f"/repos/{REPO}/actions/workflows/claude.yaml/dispatches", {"workflow_run_id": 3})
+    scheduler.tick()
+    scheduler.tick()
+    assert [d["number"] for d in dispatches(fake)] == ["597"]
+    a = activities.activities[first]
+    assert a["state"] == IDLE and a["events"] == [] and a["foldedInto"] == second
+    assert activities.activities[second]["state"] == DISPATCHED
+    said = [c for c in fake.comments() if c.startswith("<!-- claude-orchestrator: folded -->")]
+    assert len(said) == 1 and "#597" in said[0] and "key-0123456789abcdef" in said[0]
+
+
+def test_a_closed_alert_issue_folds_into_a_run_going_for_the_same_alert(env):
+    scheduler, activities, fake, *_ = env
+    scheduler.capacity_reader = None
+    going = alert_queued(activities, 596)
+    activities.activities[going].update(state=RUNNING, runs=[{"id": 3, "dispatchedAt": NOW - 60, "event": "x"}])
+    fake.on("GET", f"/repos/{REPO}/actions/runs/3", {"id": 3, "status": "in_progress"})
+    later = alert_queued(activities, 598)
+    activities.activities[later]["notice"] = {"id": 55, "number": 598, "text": "queued"}
+    alert_issue(fake, 598)
+    scheduler.tick()
+    assert dispatches(fake) == []
+    assert activities.activities[later]["state"] == IDLE and "notice" not in activities.activities[later]
+    # Its queue notice is edited, so the alert workflow no longer counts a run as queued on it
+    edits = [(p, b["body"]) for m, p, b in fake.writes() if m == "PATCH"]
+    assert edits == [(f"/repos/{REPO}/issues/comments/55", edits[0][1])]
+    assert edits[0][1].startswith("<!-- claude-orchestrator: folded -->") and "its run is going" in edits[0][1]
+
+
+@pytest.mark.parametrize("case", ["open", "other key", "alone", "human comment", "not an alert"])
+def test_an_alert_run_is_started_when_it_shouldnt_fold(env, case):
+    scheduler, activities, fake, *_ = env
+    scheduler.capacity_reader = None
+    alert_queued(activities, 596, key="key-aaaaaaaaaaaaaaaa" if case == "other key" else "key-0123456789abcdef",
+                 since=NOW - 60)
+    scheduler.rules["maxRuns"] = 1
+    events = [ev("issue_comment:11", 598)] if case == "human comment" else None
+    k = alert_queued(activities, 598, since=NOW - 900, events=events)
+    if case == "alone":
+        del activities.activities[f"{REPO}#596"]
+    if case == "not an alert":
+        activities.activities[k]["labels"] = ["claude"]
+        scheduler.rules["maxRuns"] = 2
+    alert_issue(fake, 598, state="open" if case == "open" else "closed")
+    fake.on("POST", f"/repos/{REPO}/actions/workflows/claude.yaml/dispatches", {"workflow_run_id": 3})
+    scheduler.tick()
+    assert "598" in [d["number"] for d in dispatches(fake)]
+    assert activities.activities[k].get("foldedInto") is None
+    assert not [c for c in fake.comments() if "folded" in c]
+
+
+def test_enrich_records_the_alert_key(env):
+    scheduler, activities, fake, *_ = env
+    scheduler.rules["maxRuns"] = 0
+    scheduler.capacity_reader = None
+    activities.add(REPO, 600, ev("issues:600", 600, sender=AGENT, name="issues"))
+    alert_issue(fake, 600, state="open")
+    scheduler.tick()
+    assert activities.activities[f"{REPO}#600"]["alertKey"] == "key-0123456789abcdef"
