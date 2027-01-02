@@ -3,9 +3,10 @@ APIs and the scheduler that starts the agent's runs, issue #204, and the poll lo
 
 usage: python -m claude_orchestrator [--config <file>] [--once]
 Environment: GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY, the orchestrator GitHub App's, from its Secret, and, for the
-daily review's observability sweep, issue #250, NEW_RELIC_API_KEY, a read-only user's key, optional. Without them only
-the session store runs, the poll loop logs that it can't start. For a dry run from a laptop, --once --dry-run with a
-GITHUB_TOKEN that can read the repositories polls once with it, e.g. GITHUB_TOKEN="$(gh auth token)".
+daily review's observability sweep, issue #250, NEW_RELIC_API_KEY_FILE, the path of a file holding a read-only user's
+key, read at each review, or NEW_RELIC_API_KEY, optional. Without the App's credentials only the session store runs, the
+poll loop logs that it can't start. For a dry run from a laptop, --once --dry-run with a GITHUB_TOKEN that can read the
+repositories polls once with it, e.g. GITHUB_TOKEN="$(gh auth token)".
 """
 
 import argparse
@@ -24,7 +25,7 @@ from .github import AppAuth, GitHub
 from .kube import Kube, own_namespace
 from .mcp_server import McpServer
 from .orchestrator import Orchestrator, State, own_version
-from .review import DailyReview, EventLog, NewRelic, next_time
+from .review import DailyReview, EventLog, NewRelic, next_time, read_key
 from .scheduler import Scheduler, classify
 from .sessions import SessionStore, TokenReviewer, serve
 from .starts import Starter
@@ -169,9 +170,13 @@ def main(argv=None) -> int:
             a = activities.get(repo, number)
             return classify(scheduler.rules, a)["name"] if a and a.get("enriched") else "unknown"
 
-        key = os.environ.get("NEW_RELIC_API_KEY", "").strip()
-        newrelic = NewRelic(int(review_settings.newrelic_account), review_settings.newrelic_region, key) \
-            if key and review_settings.newrelic_account and review_settings.newrelic_cluster else None
+        key_file = os.environ.get("NEW_RELIC_API_KEY_FILE", "").strip()
+
+        def newrelic():
+            # Read at each review, so a Secret synced after the server started is used, issue #250
+            key = read_key(key_file)
+            return NewRelic(int(review_settings.newrelic_account), review_settings.newrelic_region, key) \
+                if key and review_settings.newrelic_account and review_settings.newrelic_cluster else None
         # Its own GitHub clients, it runs in its own thread
         review_clients = {}
 
@@ -186,7 +191,8 @@ def main(argv=None) -> int:
         log.info("daily review on, next at %s, %s, observability sweep %s", next_time(time.time(), review_settings.time),
                  "a dry run" if review.dry_run else f"opening its issue on "
                  f"{review_settings.repo or config.repositories[0].repo}",
-                 "on" if newrelic else "off, it needs NEW_RELIC_API_KEY and dailyReview.newRelic's accountId and cluster")
+                 "on" if newrelic() else "off for now, it needs a key, in NEW_RELIC_API_KEY_FILE's file or "
+                 "NEW_RELIC_API_KEY, and dailyReview.newRelic's accountId and cluster, and checks again at each review")
         threading.Thread(target=review.loop, args=(stop,), name="daily-review", daemon=True).start()
     if not args.once:
         log.info("scheduler %s, events API on for %s", "starting the agent's runs" if scheduler.dispatching() else

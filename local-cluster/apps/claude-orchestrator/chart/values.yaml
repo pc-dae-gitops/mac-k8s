@@ -20,7 +20,9 @@ imagePullSecretName: ""
 githubAppSecret: claude-orchestrator-github-app
 
 # Optional: a Secret holding a read-only New Relic user's API key, for the daily review's observability sweep, issue
-# #250, as the server's NEW_RELIC_API_KEY. Without it, or with name "", the sweep doesn't run
+# #250. It is mounted at /etc/claude-orchestrator-newrelic, not passed as an environment variable, and read at each
+# review, so a Secret that syncs after the pod started is used without a restart. Without it, or with name "", the
+# sweep doesn't run
 newRelicApiKeySecret:
   name: ""
   key: new_relic_api_key

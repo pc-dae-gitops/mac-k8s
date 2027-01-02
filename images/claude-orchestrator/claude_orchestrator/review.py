@@ -475,6 +475,19 @@ NERDGRAPH = ("query($account: Int!, $nrql: Nrql!) { actor { account(id: $account
              "{ results } } } }")
 
 
+def read_key(path: str = "", env: str = "NEW_RELIC_API_KEY") -> str:
+    """The New Relic key: the file at path, a mounted Secret the kubelet updates, else the environment variable."""
+    if path:
+        try:
+            with open(path, encoding="utf-8") as f:
+                key = f.read().strip()
+            if key:
+                return key
+        except OSError:
+            pass
+    return os.environ.get(env, "").strip()
+
+
 def urllib_post(url: str, headers: Dict[str, str], body: bytes) -> Tuple[int, bytes]:
     request = urllib.request.Request(url, data=body, method="POST", headers=headers)
     try:
@@ -737,13 +750,15 @@ class DailyReview:
 
     def __init__(self, config, client: Optional[Callable[[str], GitHub]], sessions_dir: str,
                  classify: Callable[[str, int], str] = lambda repo, number: "unknown",
-                 newrelic: Optional[NewRelic] = None, clock: Callable[[], float] = time.time,
+                 newrelic=None, clock: Callable[[], float] = time.time,
                  events: Optional[EventLog] = None):
         self.config = config
         self.settings = config.daily_review
         self.client = client
         self.sessions_dir = sessions_dir
         self.classify = classify
+        # A NewRelic client, or a function that makes one, or None, at each review, so a key that arrives after the
+        # server started, e.g. a Secret synced later into its mounted file, is used without a restart
         self.newrelic = newrelic
         self.clock = clock
         self.directory = os.path.join(config.data_dir, "daily-review")
@@ -753,6 +768,18 @@ class DailyReview:
     @property
     def dry_run(self) -> bool:
         return bool(self.settings.dry_run or self.config.dry_run)
+
+    def newrelic_client(self) -> Optional[NewRelic]:
+        if self.newrelic is None or isinstance(self.newrelic, NewRelic):
+            return self.newrelic
+        try:
+            client = self.newrelic()
+        except Exception as e:  # noqa: BLE001 - the sweep is optional, the rest of the review still runs
+            log.warning("daily review: couldn't set up the New Relic client, no observability sweep: %s", e)
+            return None
+        if client is None:
+            log.info("daily review: no New Relic key or account, no observability sweep")
+        return client
 
     # --- when
 
@@ -832,7 +859,7 @@ class DailyReview:
             "until": utc(until).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "agent": agent_activity(self.sessions_dir, since, until, self.classify),
             "orchestrator": orchestrator_events(self.events.read(since, until)),
-            "observability": observability(self.newrelic, self.settings.newrelic_cluster),
+            "observability": observability(self.newrelic_client(), self.settings.newrelic_cluster),
         }
         digest["changes"] = compare(digest, self.previous(date))
         return digest

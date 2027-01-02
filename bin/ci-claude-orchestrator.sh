@@ -19,8 +19,8 @@
 # cpuCalmSeconds and agentCpu, stay out of the default rules and load when set, issue #260, and runs
 # bin/test/claude-orchestrator-admission-test.sh, which checks the RBAC and admission policy against a real API server.
 # Checks the daily review, issue #250: config.dailyReview is left out of config.json while it is off, the server loads
-# it when it is on, its scheduler class is below issue, and newRelicApiKeySecret gives the server an optional
-# NEW_RELIC_API_KEY.
+# it when it is on, its scheduler class is below issue, and newRelicApiKeySecret mounts the key's Secret as an optional
+# volume, not subPath, whose file NEW_RELIC_API_KEY_FILE names, so a Secret synced after the pod started is used.
 # Checks the image's version, images/claude-orchestrator/VERSION, is the
 # chart's appVersion, and, given a base commit, that a change to the image raises it, with bin/ci-arc-runner-version.sh,
 # and that the chart's default imageTag is latest, which the configuration repositories override, issue #153.
@@ -28,7 +28,7 @@
 # Usage: bin/ci-claude-orchestrator.sh [<base commit> [<head commit>]]
 # Checks the self rollout check's settings reach the server, and its Role only gets the server's own HelmRelease,
 # issue #253. Runs the agent's start-issue, and the MCP server's start_issue, against the server's start API, issue #267.
-# Version: 1.15
+# Version: 1.16
 
 set -euo pipefail
 
@@ -345,8 +345,10 @@ echo "--- the daily review in the chart, issue #250"
 [[ "$(yq 'select(.kind == "ConfigMap" and .metadata.name == "claude-orchestrator") | .data["config.json"]' \
     "${work}/default.yaml" | jq 'has("dailyReview")')" == false ]] ||
     fail "config.json has dailyReview while config.dailyReview.enabled is false"
-grep -qx NEW_RELIC_API_KEY <<< "$(yq 'select(.kind == "StatefulSet") | .spec.template.spec.containers[0].env[].name' \
-    "${work}/default.yaml")" && fail "the server gets NEW_RELIC_API_KEY without newRelicApiKeySecret.name"
+grep -q NEW_RELIC_API_KEY <<< "$(yq 'select(.kind == "StatefulSet") | .spec.template.spec.containers[0].env[].name' \
+    "${work}/default.yaml")" && fail "the server gets a New Relic key without newRelicApiKeySecret.name"
+[[ "$(yq ea '[select(.kind == "StatefulSet") | .spec.template.spec.volumes[] | select(.name == "newrelic")] | length' \
+    "${work}/default.yaml")" == 0 ]] || fail "the chart mounts a New Relic Secret without newRelicApiKeySecret.name"
 helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator -f "${work}/repos.yaml" \
     --set config.dailyReview.enabled=true --set config.dailyReview.maxIssues=2 \
     --set config.dailyReview.newRelic.accountId=8638414 --set config.dailyReview.newRelic.region=EU \
@@ -354,10 +356,21 @@ helm template claude-orchestrator "${CHART}" --namespace claude-orchestrator -f 
     > "${work}/review.yaml" || fail "helm template with config.dailyReview.enabled"
 kubeconform -strict -summary -kubernetes-version "${KUBERNETES_VERSION}" "${work}/review.yaml" ||
     fail "kubeconform with config.dailyReview.enabled"
-[[ "$(yq 'select(.kind == "StatefulSet") | .spec.template.spec.containers[0].env[] | select(.name == "NEW_RELIC_API_KEY") |
-    .valueFrom.secretKeyRef | .name + "," + .key + "," + (.optional | tostring)' "${work}/review.yaml")" == \
-    "claude-newrelic,new_relic_api_key,true" ]] ||
-    fail "newRelicApiKeySecret doesn't give the server an optional NEW_RELIC_API_KEY from its Secret"
+# The key's Secret is an optional volume, not an environment variable, which a pod reads only when it starts: the kind
+# cluster's server started before its Secret synced and ran its first review without it, issue #250
+[[ "$(yq 'select(.kind == "StatefulSet") | .spec.template.spec.volumes[] | select(.name == "newrelic") | .secret |
+    .secretName + "," + (.optional | tostring) + "," + (.items | map(.key + ":" + .path) | join(";"))' \
+    "${work}/review.yaml")" == "claude-newrelic,true,new_relic_api_key:new_relic_api_key" ]] ||
+    fail "newRelicApiKeySecret doesn't mount its Secret as an optional volume with the key's file"
+[[ "$(yq 'select(.kind == "StatefulSet") | .spec.template.spec.containers[0].volumeMounts[] | select(.name == "newrelic") |
+    .mountPath + "," + (.subPath // "") + "," + (.readOnly | tostring)' "${work}/review.yaml")" == \
+    "/etc/claude-orchestrator-newrelic,,true" ]] ||
+    fail "the New Relic Secret isn't mounted read only as a directory, not subPath, which the kubelet wouldn't update"
+[[ "$(yq 'select(.kind == "StatefulSet") | .spec.template.spec.containers[0].env[] | select(.name == "NEW_RELIC_API_KEY_FILE") |
+    .value' "${work}/review.yaml")" == "/etc/claude-orchestrator-newrelic/new_relic_api_key" ]] ||
+    fail "NEW_RELIC_API_KEY_FILE doesn't name the mounted key's file"
+grep -qx NEW_RELIC_API_KEY <<< "$(yq 'select(.kind == "StatefulSet") | .spec.template.spec.containers[0].env[].name' \
+    "${work}/review.yaml")" && fail "the key is still an environment variable, read only when the pod starts"
 yq 'select(.kind == "ConfigMap" and .metadata.name == "claude-orchestrator") | .data["config.json"]' "${work}/review.yaml" \
     > "${work}/review-config.json"
 yq 'select(.kind == "ConfigMap" and .metadata.name == "claude-orchestrator-scheduler") | .data["scheduler.json"]' \

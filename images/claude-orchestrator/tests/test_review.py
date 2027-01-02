@@ -12,7 +12,7 @@ from claude_orchestrator.activities import Activities
 from claude_orchestrator.config import parse
 from claude_orchestrator.orchestrator import Orchestrator, State
 from claude_orchestrator.review import (DailyReview, EventLog, NewRelic, agent_activity, command_shapes, compare,
-                                        instructions, markdown, observability)
+                                        instructions, markdown, observability, read_key)
 from claude_orchestrator.scheduler import Scheduler, classify, priority
 
 from .fake import ORCHESTRATOR, REPO, FakeGitHub, issue, user
@@ -391,6 +391,58 @@ def test_the_review_runs_the_sweep_with_a_key(tmp_path):
     assert digest["observability"]["pvcUsage"]["rows"]
     assert "**pvcUsage**: `apps / data-db-0` 91.23" in markdown(digest)
     assert "Not run" not in markdown(digest)
+
+
+def test_the_key_is_read_at_each_review_so_a_later_secret_is_used(tmp_path, monkeypatch):
+    """The kind cluster's server started before its New Relic Secret synced, and, with the key an environment variable,
+    ran without the sweep until a restart. The key is read from its mounted file at each review instead."""
+    monkeypatch.delenv("NEW_RELIC_API_KEY", raising=False)
+    key_file = tmp_path / "newrelic" / "new_relic_api_key"
+    nerdgraph = FakeNerdGraph()
+
+    def newrelic():
+        key = read_key(str(key_file))
+        return NewRelic(1, "US", key, nerdgraph) if key else None
+
+    fake = FakeGitHub()
+    open_issues(fake, [])
+    clock = Clock(NOW)
+    review = make_review(tmp_path, fake, review={"dryRun": True, "newRelic": {"accountId": "1", "cluster": "c"}},
+                         clock=clock, newrelic=newrelic)
+    first = review.run_if_due()
+    assert first["observability"] == {} and nerdgraph.queries == []
+    # The Secret syncs, and the kubelet writes its file into the mounted volume
+    key_file.parent.mkdir()
+    key_file.write_text("nr-key\n")
+    clock.now = NOW + 86400
+    second = review.run_if_due()
+    assert second["observability"]["pvcUsage"]["rows"] and nerdgraph.queries
+
+
+def test_read_key_prefers_the_file_then_the_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("NEW_RELIC_API_KEY", "from-env")
+    assert read_key(str(tmp_path / "missing")) == "from-env"
+    empty = tmp_path / "empty"
+    empty.write_text("  \n")
+    assert read_key(str(empty)) == "from-env"
+    full = tmp_path / "key"
+    full.write_text("from-file\n")
+    assert read_key(str(full)) == "from-file"
+    assert read_key("") == "from-env"
+    monkeypatch.delenv("NEW_RELIC_API_KEY")
+    assert read_key(str(tmp_path / "missing")) == ""
+
+
+def test_a_failing_client_factory_skips_only_the_sweep(tmp_path):
+    fake = FakeGitHub()
+    open_issues(fake, [])
+
+    def broken():
+        raise ValueError("bad account")
+
+    review = make_review(tmp_path, fake, review={"dryRun": True}, newrelic=broken)
+    digest = review.run_if_due()
+    assert digest["observability"] == {} and digest["agent"]["totals"]["total"] > 0
 
 
 # --- the server's events
