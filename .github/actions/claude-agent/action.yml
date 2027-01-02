@@ -117,7 +117,7 @@ runs:
         GH_TOKEN: ${{ steps.app-token.outputs.token }}
       run: |
         mkdir -p "${RUNNER_TEMP}/claude-agent"
-        if [[ "${event_name}" == "workflow_dispatch" ]]; then
+        if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
           file="${RUNNER_TEMP}/claude-agent/event.json"
           bash "${GITHUB_ACTION_PATH}/dispatched-event" "${file}" > "${RUNNER_TEMP}/claude-agent/event.out"
           name="$(sed -n 's/^event=//p' "${RUNNER_TEMP}/claude-agent/event.out")"
