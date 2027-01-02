@@ -161,6 +161,7 @@ runs:
         field label-name '.label.name'
         field action '.action'
         field activity '.claude_orchestrator.activity'
+        field start-url '.start.html_url'
 
     - name: Get the agent's identity
       id: bot
@@ -285,6 +286,7 @@ runs:
         install -m 755 "${GITHUB_ACTION_PATH}/activity-log" "${HOME}/.local/bin/activity-log"
         install -m 755 "${GITHUB_ACTION_PATH}/cluster-action" "${HOME}/.local/bin/cluster-action"
         install -m 755 "${GITHUB_ACTION_PATH}/agent-activities" "${HOME}/.local/bin/agent-activities"
+        install -m 755 "${GITHUB_ACTION_PATH}/start-issue" "${HOME}/.local/bin/start-issue"
         install -m 755 "${GITHUB_ACTION_PATH}/nr-query" "${HOME}/.local/bin/nr-query"
         mcp_config="$(bash "${GITHUB_ACTION_PATH}/mcp-config" "${RUNNER_TEMP}/claude-agent/mcp.json")"
         echo "mcp-config=${mcp_config}" >> "${GITHUB_OUTPUT}"
@@ -386,6 +388,7 @@ runs:
         REVIEW_URL: ${{ steps.event.outputs.review-url }}
         DISPATCHED: ${{ steps.event.outputs.dispatched }}
         ACTIVITY: ${{ steps.event.outputs.activity }}
+        START_URL: ${{ steps.event.outputs.start-url }}
         NUMBER: ${{ steps.event.outputs.number }}
         SESSION_ID: ${{ steps.session.outputs.session-id }}
         SESSION_FROM: ${{ steps.session.outputs.from }}
@@ -495,6 +498,14 @@ runs:
         with gh issue view ${NUMBER} --comments, or gh pr view ${NUMBER} --comments and pr-review-comments ${NUMBER} for a pull
         request, check what your last run said was done and what was left, and carry on from there. Follow the policy in
         your user instructions."
+                ;;
+              start)
+                prompt="The agent working on another issue in ${GITHUB_REPOSITORY} asked the orchestration server to start you on issue #${NUMBER},
+        as what it waited for has happened, e.g. the pull request it waited on has merged. The server's notice on the issue
+        says which issue asked and why: ${START_URL}. Read the issue and its comments with gh issue view ${NUMBER} --comments,
+        check that what it waited for is done, and carry on with the work it asks for. Follow the policy in your user
+        instructions: if it asks for a change to this repository, make it on a branch whose name starts with ${BRANCH_PREFIX}issue-${NUMBER}-,
+        or update your open pull request for it, and comment on the issue with what you did."
                 ;;
               issues)
                 prompt="Issue #${ISSUE_NUMBER} in ${GITHUB_REPOSITORY}, \"${ISSUE_TITLE}\", was $([[ "${event_action}" == labeled ]] && echo "labelled ${LABEL_NAME:-} for you by @${SENDER}" || echo "opened by @${SENDER}, mentioning ${TRIGGER}").

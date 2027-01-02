@@ -321,11 +321,11 @@ jobs:
             COMMENT_BODY="$(jq -r '.comment.body // ""' "${DISPATCH_FILE}")"
             LABEL_NAME="$(jq -r '.label.name // ""' "${DISPATCH_FILE}")"
             echo "Dispatched by ${dispatcher} for ${EVENT} ${ACTION} by ${ACTOR}"
-            if [[ "${EVENT}" == "resume" ]]; then
-              # Only the server resumes a run it paused
+            if [[ "${EVENT}" == "resume" || "${EVENT}" == "start" ]]; then
+              # Only the server resumes a run it paused, or starts an issue another agent asked it to, issue #267
               allowed=false
               [[ -n "${ORCHESTRATOR_BOT:-}" && "${ACTOR}" == "${ORCHESTRATOR_BOT}" ]] && allowed=true
-              echo "resume by ${ACTOR}, allowed: ${allowed}"
+              echo "${EVENT} by ${ACTOR}, allowed: ${allowed}"
               echo "allowed=${allowed}" >> "${GITHUB_OUTPUT}"
               exit 0
             fi

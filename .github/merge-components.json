@@ -12,7 +12,7 @@
     "commit_status": "^(local-cluster/bases/flux/alerts\\.yaml$|local-cluster/templates/namespace/|local-cluster/resourcesets/apps\\.yaml$|bin/secrets\\.sh$|bin/lib\\.sh$|bin/test/eso-template/)",
     "helm_release_wait": "^(local-cluster/resourcesets/apps\\.yaml$|local-cluster/templates/helm-release[^/]*/|resources/flux-instance\\.yaml$)",
     "core_charts": "^(local-cluster/core/charts/|bin/test/kind-storage-test\\.sh$)",
-    "claude_orchestrator": "^(images/claude-orchestrator/|local-cluster/apps/claude-orchestrator/|\\.github/actions/claude-agent/(agent-session|cluster-action|agent-activities|mcp-config|orchestrator-mcp-headers)$|bin/test/claude-orchestrator-admission-test\\.sh$)",
+    "claude_orchestrator": "^(images/claude-orchestrator/|local-cluster/apps/claude-orchestrator/|\\.github/actions/claude-agent/(agent-session|cluster-action|agent-activities|start-issue|mcp-config|orchestrator-mcp-headers)$|bin/test/claude-orchestrator-admission-test\\.sh$)",
     "claude_orchestrator_build": "^(images/claude-orchestrator/|\\.github/workflows/cd\\.yaml$)"
   }
 }

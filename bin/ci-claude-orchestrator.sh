@@ -27,8 +27,8 @@
 # Installs hadolint and kubeconform with bin/ci-tools.sh. Needs python3, helm, yq and jq.
 # Usage: bin/ci-claude-orchestrator.sh [<base commit> [<head commit>]]
 # Checks the self rollout check's settings reach the server, and its Role only gets the server's own HelmRelease,
-# issue #253.
-# Version: 1.14
+# issue #253. Runs the agent's start-issue, and the MCP server's start_issue, against the server's start API, issue #267.
+# Version: 1.15
 
 set -euo pipefail
 
@@ -577,6 +577,7 @@ from claude_orchestrator.scheduler import Scheduler
 from claude_orchestrator.kube import Kube
 from claude_orchestrator.mcp_server import McpServer
 from claude_orchestrator.sessions import SessionStore, TokenReviewer, serve
+from claude_orchestrator.starts import Starter
 from claude_orchestrator.tools import Tools
 from tests.fake import FakeGitHub
 
@@ -591,6 +592,10 @@ def kube(method, path, body, content_type):
 github = FakeGitHub()
 github.on("GET", "/repos/example/repository/actions/organization-variables", {"variables": []})
 github.on("GET", "/repos/example/repository/issues/12", {"number": 12, "state": "open"})
+# Issue #267: issue 71 waits on 12, with the agent's label, issue 73 is closed
+github.on("GET", "/repos/example/repository/issues/71", {"number": 71, "state": "open", "labels": [{"name": "claude"}]})
+github.on("GET", "/repos/example/repository/issues/72", {"number": 72, "state": "open", "labels": [{"name": "claude"}]})
+github.on("GET", "/repos/example/repository/issues/73", {"number": 73, "state": "closed", "labels": [{"name": "claude"}]})
 
 users = {"the-runner-token": "claude-example-repository", "another-runner": "claude-other"}
 def api(body):
@@ -610,11 +615,17 @@ activities.add("example/repository", 12, {"id": "e1", "event": "issues", "action
                                           "runId": 1, "runAttempt": 1})
 scheduler = Scheduler(config, activities, None)
 events = Events(TokenReviewer("claude-orchestrator-events", api), activities, Managed(config, None), scheduler)
+# Starting another issue, issue #267, with a scheduler that dispatches, as the status API's doesn't, so the MCP tool and
+# start-issue share its checks and rate limit
+start_activities = Activities(None)
+start_events = Events(None, start_activities, Managed(config, lambda repo: github.client()),
+                      Scheduler(config, start_activities, lambda repo: github.client()))
+starter = Starter(config, start_events, lambda repo: github.client())
 # The MCP server, issue #259, with the same actions, so its tools and cluster-action share the rate limit
 mcp = McpServer(Tools(config, actions=actions, events=events, scheduler=scheduler,
-                      client=lambda repo: github.client())).start()
+                      client=lambda repo: github.client(), starter=starter)).start()
 server = serve(config, SessionStore(sys.argv[-2]), TokenReviewer("claude-session-store", api), port=0,
-               actions=actions, events=events, mcp=mcp)
+               actions=actions, events=events, mcp=mcp, starter=starter)
 with open(sys.argv[-1], "w") as f:
     f.write(str(server.server_address[1]))
 server.serve_forever()
@@ -738,7 +749,7 @@ else
     out="$(mcp the-runner-token tools/list '{}')"
     [[ "${out##*$'\n'}" == 200 ]] || fail "the MCP server's tools/list answered ${out}"
     [[ "$(jq -c '[.result.tools[].name] | sort' <<< "${out%$'\n'*}" 2> /dev/null)" == \
-        '["activities","activity","cluster_action","daily_digest","issue_context","recent_actions"]' ]] ||
+        '["activities","activity","cluster_action","daily_digest","issue_context","recent_actions","start_issue"]' ]] ||
         fail "the MCP server's tools/list listed: ${out}"
     # What cluster-action did is in recent_actions, and a second restart is rate limited, with when to try again
     out="$(mcp the-runner-token tools/call '{"name": "recent_actions", "arguments": {"namespace": "voters"}}')"
@@ -754,6 +765,37 @@ else
         [[ "${out##*$'\n'}" == 401 ]] || fail "the MCP server answered ${out} for an invalid token"
     done
     [[ "$(wc -l < "${work}/kube.log")" == 1 ]] || fail "the refused MCP calls wrote to the Kubernetes API"
+
+    echo "--- the agent's start-issue and the start_issue tool, issue #267"
+    START="${ROOT_DIR}/.github/actions/claude-agent/start-issue"
+    function start() {
+        local token="$1"
+        shift
+        env -i PATH="${PATH}" GITHUB_REPOSITORY=example/repository \
+            CLAUDE_AGENT_SESSION_STORE_URL="http://127.0.0.1:${port}" CLAUDE_AGENT_SESSION_TOKEN_FILE="${token}" \
+            "${START}" "$@"
+    }
+    out="$(start "${work}/token" 12 71 --reason "#12's pull request has merged" 2>&1)" || fail "start-issue failed: ${out}"
+    [[ "${out}" == "queued example/repository#71 for the agent"*$'\n'"notice: "* ]] || fail "start-issue printed: ${out}"
+    rc=0
+    out="$(start "${work}/token" 12 71 --reason "again" 2>&1)" || rc=$?
+    [[ "${rc}" == 1 && "${out}" == *"refused, 409"* ]] || fail "start-issue started a queued issue again: ${rc} ${out}"
+    rc=0
+    out="$(start "${work}/token" 12 73 --reason "x" 2>&1)" || rc=$?
+    [[ "${rc}" == 1 && "${out}" == *"refused, 403"*"isn't open"* ]] || fail "start-issue started a closed issue: ${rc} ${out}"
+    rc=0
+    start "${work}/other-token" 12 72 --reason "x" > /dev/null 2>&1 || rc=$?
+    [[ "${rc}" == 1 ]] || fail "another namespace's runner started this repository's issue"
+    rc=0
+    start "${work}/token" 12 72 > /dev/null 2>&1 || rc=$?
+    [[ "${rc}" == 2 ]] || fail "start-issue without --reason exited ${rc}, not 2"
+    rc=0
+    env -i PATH="${PATH}" GITHUB_REPOSITORY=example/repository "${START}" 12 72 --reason x > /dev/null 2>&1 || rc=$?
+    [[ "${rc}" == 1 ]] || fail "start-issue without a server exited ${rc}, not 1"
+    out="$(mcp the-runner-token tools/call '{"name": "start_issue", "arguments": {"number": 12, "issue": 72,
+        "reason": "#12 merged"}}')"
+    [[ "$(jq -r '.result.structuredContent.activity' <<< "${out%$'\n'*}" 2> /dev/null)" == "example/repository#72" ]] ||
+        fail "start_issue answered ${out}"
 fi
 
 echo "--- the image's version"

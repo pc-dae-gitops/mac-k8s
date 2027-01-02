@@ -219,6 +219,14 @@ without looking for it.
   with what it means for it, so the human following your issue sees what they must do. When your issue was itself
   raised from another and its outcome has changed, report that upstream with `report-origin`. Reports only go to the
   issue an issue was raised from, so they can't loop.
+- When another open issue in your repository with the agent's label was waiting on what you were following, e.g. a
+  report says the pull request it waited for has merged, start its agent with the orchestration server's MCP tool
+  `start_issue`, or `start-issue <your number> <issue> --reason "<why>"`, rather than asking a human to mention the
+  agent there: your comments and label changes don't start another issue's agent. The server posts a notice on it
+  quoting your reason and queues it. Say on your issue which issue you started. When it refuses, as the issue is queued
+  or running already, comment on it instead, without the trigger phrase, the agent reads it with `new-comments`. It
+  can't start a pull request, or an issue in another repository: report there with `report-origin` when it was raised
+  from yours, otherwise ask a human.
 
 ### The orchestration server's queue
 
